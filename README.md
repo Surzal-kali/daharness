@@ -81,7 +81,7 @@ The same dispatches through the gateway look like:
 results truncated to a `scratch_ref` + continuation call instead of flooding
 model context.
 
-## How the lanes fit together
+## How the lanes fit together 
 
 ```mermaid
 flowchart LR

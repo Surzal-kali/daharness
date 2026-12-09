@@ -22,6 +22,7 @@ import os
 import shutil
 import socket
 import struct
+import sys
 import time
 from typing import Any
 
@@ -467,6 +468,40 @@ def _process_raw_socket_ok() -> bool:
         return True
     except (PermissionError, OSError):
         return False
+
+
+def _doctor_probe_context() -> dict[str, Any]:
+    """Identify the process and namespaces that actually ran the probes."""
+    argv0 = sys.argv[0] if sys.argv else ""
+    context: dict[str, Any] = {
+        "pid": os.getpid(),
+        "uid": os.getuid(),
+        "euid": os.geteuid(),
+        "process": os.path.basename(argv0 or sys.executable),
+    }
+
+    namespaces: dict[str, str | None] = {}
+    for namespace in ("user", "net"):
+        try:
+            namespaces[namespace] = os.readlink(f"/proc/self/ns/{namespace}")
+        except OSError as exc:
+            namespaces[namespace] = None
+            context[f"{namespace}_namespace_error"] = (
+                f"{type(exc).__name__}: {exc}"
+            )
+    context["namespaces"] = namespaces
+
+    try:
+        with open("/proc/self/cgroup", encoding="utf-8") as cgroup_file:
+            context["cgroup"] = ";".join(
+                parts[2]
+                for line in cgroup_file
+                if len(parts := line.rstrip("\n").split(":", 2)) == 3
+            ) or None
+    except OSError as exc:
+        context["cgroup"] = None
+        context["cgroup_error"] = f"{type(exc).__name__}: {exc}"
+    return context
 
 
 def _masscan_launch_capability(euid: int, lane_raw: bool,
@@ -1155,6 +1190,7 @@ def framework_doctor(provider: str = "") -> dict[str, Any]:
     gate = _doctor_gate_error()
     if gate:
         raise PermissionError(gate)
+    probe_context = _doctor_probe_context()
     p = (provider or "").strip().lower()
     providers: dict[str, Any] = {}
 
@@ -1325,6 +1361,7 @@ def framework_doctor(provider: str = "") -> dict[str, Any]:
         "overall": overall,
         "available": f"{ok}/{total}",
         "providers": providers,
+        "probe_context": probe_context,
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
     if neutral:

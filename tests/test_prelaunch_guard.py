@@ -215,6 +215,17 @@ def test_print_doctor_compact(monkeypatch, capsys):
                     "remediation": "start msfconsole + msgrpc",
                     "provider": "msf"},
         },
+        "probe_context": {
+            "process": "daharness",
+            "pid": 42,
+            "uid": 118,
+            "euid": 118,
+            "cgroup": "/system.slice/daharness.service",
+            "namespaces": {
+                "user": "user:[4026531837]",
+                "net": "net:[4026531840]",
+            },
+        },
         "timestamp": "t",
     }
     monkeypatch.setattr(fstat, "framework_doctor", lambda provider="": fake)
@@ -224,6 +235,8 @@ def test_print_doctor_compact(monkeypatch, capsys):
     assert "r2" in out and "up" in out
     assert "msf" in out and "RPC down" in out
     assert "start msfconsole + msgrpc" in out
+    assert "checked from: daharness pid=42 uid=118 euid=118" in out
+    assert "netns=net:[4026531840]" in out
 
 
 def test_print_doctor_reports_failure(monkeypatch):
@@ -333,6 +346,8 @@ def test_doctor_drills_into_postgres(monkeypatch):
     """provider='postgres' probes ONLY that lane and still shapes a report."""
     import auxiliaries.framework_status as fstat
 
+    context = {"process": "pytest", "pid": 123, "euid": 1000}
+    monkeypatch.setattr(fstat, "_doctor_probe_context", lambda: context)
     monkeypatch.setattr(
         fstat, "_check_postgres",
         lambda: {"available": True, "provider": "postgres",
@@ -341,6 +356,20 @@ def test_doctor_drills_into_postgres(monkeypatch):
     assert set(report["providers"]) == {"postgres"}
     assert report["overall"] == "ok"
     assert report["available"] == "1/1"
+    assert report["probe_context"] == context
+
+
+def test_doctor_probe_context_identifies_current_process():
+    import os
+    import auxiliaries.framework_status as fstat
+
+    context = fstat._doctor_probe_context()
+    assert context["pid"] == os.getpid()
+    assert context["uid"] == os.getuid()
+    assert context["euid"] == os.geteuid()
+    assert context["process"]
+    assert set(context["namespaces"]) == {"user", "net"}
+    assert "cgroup" in context
 
 
 def test_doctor_unknown_provider_names_postgres():

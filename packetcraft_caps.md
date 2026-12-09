@@ -52,6 +52,10 @@ below).
 
 ## Doctor semantics after the fix
 
+- Doctor reports now include `probe_context` (PID, effective UID, process,
+  cgroup, and user/network namespace IDs); the CLI prints the same information
+  as `checked from`. This identifies the process that actually made the
+  capability probe, rather than implying the result belongs to another lane.
 - `daharness doctor packetcraft` **from your shell lane will still say
   down** — that's truthful: your uid-1000 shell can't create raw sockets,
   and the probe grades the lane it runs from. Don't "fix" this by setcap'ing

@@ -1257,6 +1257,19 @@ def _print_doctor(provider: str = "") -> int:
         return 77  # EACCES — scriptable "needs elevated access"
     print(f"framework doctor — {report.get('overall')} "
           f"({report.get('available')} providers up)")
+    context = report.get("probe_context")
+    if context:
+        namespaces = context.get("namespaces") or {}
+        print(
+            "  checked from: "
+            f"{context.get('process', 'unknown')} "
+            f"pid={context.get('pid', 'unknown')} "
+            f"uid={context.get('uid', 'unknown')} "
+            f"euid={context.get('euid', 'unknown')} "
+            f"cgroup={context.get('cgroup') or 'unknown'} "
+            f"userns={namespaces.get('user') or 'unknown'} "
+            f"netns={namespaces.get('net') or 'unknown'}"
+        )
     for name, rep in report.get("providers", {}).items():
         tier = ""
         if name in report.get("neutral", []):
