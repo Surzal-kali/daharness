@@ -660,7 +660,7 @@ class ScratchStore:
         compiled_re = None
         if regex_pattern:
             try:
-                compiled_re = re.compile(regex_pattern, re.IGNORECASE)
+                compiled_re = re.compile(re.escape(regex_pattern), re.IGNORECASE)
             except re.error as exc:
                 return {
                     "status": "error",
