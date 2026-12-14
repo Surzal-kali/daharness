@@ -250,12 +250,16 @@ def project_result(
             tool_id=tool_id,
             chat_id=chat_id,
         )
-    except Exception as exc:
-        logger.warning(f"[projection] scratch store failed for {tool_id}: {exc}")
+    except Exception:
+        logger.warning(
+            "[projection] scratch store failed for %s",
+            tool_id,
+            exc_info=True,
+        )
         # Storage failed — return the capped result so the model isn't left
         # with nothing and a single failure can't blow up context.
         result["_projection_note"] = (
-            f"scratch store unavailable ({exc}); returning capped result"
+            "scratch store unavailable; returning capped result"
         )
         return _cap_result_fields(result)
 
@@ -371,10 +375,14 @@ def _project_large(
         scratch_info = store.store(
             result, agent_id=agent_id, tool_id=tool_id, chat_id=chat_id,
         )
-    except Exception as exc:
-        logger.warning(f"[projection] scratch store failed for {tool_id}: {exc}")
+    except Exception:
+        logger.warning(
+            "[projection] scratch store failed for %s",
+            tool_id,
+            exc_info=True,
+        )
         result["_projection_note"] = (
-            f"scratch store unavailable ({exc}); returning capped result"
+            "scratch store unavailable; returning capped result"
         )
         return _cap_result_fields(result)
 
