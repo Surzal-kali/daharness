@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import logging
 import os
 import re
 import secrets
@@ -477,10 +478,15 @@ class ScratchStore:
             with gzip.open(payload_path, "rb") as fh:
                 raw = fh.read()
             result = json.loads(raw.decode("utf-8"))
-        except (OSError, json.JSONDecodeError, gzip.BadGzipFile) as exc:
+        except (OSError, json.JSONDecodeError, gzip.BadGzipFile):
+            logging.exception(
+                "scratch payload corrupted for ref %r at %s",
+                scratch_ref,
+                payload_path,
+            )
             return {
                 "status": "error",
-                "error": f"scratch payload corrupted for {scratch_ref!r}: {exc}",
+                "error": f"scratch payload corrupted for {scratch_ref!r}",
             }
 
         # Apply field selection first (reduces work for filter/regex).
@@ -661,10 +667,11 @@ class ScratchStore:
         if regex_pattern:
             try:
                 compiled_re = re.compile(re.escape(regex_pattern), re.IGNORECASE)
-            except re.error as exc:
+            except re.error:
+                logging.exception("invalid regex pattern supplied to scratch projection")
                 return {
                     "status": "error",
-                    "error": f"invalid regex pattern {regex_pattern!r}: {exc}",
+                    "error": f"invalid regex pattern {regex_pattern!r}",
                 }
 
         paged_keys: list[str] = []
