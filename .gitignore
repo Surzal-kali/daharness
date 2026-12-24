@@ -80,3 +80,4 @@ framework_tools.py
 dabooks/* 
 #i just wanna code who the hell invented code review/freeze? 
 *.db*
+wtf/
