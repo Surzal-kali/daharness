@@ -59,7 +59,7 @@ jupyter = ["ipython==9.7.0", "ipykernel==6.29.5", "jupyter_client==7.4.9"]  # no
 db = ["psycopg[binary]==3.2.12", "pg8000>=1.13"]  # engagement/journal lane: Postgres writer roles, engagement.purge, GIN what_touched + PG driver for db_client's postgres lane (both degrade honestly without it)
 dev = [
     "pytest>=8.0",
-    "black==26.5.1",
+    "black==26.10.1",
 ]
 
 [project.urls]
