@@ -110,9 +110,91 @@
   font-size: 12px;
 }
 
+.nav-button {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+}
+
+.nav-button:hover {
+  color: #ffffff;
+}
+
 .nav-item.active {
   color: #fc29ce;
   background: #000000;
+}
+
+.session-history {
+  margin-top: 22px;
+}
+
+.session-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 180px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.session-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding-right: 4px;
+}
+
+.session-item.active {
+  border-color: #fc29ce;
+}
+
+.session-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 0;
+  background: transparent;
+  color: #ffffff;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.session-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-count {
+  color: #71818b;
+  font: 9px/1 var(--mono);
+  flex: 0 0 auto;
+}
+
+.session-delete {
+  border: 0;
+  background: transparent;
+  color: #71818b;
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  padding: 4px 5px;
+}
+
+.session-delete:hover {
+  color: #fc29ce;
 }
 
 .nav-item.muted {
@@ -250,6 +332,10 @@
 .footer-pulse {
   width: 6px;
   height: 6px;
+  background: #71818b;
+}
+
+.footer-pulse.online {
   background: #fc29ce;
 }
 
@@ -433,11 +519,163 @@
   background: #000000;
 }
 
+.message-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 2px 0 7px;
+}
+
 .message-author {
   margin: 2px 0 7px;
   color: #ffffff;
   font-size: 11px;
   font-weight: 600;
+}
+
+.message-header .message-author {
+  margin: 0;
+}
+
+.remember-button {
+  border: 1px solid #71818b;
+  border-radius: 5px;
+  background: #000000;
+  color: #71818b;
+  font: 9px/1 var(--mono);
+  padding: 4px 7px;
+  cursor: pointer;
+}
+
+.remember-button:hover:not(:disabled) {
+  border-color: #fc29ce;
+  color: #fc29ce;
+}
+
+.memory-panel {
+  width: min(760px, calc(100% - 48px));
+  margin: 0 auto;
+  padding: 26px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.memory-search-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.memory-query-input {
+  flex: 1 1 220px;
+  border-color: #71818b;
+}
+
+.memory-ns-input {
+  width: 120px;
+  border-color: #71818b;
+}
+
+.memory-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: #71818b;
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.memory-add-form {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+}
+
+.memory-add-form .field-input {
+  border-color: #71818b;
+  resize: vertical;
+}
+
+.memory-action-button {
+  min-height: 34px;
+  padding: 0 12px;
+  border: 1px solid #71818b;
+  border-radius: 5px;
+  background: #000000;
+  color: #ffffff;
+  font: 10px/1 var(--mono);
+  cursor: pointer;
+}
+
+.memory-action-button.primary {
+  border-color: #fc29ce;
+  color: #fc29ce;
+}
+
+.memory-action-button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.memory-meta,
+.memory-empty {
+  margin: 6px 0 0;
+  color: #71818b;
+  font-size: 10px;
+}
+
+.memory-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.memory-card {
+  border: 1px solid #71818b;
+  border-radius: 7px;
+  padding: 10px 12px;
+  background: #000000;
+}
+
+.memory-card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.memory-id {
+  color: #fc29ce;
+  font: 9px/1 var(--mono);
+}
+
+.memory-distance {
+  margin-left: auto;
+  color: #71818b;
+  font: 9px/1 var(--mono);
+}
+
+.memory-card-head .session-delete {
+  margin-left: auto;
+}
+
+.memory-distance + .session-delete {
+  margin-left: 0;
+}
+
+.memory-doc {
+  margin: 0;
+  color: #ffffff;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .message-content {

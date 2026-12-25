@@ -948,7 +948,7 @@ class APIGateway:
                     budget_meta,
                 )
             return result
-
+        
         @self.app.get("/scratch/list")
         async def scratch_list(agent_id: str = "", limit: int = 20):
             """List recent scratch entries for an agent (metadata only)."""
@@ -988,6 +988,16 @@ class APIGateway:
                 limit=req.limit,
                 agent_id=req.agent_id,
             )
+
+        # --- Reusable web-bridge routes (/sessions, /chat, /memories) --------
+        # Same-process mount keeps one port + shared auth middleware/memory
+        # service; the router itself lives in web_bridge.py so it can also run
+        # standalone if needed later.
+        from web_bridge import create_bridge_router
+
+        self.app.include_router(
+            create_bridge_router(lambda: self.memory_service)
+        )
 
         # --- MCP transport route --------------------------------------------
         # Serve the streamable-HTTP ASGI app at exactly /mcp via a Route (not
