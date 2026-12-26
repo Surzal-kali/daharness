@@ -61,6 +61,17 @@ def _kernel_owner() -> tuple | None:
     return None
 
 
+def _kernel_owner_runtime_dir(owner: tuple[int, int]) -> Path | None:
+    """Return the owner's Jupyter runtime directory when its uid is local."""
+    import pwd
+
+    try:
+        home = pwd.getpwuid(owner[0]).pw_dir
+    except KeyError:
+        return None
+    return Path(home) / ".local/share/jupyter/runtime"
+
+
 def _chown_kernel_artifact(path, recursive: bool = False, stream=None) -> None:
     """Chown a root-spawned kernel artifact to the resolved desktop user.
 
@@ -176,9 +187,16 @@ def _launch_kernel(kernel_argv: list[str] | None = None) -> None:
     # writes it); must happen before IPKernelApp reads the env.
     owner = _kernel_owner()
     if owner is not None and not os.getenv("JUPYTER_RUNTIME_DIR"):
-        import pwd
-        os.environ["JUPYTER_RUNTIME_DIR"] = str(
-            Path(pwd.getpwuid(owner[0]).pw_dir) / ".local/share/jupyter/runtime")
+        runtime_dir = _kernel_owner_runtime_dir(owner)
+        if runtime_dir is None:
+            print(
+                f"  kernel owner uid {owner[0]} has no passwd entry; "
+                "using Jupyter's default runtime directory.",
+                file=sys.stderr,
+                flush=True,
+            )
+        else:
+            os.environ["JUPYTER_RUNTIME_DIR"] = str(runtime_dir)
 
     class FrameworkKernel(IPythonKernel):
         """IPython kernel with the framework's kitted namespace stamped in."""

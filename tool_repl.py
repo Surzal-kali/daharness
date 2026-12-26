@@ -112,13 +112,13 @@ except ImportError:
 # the provisioned password) and every connect() attempt fails auth — so the
 # kernel lane reads postgres fine (systemd gave it the real password) while
 # the REPL lane can't connect at all. Loading pg.env here mirrors what the
-# systemd units do and keeps both lanes in sync. override=False so a user's
-# own .env / explicit env exports still win.
+# systemd units do and keeps both lanes in sync. Non-empty .env values and
+# explicit env exports win; blank placeholders do not mask generated secrets.
 try:
-    from dotenv import load_dotenv as _ld
+    from utils.env_file import load_missing_env
     _pg_env = Path("/etc/daharness/pg.env")
     if _pg_env.is_file():
-        _ld(_pg_env, override=False)
+        load_missing_env(_pg_env)
 except Exception:
     logging.getLogger(__name__).debug("swallowed exception at module scope", exc_info=True)
 

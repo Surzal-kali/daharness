@@ -9,6 +9,7 @@ and the services wrapper prints the redirect.
 
 import asyncio
 import sys
+from types import SimpleNamespace
 
 import bootstrap
 from replkit import cli as repl_cli
@@ -55,6 +56,30 @@ def test_frontend_shape_still_launches(monkeypatch):
                         ["tool_repl.py", "--kernel", "-f", "conn-1.json"])
     repl_cli.main()
     assert calls == [("launch", ["-f", "conn-1.json"])]
+
+
+def test_unmapped_kernel_owner_uid_uses_default_runtime_dir(monkeypatch):
+    import pwd
+    from replkit.kernel_lane import _kernel_owner_runtime_dir
+
+    def missing_uid(_uid):
+        raise KeyError("uid not found")
+
+    monkeypatch.setattr(pwd, "getpwuid", missing_uid)
+    assert _kernel_owner_runtime_dir((1000, 1000)) is None
+
+
+def test_kernel_owner_runtime_dir_uses_account_home(monkeypatch):
+    import pwd
+    from pathlib import Path
+    from replkit.kernel_lane import _kernel_owner_runtime_dir
+
+    monkeypatch.setattr(
+        pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir="/home/operator")
+    )
+    assert _kernel_owner_runtime_dir((1000, 1000)) == Path(
+        "/home/operator/.local/share/jupyter/runtime"
+    )
 
 
 def test_services_wrapper_redirects(monkeypatch, capsys):
