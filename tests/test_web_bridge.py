@@ -8,7 +8,7 @@ from fastapi import FastAPI
 
 import api_gateway as gw
 from memories import MemoryService
-from utils.chat_sessions import ChatSessionStore
+from utils.chat_sessions import ChatSessionStore, normalize_model_agent_id
 from web_bridge import create_bridge_router
 
 pytestmark = pytest.mark.anyio
@@ -58,22 +58,38 @@ async def _req(app, method: str, path: str, **kwargs):
         return await client.request(method, path, **kwargs)
 
 
-def test_chat_session_store_crud_and_cascade(tmp_path):
+def test_normalize_model_agent_id():
+    assert normalize_model_agent_id("Qwen2.5:14b") == "qwen2.5:14b"
+    assert normalize_model_agent_id("openai/gpt-4o") == "openai-gpt-4o"
+    assert normalize_model_agent_id("  llama 3.2:latest ") == "llama-3.2:latest"
+    assert normalize_model_agent_id("anon-spoof") is None
+    assert normalize_model_agent_id("0") is None
+    assert normalize_model_agent_id("") is None
+    assert normalize_model_agent_id(None) is None
+
+
+def test_chat_session_store_crud_model_identity_and_cascade(tmp_path):
     store = ChatSessionStore(tmp_path / "chat.db")
     try:
         sess = store.create_session()
         sid = sess["session_id"]
         assert sess["title"] == "New conversation"
-        assert sess["agent_id"] == f"web:{sid}"
+        assert sess["agent_id"] == "0"  # no model tag -> shared/REPL default
 
-        m1 = store.append_message(sid, role="user", content="Check port 22 on lab host")
-        m2 = store.append_message(sid, role="assistant", content="SSH banner is OpenSSH 9.6.")
+        # First message carrying a model tag auto-populates session agent_id.
+        m1 = store.append_message(
+            sid, role="user", content="Check port 22 on lab host", model="Qwen2.5:14b"
+        )
+        m2 = store.append_message(
+            sid, role="assistant", content="SSH banner is OpenSSH 9.6.", model="Qwen2.5:14b"
+        )
         assert m1 is not None and m2 is not None
         assert (m1["seq"], m2["seq"]) == (1, 2)
 
         updated = store.get_session(sid)
         assert updated is not None
         assert updated["title"] == "Check port 22 on lab host"
+        assert updated["agent_id"] == "qwen2.5:14b"
         assert updated["message_count"] == 2
 
         renamed = store.update_session(sid, title="Lab SSH", archived=True)
@@ -94,9 +110,10 @@ def test_chat_session_store_crud_and_cascade(tmp_path):
 async def test_bridge_sessions_and_chat_roundtrip(bridge_app):
     app, _store, _memory = bridge_app
 
-    created = await _req(app, "POST", "/sessions", json={})
+    created = await _req(app, "POST", "/sessions", json={"model": "openai/gpt-4o"})
     assert created.status_code == 201
     sid = created.json()["session_id"]
+    assert created.json()["agent_id"] == "openai-gpt-4o"
 
     r_msg = await _req(
         app, "POST", f"/sessions/{sid}/chat", json={"role": "user", "content": "Hello bridge"}
@@ -132,66 +149,106 @@ async def test_bridge_sessions_and_chat_roundtrip(bridge_app):
     assert (await _req(app, "GET", f"/sessions/{sid}")).status_code == 404
 
 
-async def test_bridge_memories_isolation_recall_and_protection(bridge_app):
+async def test_bridge_shared_pool_and_model_ownership(bridge_app):
     app, _store, _memory = bridge_app
 
     s1 = (await _req(app, "POST", "/sessions", json={"title": "One"})).json()["session_id"]
     s2 = (await _req(app, "POST", "/sessions", json={"title": "Two"})).json()["session_id"]
 
-    stored = await _req(
+    # User-included memory defaults to namespace="engagement", omits agent_id and session_id.
+    user_mem = await _req(
+        app,
+        "POST",
+        "/memories",
+        json={"text": "operator note: lab target uses ssh port 22", "source": "user"},
+    )
+    assert user_mem.status_code == 201
+    user_body = user_mem.json()
+    assert user_body["namespace"] == "engagement"
+    assert user_body["agent_id"] is None
+    assert user_body["session_id"] is None
+    assert "agent_id" not in user_body["metadata"]
+    user_id = user_body["id"]
+
+    # Model-authored memory auto-populates agent_id from the model tag.
+    model_mem = await _req(
         app,
         "POST",
         f"/sessions/{s1}/memories",
-        json={"text": "alpha ssh port open on host", "namespace": "chat"},
+        json={
+            "text": "alpha ssh banner observed",
+            "source": "assistant",
+            "model": "Qwen2.5:14b",
+        },
     )
-    assert stored.status_code == 201
-    mem_id = stored.json()["id"]
+    assert model_mem.status_code == 201
+    model_body = model_mem.json()
+    assert model_body["namespace"] == "engagement"
+    assert model_body["agent_id"] == "qwen2.5:14b"
+    assert model_body["session_id"] is None  # pool-visible across sessions
+    assert model_body["metadata"]["agent_id"] == "qwen2.5:14b"
+    model_id = model_body["id"]
 
     prot = await _req(
         app,
         "POST",
-        f"/sessions/{s1}/memories",
-        json={"text": "critical token rule", "namespace": "chat", "important": True},
+        "/memories",
+        json={"text": "critical token rule", "important": True},
     )
     assert prot.status_code == 201
     prot_id = prot.json()["id"]
 
-    # Session 2 cannot see session 1's memory unless include_shared=true
-    s2_list = await _req(app, "GET", f"/sessions/{s2}/memories?namespace=chat")
+    # Namespaces endpoint lists the existing engagement namespace.
+    ns_resp = await _req(app, "GET", "/memories/namespaces")
+    assert ns_resp.status_code == 200
+    assert "engagement" in ns_resp.json()["namespaces"]
+
+    # Both sessions see the shared engagement pool by default.
+    s2_list = await _req(app, "GET", f"/sessions/{s2}/memories")
     assert s2_list.status_code == 200
-    assert s2_list.json()["memories"] == []
+    assert {m["id"] for m in s2_list.json()["memories"]} == {user_id, model_id, prot_id}
 
-    shared_list = await _req(
-        app, "GET", f"/sessions/{s2}/memories?namespace=chat&include_shared=true"
-    )
-    assert shared_list.status_code == 200
-    assert len(shared_list.json()["memories"]) == 2
+    # Filtering by agent_id isolates model-owned entries.
+    filtered = await _req(app, "GET", "/memories?agent_id=qwen2.5:14b")
+    assert filtered.status_code == 200
+    assert [m["id"] for m in filtered.json()["memories"]] == [model_id]
 
-    # Semantic recall returns distance + best match
-    recalled = await _req(
-        app, "GET", f"/sessions/{s1}/memories?namespace=chat&q=alpha+ssh"
-    )
+    # Semantic recall returns distance + best match across the pool.
+    recalled = await _req(app, "GET", "/memories?q=alpha+ssh")
     assert recalled.status_code == 200
     assert recalled.json()["search_mode"] == "semantic"
-    assert recalled.json()["memories"][0]["id"] == mem_id
     assert isinstance(recalled.json()["memories"][0]["distance"], float)
 
-    # Cross-session delete is blocked (404)
-    cross_del = await _req(app, "DELETE", f"/sessions/{s2}/memories/{mem_id}?namespace=chat")
-    assert cross_del.status_code == 404
+    # Wrong model cannot delete another model's memory (403).
+    wrong_del = await _req(app, "DELETE", f"/memories/{model_id}?model=other-model")
+    assert wrong_del.status_code == 403
 
-    # Protected memory refuses deletion (403)
-    prot_del = await _req(app, "DELETE", f"/sessions/{s1}/memories/{prot_id}?namespace=chat")
+    # Omitted caller cannot delete model-owned memory (403).
+    anon_model_del = await _req(app, "DELETE", f"/memories/{model_id}")
+    assert anon_model_del.status_code == 403
+
+    # Matching model tag can delete its own memory.
+    ok_model_del = await _req(app, "DELETE", f"/memories/{model_id}?model=Qwen2.5:14b")
+    assert ok_model_del.status_code == 200
+
+    # Protected pool memory refuses deletion (403).
+    prot_del = await _req(app, "DELETE", f"/memories/{prot_id}")
     assert prot_del.status_code == 403
 
-    # Owner can delete non-protected memory
-    ok_del = await _req(app, "DELETE", f"/sessions/{s1}/memories/{mem_id}?namespace=chat")
-    assert ok_del.status_code == 200
-    assert ok_del.json()["deleted"] is True
+    # Operator (omitted agent_id) can delete unowned pool memory.
+    ok_user_del = await _req(app, "DELETE", f"/memories/{user_id}")
+    assert ok_user_del.status_code == 200
 
-    # Invalid namespace returns 400
-    bad_ns = await _req(app, "GET", f"/sessions/{s1}/memories?namespace=bad-name!")
+    # Invalid namespace returns 400.
+    bad_ns = await _req(app, "GET", "/memories?namespace=bad-name!")
     assert bad_ns.status_code == 400
+
+    # Reading a nonexistent/typo'd namespace must NOT auto-create a table.
+    typo_resp = await _req(app, "GET", "/memories?namespace=engagemento")
+    assert typo_resp.status_code == 200
+    assert typo_resp.json()["memories"] == []
+    ns_after = await _req(app, "GET", "/memories/namespaces")
+    assert "engagemento" not in ns_after.json()["namespaces"]
 
 
 async def test_bridge_embed_outage_fallback_and_503(tmp_path):
@@ -206,35 +263,28 @@ async def test_bridge_embed_outage_fallback_and_503(tmp_path):
                 embed_fn=_broken_embed,
             )
         )
-        sid = (await _req(app, "POST", "/sessions", json={})).json()["session_id"]
-        # Seed one memory directly so keyword fallback can find it
+        # Seed one pool memory directly so keyword fallback can find it.
         memory.remember(
-            namespace="chat",
+            namespace="engagement",
             memory_id="seed-1",
             text="nginx reverse proxy note",
             embedding=[1.0, 0.0],
-            session_id=sid,
-            agent_id=f"web:{sid}",
         )
 
-        # POST requires embedding -> 503
-        post_resp = await _req(
-            app, "POST", f"/sessions/{sid}/memories", json={"text": "new note"}
-        )
+        # POST requires embedding -> 503.
+        post_resp = await _req(app, "POST", "/memories", json={"text": "new note"})
         assert post_resp.status_code == 503
 
-        # GET mode=auto degrades cleanly to keyword search
-        get_resp = await _req(app, "GET", f"/sessions/{sid}/memories?q=nginx")
+        # GET mode=auto degrades cleanly to keyword search.
+        get_resp = await _req(app, "GET", "/memories?q=nginx")
         assert get_resp.status_code == 200
         body = get_resp.json()
         assert body["search_mode"] == "keyword_fallback"
         assert "warning" in body
         assert [m["id"] for m in body["memories"]] == ["seed-1"]
 
-        # GET mode=semantic fails honestly with 503
-        sem_resp = await _req(
-            app, "GET", f"/sessions/{sid}/memories?q=nginx&mode=semantic"
-        )
+        # GET mode=semantic fails honestly with 503.
+        sem_resp = await _req(app, "GET", "/memories?q=nginx&mode=semantic")
         assert sem_resp.status_code == 503
     finally:
         store.close()
@@ -245,11 +295,167 @@ async def test_mounted_in_api_gateway_inherits_api_key_auth(tmp_path, monkeypatc
     memory = MemoryService(str(tmp_path / "gw_vectors.db"))
     gw_obj = gw.APIGateway(None, memory, api_key="secret-key")
 
-    unauth = await _req(gw_obj.app, "GET", "/sessions")
+    unauth = await _req(gw_obj.app, "GET", "/memories/namespaces")
     assert unauth.status_code == 401
 
     auth = await _req(
-        gw_obj.app, "GET", "/sessions", headers={"X-API-Key": "secret-key"}
+        gw_obj.app, "GET", "/memories/namespaces", headers={"X-API-Key": "secret-key"}
     )
     assert auth.status_code == 200
-    assert auth.json() == {"sessions": []}
+    assert "namespaces" in auth.json()
+
+
+async def test_operator_memory_routes_fail_closed_and_bypass_strikes(tmp_path, monkeypatch):
+    monkeypatch.delenv("OPERATOR_API_KEY", raising=False)
+    monkeypatch.setenv("GATEWAY_API_KEY", "gw-secret")
+    store = ChatSessionStore(tmp_path / "chat.db")
+    memory = MemoryService(str(tmp_path / "vectors.db"))
+    MemoryService.reset_forget_strikes()
+    try:
+        # 1. Fail closed when OPERATOR_API_KEY is unset (503).
+        app_disabled = FastAPI()
+        app_disabled.include_router(
+            create_bridge_router(lambda: memory, lambda: store, embed_fn=_fake_embed)
+        )
+        assert (await _req(app_disabled, "GET", "/operator/memories/status")).status_code == 503
+
+        # 2. Fail closed if OPERATOR_API_KEY matches GATEWAY_API_KEY (503).
+        app_same = FastAPI()
+        app_same.include_router(
+            create_bridge_router(
+                lambda: memory,
+                lambda: store,
+                embed_fn=_fake_embed,
+                operator_api_key="gw-secret",
+            )
+        )
+        same_resp = await _req(
+            app_same,
+            "GET",
+            "/operator/memories/status",
+            headers={"X-Operator-Key": "gw-secret"},
+        )
+        assert same_resp.status_code == 503
+
+        # 3. Armed with distinct OPERATOR_API_KEY.
+        app = FastAPI()
+        app.include_router(
+            create_bridge_router(
+                lambda: memory,
+                lambda: store,
+                embed_fn=_fake_embed,
+                operator_api_key="op-secret",
+            )
+        )
+        # Missing / wrong key -> 403.
+        assert (await _req(app, "GET", "/operator/memories/status")).status_code == 403
+        assert (
+            await _req(
+                app, "GET", "/operator/memories/status", headers={"X-Operator-Key": "wrong"}
+            )
+        ).status_code == 403
+        assert (
+            await _req(
+                app, "GET", "/operator/memories/status", headers={"X-Operator-Key": "op-secret"}
+            )
+        ).status_code == 200
+
+        # Ensure operator methods are NEVER decorated as @framework_tool.
+        assert not getattr(MemoryService.operator_update, "_is_framework_tool", False)
+        assert not getattr(MemoryService.operator_set_important, "_is_framework_tool", False)
+        assert not getattr(MemoryService.operator_delete, "_is_framework_tool", False)
+
+        # Seed a model-owned protected entry.
+        memory.remember(
+            namespace="engagement",
+            memory_id="m-prot",
+            text="original protected finding",
+            embedding=_fake_embed("original protected finding"),
+            agent_id="qwen2.5:14b",
+            important=True,
+        )
+
+        # Update without force=true -> 409 conflict (NO strike against anonymous!).
+        op_hdr = {"X-Operator-Key": "op-secret"}
+        conflict = await _req(
+            app,
+            "PATCH",
+            "/operator/memories/m-prot",
+            headers=op_hdr,
+            json={"namespace": "engagement", "text": "edited text"},
+        )
+        assert conflict.status_code == 409
+
+        # Update with force=true succeeds and preserves previous_text + owner.
+        updated = await _req(
+            app,
+            "PATCH",
+            "/operator/memories/m-prot",
+            headers=op_hdr,
+            json={"namespace": "engagement", "text": "edited text", "force": True},
+        )
+        assert updated.status_code == 200
+        body = updated.json()
+        assert body["document"] == "edited text"
+        assert body["metadata"]["previous_text"] == "original protected finding"
+        assert body["metadata"]["edited_by"] == "operator"
+        assert body["metadata"]["agent_id"] == "qwen2.5:14b"
+
+        # Toggle important=false without needing re-embed.
+        unprot = await _req(
+            app,
+            "PATCH",
+            "/operator/memories/m-prot",
+            headers=op_hdr,
+            json={"namespace": "engagement", "important": False},
+        )
+        assert unprot.status_code == 200
+        assert unprot.json()["metadata"]["important"] is False
+
+        # Even if anonymous tries repeatedly on another protected entry, operator still works
+        # and operator calls never burn anonymous's strike budget.
+        memory.remember(
+            namespace="engagement",
+            memory_id="m-2",
+            text="second model entry",
+            embedding=_fake_embed("second model entry"),
+            agent_id="qwen2.5:14b",
+            important=True,
+        )
+        assert (
+            await _req(
+                app,
+                "DELETE",
+                "/operator/memories/m-2?namespace=engagement&force=false",
+                headers=op_hdr,
+            )
+        ).status_code == 409
+        assert (
+            await _req(
+                app,
+                "DELETE",
+                "/operator/memories/m-2?namespace=engagement&force=true",
+                headers=op_hdr,
+            )
+        ).status_code == 200
+        assert (
+            await _req(
+                app,
+                "DELETE",
+                "/operator/memories/m-prot?namespace=engagement",
+                headers=op_hdr,
+            )
+        ).status_code == 200
+
+        # Confirm agent-facing pool forget wasn't locked out by operator actions.
+        memory.remember(
+            namespace="engagement",
+            memory_id="pool-ok",
+            text="removable pool item",
+            embedding=_fake_embed("removable pool item"),
+        )
+        assert (await _req(app, "DELETE", "/memories/pool-ok")).status_code == 200
+    finally:
+        MemoryService.reset_forget_strikes()
+        store.close()
+

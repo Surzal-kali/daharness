@@ -655,18 +655,44 @@
   font: 9px/1 var(--mono);
 }
 
-.memory-distance {
+.memory-owner {
+  color: #71818b;
+  border: 1px solid #71818b;
+  border-radius: 4px;
+  padding: 2px 5px;
+  font: 8px/1 var(--mono);
+}
+
+.memory-protected {
+  color: #fc29ce;
+  border: 1px solid #fc29ce;
+  border-radius: 4px;
+  padding: 2px 5px;
+  font: 8px/1 var(--mono);
+}
+
+.memory-card-actions {
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.memory-edit-form {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.memory-edit-form .field-input {
+  border-color: #71818b;
+  resize: vertical;
+}
+
+.memory-distance {
   color: #71818b;
   font: 9px/1 var(--mono);
-}
-
-.memory-card-head .session-delete {
-  margin-left: auto;
-}
-
-.memory-distance + .session-delete {
-  margin-left: 0;
 }
 
 .memory-doc {

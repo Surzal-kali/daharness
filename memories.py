@@ -411,6 +411,142 @@ class MemoryService:
         collection.delete(ids=[str(memory_id)])
         return f"forgotten: {memory_id} from {namespace}"
 
+    # --- Operator-only memory mutations (NOT @framework_tool) -----------------
+    # Deliberately undecorated so Brain/MCP/tool discovery can never expose
+    # these to a model. Never touches _FORGET_STRIKES / _FORGET_BANNED: human
+    # mistakes must not lock out the agent-facing forget() pool. Callers MUST
+    # gate access behind a separate operator credential or process boundary.
+
+    def operator_update(
+        self,
+        namespace: str,
+        memory_id: str,
+        *,
+        text: str,
+        embedding: list[float],
+        important: bool | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Update an existing memory's text/embedding as the operator.
+
+        Raises ``KeyError`` if missing, ``PermissionError`` if marked
+        ``important`` and ``force`` is False (without adding a strike).
+        """
+        collection = self._get_collection(namespace)
+        result = collection.get(
+            ids=[str(memory_id)],
+            include=["documents", "metadatas"],
+        )
+        ids = result.get("ids") or []
+        if str(memory_id) not in ids:
+            raise KeyError(f"Memory '{memory_id}' not found in namespace '{namespace}'.")
+
+        index = ids.index(str(memory_id))
+        prev_doc = (result.get("documents") or [None])[index]
+        meta = dict((result.get("metadatas") or [None])[index] or {})
+        if _is_important(meta) and not force:
+            raise PermissionError(
+                "Entry is marked important/protected. Confirm with force=true to update."
+            )
+
+        import time as _time
+
+        if prev_doc is not None and prev_doc != text:
+            meta["previous_text"] = prev_doc
+        meta["updated_at"] = _time.time()
+        meta["edited_by"] = "operator"
+        if important is not None:
+            meta["important"] = bool(important)
+
+        collection.upsert(
+            ids=[str(memory_id)],
+            documents=[str(text)],
+            embeddings=[list(embedding)],
+            metadatas=[meta],
+        )
+        logger.info(
+            "[memory:operator] updated %s in namespace '%s' (force=%s)",
+            memory_id,
+            namespace,
+            bool(force),
+        )
+        return {"id": str(memory_id), "document": str(text), "metadata": meta}
+
+    def operator_set_important(
+        self,
+        namespace: str,
+        memory_id: str,
+        important: bool,
+    ) -> dict[str, Any]:
+        """Toggle an entry's ``important`` protection flag without re-embedding."""
+        collection = self._get_collection(namespace)
+        result = collection.get(
+            ids=[str(memory_id)],
+            include=["documents", "metadatas", "embeddings"],
+        )
+        ids = result.get("ids") or []
+        if str(memory_id) not in ids:
+            raise KeyError(f"Memory '{memory_id}' not found in namespace '{namespace}'.")
+
+        index = ids.index(str(memory_id))
+        doc = (result.get("documents") or [""])[index]
+        embedding = (result.get("embeddings") or [None])[index]
+        meta = dict((result.get("metadatas") or [None])[index] or {})
+
+        import time as _time
+
+        meta["important"] = bool(important)
+        meta["updated_at"] = _time.time()
+        meta["edited_by"] = "operator"
+
+        collection.upsert(
+            ids=[str(memory_id)],
+            documents=[doc],
+            embeddings=[list(embedding) if embedding is not None else [0.0]],
+            metadatas=[meta],
+        )
+        logger.info(
+            "[memory:operator] set important=%s on %s in namespace '%s'",
+            bool(important),
+            memory_id,
+            namespace,
+        )
+        return {"id": str(memory_id), "document": doc, "metadata": meta}
+
+    def operator_delete(
+        self,
+        namespace: str,
+        memory_id: str,
+        *,
+        force: bool = False,
+    ) -> str:
+        """Delete a memory entry as the operator without touching strike counters.
+
+        Raises ``KeyError`` if missing, ``PermissionError`` if marked
+        ``important`` and ``force`` is False.
+        """
+        collection = self._get_collection(namespace)
+        result = collection.get(ids=[str(memory_id)], include=["metadatas"])
+        ids = result.get("ids") or []
+        if str(memory_id) not in ids:
+            raise KeyError(f"Memory '{memory_id}' not found in namespace '{namespace}'.")
+
+        index = ids.index(str(memory_id))
+        meta = (result.get("metadatas") or [None])[index] or {}
+        if _is_important(meta) and not force:
+            raise PermissionError(
+                "Entry is marked important/protected. Confirm with force=true to delete."
+            )
+
+        collection.delete(ids=[str(memory_id)])
+        logger.info(
+            "[memory:operator] deleted %s from namespace '%s' (force=%s)",
+            memory_id,
+            namespace,
+            bool(force),
+        )
+        return f"operator deleted: {memory_id} from {namespace}"
+
     @classmethod
     def reset_forget_strikes(cls, agent_id: str | None = None) -> None:
         """Clear forget strike counters. If ``agent_id`` is given, clear only

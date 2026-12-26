@@ -29,8 +29,9 @@ export type MemoryEntry = {
 }
 
 export type MemoryQueryResponse = {
-  session_id: string
   namespace: string
+  session_id: string | null
+  agent_id: string | null
   search_mode: 'list' | 'keyword' | 'semantic' | 'keyword_fallback'
   warning?: string
   memories: MemoryEntry[]
@@ -89,10 +90,13 @@ export function createBridgeClient(baseUrl = DEFAULT_BRIDGE_BASE) {
       return data.sessions
     },
 
-    async createSession(title?: string): Promise<ChatSession> {
+    async createSession(options: { title?: string; model?: string } = {}): Promise<ChatSession> {
+      const body: Record<string, string> = {}
+      if (options.title?.trim()) body.title = options.title.trim()
+      if (options.model?.trim()) body.model = options.model.trim()
       return requestJson<ChatSession>(`${base}/sessions`, {
         method: 'POST',
-        body: JSON.stringify(title ? { title } : {}),
+        body: JSON.stringify(body),
       })
     },
 
@@ -112,50 +116,108 @@ export function createBridgeClient(baseUrl = DEFAULT_BRIDGE_BASE) {
       sessionId: string,
       role: ChatRole,
       content: string,
+      model?: string,
     ): Promise<{ message: ChatMessage; session: ChatSession }> {
+      const body: Record<string, string> = { role, content }
+      if (model?.trim()) body.model = model.trim()
       return requestJson<{ message: ChatMessage; session: ChatSession }>(
         `${base}/sessions/${encodeURIComponent(sessionId)}/chat`,
         {
           method: 'POST',
-          body: JSON.stringify({ role, content }),
+          body: JSON.stringify(body),
         },
       )
     },
 
+    async listNamespaces(): Promise<string[]> {
+      const data = await requestJson<{ namespaces: string[] }>(`${base}/memories/namespaces`)
+      return data.namespaces
+    },
+
     async listOrSearchMemories(
-      sessionId: string,
-      options: { namespace?: string; q?: string; includeShared?: boolean; limit?: number } = {},
+      options: {
+        namespace?: string
+        q?: string
+        agentId?: string
+        sessionId?: string
+        limit?: number
+      } = {},
     ): Promise<MemoryQueryResponse> {
       const params = new URLSearchParams()
       if (options.namespace) params.set('namespace', options.namespace)
       if (options.q?.trim()) params.set('q', options.q.trim())
-      if (options.includeShared) params.set('include_shared', 'true')
+      if (options.agentId?.trim()) params.set('agent_id', options.agentId.trim())
+      if (options.sessionId?.trim()) params.set('session_id', options.sessionId.trim())
       if (options.limit) params.set('limit', String(options.limit))
       const qs = params.toString()
-      return requestJson<MemoryQueryResponse>(
-        `${base}/sessions/${encodeURIComponent(sessionId)}/memories${qs ? `?${qs}` : ''}`,
-      )
+      return requestJson<MemoryQueryResponse>(`${base}/memories${qs ? `?${qs}` : ''}`)
     },
 
-    async remember(
-      sessionId: string,
-      text: string,
-      namespace = 'chat',
-      important = false,
+    async remember(options: {
+      text: string
+      namespace?: string
+      model?: string
+      source?: 'user' | 'assistant' | 'tool' | 'operator'
+      important?: boolean
+    }): Promise<MemoryEntry> {
+      const body: Record<string, unknown> = {
+        text: options.text,
+        namespace: options.namespace || 'engagement',
+        source: options.source || 'user',
+        important: Boolean(options.important),
+      }
+      if (options.model?.trim()) body.model = options.model.trim()
+      return requestJson<MemoryEntry>(`${base}/memories`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      })
+    },
+
+    async forget(
+      memoryId: string,
+      options: { namespace?: string; agentId?: string; model?: string } = {},
+    ): Promise<void> {
+      const params = new URLSearchParams({ namespace: options.namespace || 'engagement' })
+      if (options.agentId?.trim()) params.set('agent_id', options.agentId.trim())
+      if (options.model?.trim()) params.set('model', options.model.trim())
+      await requestJson(`${base}/memories/${encodeURIComponent(memoryId)}?${params}`, {
+        method: 'DELETE',
+      })
+    },
+
+    async operatorStatus(): Promise<{ enabled: boolean }> {
+      return requestJson<{ enabled: boolean }>(`${base}/operator/memories/status`)
+    },
+
+    async operatorUpdateMemory(
+      memoryId: string,
+      options: { namespace?: string; text?: string; important?: boolean; force?: boolean },
     ): Promise<MemoryEntry> {
+      const body: Record<string, unknown> = {
+        namespace: options.namespace || 'engagement',
+        force: Boolean(options.force),
+      }
+      if (options.text !== undefined) body.text = options.text
+      if (options.important !== undefined) body.important = options.important
       return requestJson<MemoryEntry>(
-        `${base}/sessions/${encodeURIComponent(sessionId)}/memories`,
+        `${base}/operator/memories/${encodeURIComponent(memoryId)}`,
         {
-          method: 'POST',
-          body: JSON.stringify({ text, namespace, important }),
+          method: 'PATCH',
+          body: JSON.stringify(body),
         },
       )
     },
 
-    async forget(sessionId: string, memoryId: string, namespace = 'chat'): Promise<void> {
-      const params = new URLSearchParams({ namespace })
+    async operatorDeleteMemory(
+      memoryId: string,
+      options: { namespace?: string; force?: boolean } = {},
+    ): Promise<void> {
+      const params = new URLSearchParams({
+        namespace: options.namespace || 'engagement',
+        force: options.force ? 'true' : 'false',
+      })
       await requestJson(
-        `${base}/sessions/${encodeURIComponent(sessionId)}/memories/${encodeURIComponent(memoryId)}?${params}`,
+        `${base}/operator/memories/${encodeURIComponent(memoryId)}?${params}`,
         { method: 'DELETE' },
       )
     },

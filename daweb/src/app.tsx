@@ -54,13 +54,18 @@ export function App() {
   const [bridgeStatus, setBridgeStatus] = useState<'loading' | 'online' | 'unauthorized' | 'offline'>('loading')
   const [activeTab, setActiveTab] = useState<ViewTab>('chat')
   const [memories, setMemories] = useState<MemoryEntry[]>([])
-  const [memoryNamespace, setMemoryNamespace] = useState('chat')
+  const [memoryNamespace, setMemoryNamespace] = useState('engagement')
+  const [availableNamespaces, setAvailableNamespaces] = useState<string[]>(['engagement'])
+  const [customNamespaceMode, setCustomNamespaceMode] = useState(false)
   const [memoryQuery, setMemoryQuery] = useState('')
   const [memoryDraft, setMemoryDraft] = useState('')
-  const [memoryIncludeShared, setMemoryIncludeShared] = useState(false)
+  const [memoryAgentFilter, setMemoryAgentFilter] = useState('')
   const [memorySearchMode, setMemorySearchMode] = useState('')
   const [memoryWarning, setMemoryWarning] = useState('')
   const [memoryBusy, setMemoryBusy] = useState(false)
+  const [operatorStatus, setOperatorStatus] = useState<'unknown' | 'enabled' | 'disabled' | 'unauthorized'>('unknown')
+  const [editingMemoryId, setEditingMemoryId] = useState<string | null>(null)
+  const [editingMemoryDraft, setEditingMemoryDraft] = useState('')
   const [savedNoticeId, setSavedNoticeId] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -96,14 +101,12 @@ export function App() {
   }, [])
 
   useEffect(() => {
-    if (activeTab === 'memories' && activeSessionId && bridgeStatus === 'online') {
-      void refreshMemories(activeSessionId, memoryNamespace, memoryQuery, memoryIncludeShared)
-    } else if (activeTab === 'memories' && !activeSessionId) {
-      setMemories([])
-      setMemorySearchMode('')
-      setMemoryWarning('')
+    if (activeTab === 'memories' && bridgeStatus === 'online') {
+      void refreshNamespaces()
+      void refreshOperatorStatus()
+      void refreshMemories(memoryNamespace, memoryQuery, memoryAgentFilter)
     }
-  }, [activeTab, activeSessionId, memoryNamespace, memoryIncludeShared, bridgeStatus])
+  }, [activeTab, bridgeStatus])
 
   const canSend = Boolean(baseUrl.trim() && model.trim() && draft.trim() && !busy)
 
@@ -111,7 +114,7 @@ export function App() {
     if (activeSessionId) return activeSessionId
     if (bridgeStatus === 'offline' || bridgeStatus === 'unauthorized') return null
     try {
-      const created = await bridge.createSession()
+      const created = await bridge.createSession({ model: model.trim() || undefined })
       setSessions((current) => upsertSession(current, created))
       setActiveSessionId(created.session_id)
       setBridgeStatus('online')
@@ -153,20 +156,27 @@ export function App() {
     }
   }
 
+  async function refreshNamespaces() {
+    try {
+      const list = await bridge.listNamespaces()
+      setAvailableNamespaces(list.includes('engagement') ? list : ['engagement', ...list])
+    } catch {
+      // Non-fatal: keep existing namespace suggestions.
+    }
+  }
+
   async function refreshMemories(
-    sessionId = activeSessionId,
     namespace = memoryNamespace,
     q = memoryQuery,
-    includeShared = memoryIncludeShared,
+    agentId = memoryAgentFilter,
   ) {
-    if (!sessionId) return
     setMemoryBusy(true)
     setMemoryWarning('')
     try {
-      const result = await bridge.listOrSearchMemories(sessionId, {
-        namespace: namespace.trim() || 'chat',
+      const result = await bridge.listOrSearchMemories({
+        namespace: namespace.trim() || 'engagement',
         q,
-        includeShared,
+        agentId: agentId.trim() || undefined,
       })
       setMemories(result.memories)
       setMemorySearchMode(result.search_mode)
@@ -178,30 +188,41 @@ export function App() {
     }
   }
 
-  async function saveMemory(text: string, noticeKey?: string) {
+  async function saveMemory(
+    text: string,
+    options: { noticeKey?: string; source?: 'user' | 'assistant'; modelTag?: string } = {},
+  ) {
     const clean = text.trim()
     if (!clean) return
     setMemoryBusy(true)
     setError('')
     try {
-      const sessionId = await ensureSession()
-      if (!sessionId) {
-        throw new Error(
-          bridgeStatus === 'unauthorized'
-            ? 'Bridge auth failed (401) — restart Vite with GATEWAY_API_KEY configured.'
-            : 'Bridge is offline — start api_gateway.py to save memories.',
-        )
+      if (bridgeStatus === 'unauthorized') {
+        throw new Error('Bridge auth failed (401) — restart Vite with GATEWAY_API_KEY configured.')
       }
-      await bridge.remember(sessionId, clean, memoryNamespace.trim() || 'chat')
+      if (bridgeStatus === 'offline') {
+        throw new Error('Bridge is offline — start api_gateway.py to save memories.')
+      }
+      const ns = memoryNamespace.trim() || 'engagement'
+      await bridge.remember({
+        text: clean,
+        namespace: ns,
+        source: options.source || 'user',
+        model: options.modelTag,
+      })
       setMemoryDraft('')
-      if (noticeKey) {
-        setSavedNoticeId(noticeKey)
+      setCustomNamespaceMode(false)
+      if (!availableNamespaces.includes(ns)) {
+        setAvailableNamespaces((current) => [...current, ns].sort())
+      }
+      if (options.noticeKey) {
+        setSavedNoticeId(options.noticeKey)
         window.setTimeout(() => {
-          setSavedNoticeId((current) => (current === noticeKey ? null : current))
+          setSavedNoticeId((current) => (current === options.noticeKey ? null : current))
         }, 1600)
       }
       if (activeTab === 'memories') {
-        await refreshMemories(sessionId, memoryNamespace, memoryQuery, memoryIncludeShared)
+        await refreshMemories(memoryNamespace, memoryQuery, memoryAgentFilter)
       }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Failed to save memory.')
@@ -210,13 +231,102 @@ export function App() {
     }
   }
 
-  async function forgetMemory(memoryId: string) {
-    if (!activeSessionId) return
+  async function refreshOperatorStatus() {
+    try {
+      await bridge.operatorStatus()
+      setOperatorStatus('enabled')
+    } catch (caught) {
+      if (caught instanceof BridgeError && caught.status === 503) {
+        setOperatorStatus('disabled')
+      } else if (caught instanceof BridgeError && caught.status === 403) {
+        setOperatorStatus('unauthorized')
+      } else {
+        setOperatorStatus('unknown')
+      }
+    }
+  }
+
+  function isImportantEntry(entry: MemoryEntry): boolean {
+    const val = entry.metadata?.important
+    if (typeof val === 'boolean') return val
+    if (val == null) return false
+    return ['1', 'true', 'yes', 'y'].includes(String(val).trim().toLowerCase())
+  }
+
+  function startEditMemory(entry: MemoryEntry) {
+    setEditingMemoryId(entry.id)
+    setEditingMemoryDraft(entry.document)
+  }
+
+  async function saveEditedMemory(entry: MemoryEntry) {
+    const clean = editingMemoryDraft.trim()
+    if (!clean) return
+    const isProtected = isImportantEntry(entry)
+    let force = false
+    if (isProtected) {
+      if (!window.confirm(`"${entry.id}" is marked important. Overwrite it as operator?`)) {
+        return
+      }
+      force = true
+    }
     setMemoryBusy(true)
     setError('')
     try {
-      await bridge.forget(activeSessionId, memoryId, memoryNamespace.trim() || 'chat')
-      setMemories((current) => current.filter((item) => item.id !== memoryId))
+      const updated = await bridge.operatorUpdateMemory(entry.id, {
+        namespace: memoryNamespace.trim() || 'engagement',
+        text: clean,
+        force,
+      })
+      setMemories((current) => current.map((item) => (item.id === entry.id ? { ...item, ...updated } : item)))
+      setEditingMemoryId(null)
+      setEditingMemoryDraft('')
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Failed to update memory.')
+    } finally {
+      setMemoryBusy(false)
+    }
+  }
+
+  async function toggleImportant(entry: MemoryEntry) {
+    const next = !isImportantEntry(entry)
+    setMemoryBusy(true)
+    setError('')
+    try {
+      const updated = await bridge.operatorUpdateMemory(entry.id, {
+        namespace: memoryNamespace.trim() || 'engagement',
+        important: next,
+      })
+      setMemories((current) => current.map((item) => (item.id === entry.id ? { ...item, ...updated } : item)))
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Failed to update protection flag.')
+    } finally {
+      setMemoryBusy(false)
+    }
+  }
+
+  async function forgetMemory(entry: MemoryEntry) {
+    setMemoryBusy(true)
+    setError('')
+    try {
+      const ns = memoryNamespace.trim() || 'engagement'
+      if (operatorStatus === 'enabled') {
+        const isProtected = isImportantEntry(entry)
+        let force = false
+        if (isProtected) {
+          if (!window.confirm(`"${entry.id}" is marked important. Delete it as operator?`)) {
+            return
+          }
+          force = true
+        }
+        await bridge.operatorDeleteMemory(entry.id, { namespace: ns, force })
+      } else {
+        const owner =
+          entry.metadata && typeof entry.metadata.agent_id === 'string'
+            ? entry.metadata.agent_id
+            : undefined
+        await bridge.forget(entry.id, { namespace: ns, agentId: owner })
+      }
+      setMemories((current) => current.filter((item) => item.id !== entry.id))
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Failed to delete memory.')
     } finally {
@@ -235,10 +345,11 @@ export function App() {
     setError('')
     setBusy(true)
 
+    const modelTag = model.trim() || undefined
     const sessionId = await ensureSession()
     if (sessionId) {
       bridge
-        .appendMessage(sessionId, 'user', content)
+        .appendMessage(sessionId, 'user', content, modelTag)
         .then(({ message, session }) => {
           setSessions((current) => upsertSession(current, session))
           setMessages((current) =>
@@ -295,7 +406,7 @@ export function App() {
 
       if (sessionId) {
         bridge
-          .appendMessage(sessionId, 'assistant', reply)
+          .appendMessage(sessionId, 'assistant', reply, modelTag)
           .then(({ session }) => {
             setSessions((current) => upsertSession(current, session))
           })
@@ -515,7 +626,16 @@ export function App() {
                             {message.role === 'assistant' && bridgeStatus === 'online' && (
                               <button
                                 class="remember-button"
-                                onClick={() => void saveMemory(message.content, noticeKey)}
+                                onClick={() =>
+                                  void saveMemory(message.content, {
+                                    noticeKey,
+                                    source: 'assistant',
+                                    modelTag:
+                                      (typeof message.metadata?.model === 'string'
+                                        ? message.metadata.model
+                                        : model.trim()) || undefined,
+                                  })
+                                }
                                 disabled={memoryBusy}
                               >
                                 {savedNoticeId === noticeKey ? 'Saved' : 'Remember'}
@@ -590,55 +710,107 @@ export function App() {
                 class="memory-search-form"
                 onSubmit={(event) => {
                   event.preventDefault()
-                  void refreshMemories(activeSessionId, memoryNamespace, memoryQuery, memoryIncludeShared)
+                  void refreshMemories(memoryNamespace, memoryQuery, memoryAgentFilter)
                 }}
               >
                 <input
                   class="field-input memory-query-input"
                   type="text"
-                  placeholder="Search memories (semantic with keyword fallback)…"
+                  placeholder="Search pool memories (semantic with keyword fallback)…"
                   value={memoryQuery}
                   onInput={(event) => setMemoryQuery(event.currentTarget.value)}
                 />
+                {customNamespaceMode ? (
+                  <>
+                    <input
+                      class="field-input memory-ns-input"
+                      type="text"
+                      placeholder="new_namespace"
+                      value={memoryNamespace}
+                      onInput={(event) => setMemoryNamespace(event.currentTarget.value)}
+                      aria-label="New memory namespace"
+                    />
+                    <button
+                      class="memory-action-button"
+                      type="button"
+                      onClick={() => {
+                        setCustomNamespaceMode(false)
+                        const fallback = availableNamespaces[0] || 'engagement'
+                        setMemoryNamespace(fallback)
+                        void refreshMemories(fallback, memoryQuery, memoryAgentFilter)
+                      }}
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <select
+                    class="field-input memory-ns-input"
+                    value={availableNamespaces.includes(memoryNamespace) ? memoryNamespace : 'engagement'}
+                    onChange={(event) => {
+                      const val = event.currentTarget.value
+                      if (val === '__new__') {
+                        setCustomNamespaceMode(true)
+                        setMemoryNamespace('')
+                        return
+                      }
+                      setMemoryNamespace(val)
+                      void refreshMemories(val, memoryQuery, memoryAgentFilter)
+                    }}
+                    aria-label="Memory namespace"
+                  >
+                    {availableNamespaces.map((ns) => (
+                      <option value={ns} key={ns}>
+                        {ns}
+                      </option>
+                    ))}
+                    <option value="__new__">+ New namespace…</option>
+                  </select>
+                )}
                 <input
                   class="field-input memory-ns-input"
                   type="text"
-                  placeholder="namespace"
-                  value={memoryNamespace}
-                  onInput={(event) => setMemoryNamespace(event.currentTarget.value)}
-                  aria-label="Memory namespace"
+                  placeholder="owner (all)"
+                  value={memoryAgentFilter}
+                  onInput={(event) => setMemoryAgentFilter(event.currentTarget.value)}
+                  aria-label="Filter by agent id"
                 />
-                <label class="memory-checkbox">
-                  <input
-                    type="checkbox"
-                    checked={memoryIncludeShared}
-                    onChange={(event) => setMemoryIncludeShared(event.currentTarget.checked)}
-                  />
-                  <span>All sessions</span>
-                </label>
-                <button class="memory-action-button" type="submit" disabled={!activeSessionId || memoryBusy}>
+                <button class="memory-action-button" type="submit" disabled={memoryBusy || bridgeStatus !== 'online'}>
                   Search
                 </button>
               </form>
-              {memorySearchMode && (
-                <p class="memory-meta">
-                  Mode: <code>{memorySearchMode}</code>
-                  {memoryWarning ? ` · ${memoryWarning}` : ''}
-                </p>
-              )}
+              <p class="memory-meta">
+                {memorySearchMode ? (
+                  <>
+                    Mode: <code>{memorySearchMode}</code>
+                    {memoryWarning ? ` · ${memoryWarning}` : ''}
+                    {' · '}
+                  </>
+                ) : null}
+                Operator:{' '}
+                <code>
+                  {operatorStatus === 'enabled'
+                    ? 'armed'
+                    : operatorStatus === 'disabled'
+                      ? 'key unset (agent rules only)'
+                      : operatorStatus === 'unauthorized'
+                        ? 'key rejected (403)'
+                        : 'checking'}
+                </code>
+              </p>
             </div>
 
             <form
               class="memory-add-form"
               onSubmit={(event) => {
                 event.preventDefault()
-                void saveMemory(memoryDraft)
+                void saveMemory(memoryDraft, { source: 'user' })
               }}
             >
               <textarea
                 class="field-input"
                 rows={2}
-                placeholder="Store a note or fact in this session's memory…"
+                placeholder="Add to the shared pool (user notes omit agent_id)…"
                 value={memoryDraft}
                 onInput={(event) => setMemoryDraft(event.currentTarget.value)}
               />
@@ -657,32 +829,80 @@ export function App() {
                   ? 'Bridge rejected authentication (401). Set GATEWAY_API_KEY and restart the Vite server.'
                   : 'Bridge is offline. Start api_gateway.py to browse or store memories.'}
               </p>
-            ) : !activeSessionId ? (
-              <p class="memory-empty">Select a saved session or store a note above to create one.</p>
             ) : memories.length === 0 ? (
               <p class="memory-empty">No memories found in namespace “{memoryNamespace}”.</p>
             ) : (
               <ul class="memory-list">
-                {memories.map((entry) => (
-                  <li class="memory-card" key={entry.id}>
-                    <div class="memory-card-head">
-                      <span class="memory-id">{entry.id}</span>
-                      {typeof entry.distance === 'number' && (
-                        <span class="memory-distance">dist {entry.distance.toFixed(3)}</span>
+                {memories.map((entry) => {
+                  const owner =
+                    entry.metadata && typeof entry.metadata.agent_id === 'string'
+                      ? entry.metadata.agent_id
+                      : 'pool'
+                  const isProtected = isImportantEntry(entry)
+                  const isEditing = editingMemoryId === entry.id
+                  return (
+                    <li class="memory-card" key={entry.id}>
+                      <div class="memory-card-head">
+                        <span class="memory-id">{entry.id}</span>
+                        <span class="memory-owner">{owner}</span>
+                        {isProtected && <span class="memory-protected">important</span>}
+                        {typeof entry.distance === 'number' && (
+                          <span class="memory-distance">dist {entry.distance.toFixed(3)}</span>
+                        )}
+                        <div class="memory-card-actions">
+                          {operatorStatus === 'enabled' && (
+                            <>
+                              <button
+                                class="remember-button"
+                                onClick={() => void toggleImportant(entry)}
+                                disabled={memoryBusy}
+                              >
+                                {isProtected ? 'Unprotect' : 'Protect'}
+                              </button>
+                              <button
+                                class="remember-button"
+                                onClick={() =>
+                                  isEditing ? setEditingMemoryId(null) : startEditMemory(entry)
+                                }
+                                disabled={memoryBusy}
+                              >
+                                {isEditing ? 'Cancel' : 'Edit'}
+                              </button>
+                            </>
+                          )}
+                          <button
+                            class="session-delete"
+                            onClick={() => void forgetMemory(entry)}
+                            disabled={memoryBusy}
+                            aria-label={`Delete memory ${entry.id}`}
+                            title="Delete memory"
+                          >
+                            ×
+                          </button>
+                        </div>
+                      </div>
+                      {isEditing ? (
+                        <div class="memory-edit-form">
+                          <textarea
+                            class="field-input"
+                            rows={3}
+                            value={editingMemoryDraft}
+                            onInput={(event) => setEditingMemoryDraft(event.currentTarget.value)}
+                          />
+                          <button
+                            class="memory-action-button primary"
+                            onClick={() => void saveEditedMemory(entry)}
+                            disabled={memoryBusy || !editingMemoryDraft.trim()}
+                          >
+                            Save
+                          </button>
+                        </div>
+                      ) : (
+                        <p class="memory-doc">{entry.document}</p>
                       )}
-                      <button
-                        class="session-delete"
-                        onClick={() => void forgetMemory(entry.id)}
-                        disabled={memoryBusy}
-                        aria-label={`Delete memory ${entry.id}`}
-                        title="Forget memory"
-                      >
-                        ×
-                      </button>
-                    </div>
-                    <p class="memory-doc">{entry.document}</p>
-                  </li>
-                ))}
+                    </li>
+                  )
+                })}
               </ul>
             )}
           </section>
