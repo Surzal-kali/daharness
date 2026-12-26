@@ -1,0 +1,549 @@
+#!/bin/sh
+# daharness-pg(1) — optional engagement-cobweb Postgres lane (cross-distro).
+#
+# Supports two backends:
+#   1. Debian/Kali (pg_createcluster / pg_ctlcluster / pg_lsclusters):
+#      dedicated cluster named 'daharness' on :5433 under
+#      /etc/postgresql/<major>/daharness and /var/lib/postgresql/<major>/daharness.
+#   2. Generic / Arch / Fedora (initdb / pg_ctl fallback):
+#      dedicated cluster on :5433 under $HARNESS_PGDATA (default:
+#      <postgres home>/daharness, e.g. /var/lib/postgres/daharness on Arch)
+#      so the distro's default :5432 cluster stays untouched.
+#
+# In both modes, creates the 'harness' database, runs the init bundle
+# (/usr/share/daharness/postgres/init/) to mint per-lane roles + SECURITY
+# DEFINER purge function + operator registry ACL, and writes the resolved
+# HARNESS_DB_* knobs to /etc/daharness/pg.env (root:daharness 0640).
+#
+# Idempotent: re-init reuses existing lane passwords from pg.env (rotate by
+# moving /etc/daharness/pg.env aside and re-running init), re-runs the SQL
+# bundle, and mirrors HARNESS_DB_HOST into listen_addresses + pg_hba.conf.
+set -u
+
+CLUSTER=daharness
+PORT=5433
+DBNAME=harness
+PG_ENV=/etc/daharness/pg.env
+INIT_DIR=/usr/share/daharness/postgres/init
+PG_UNIT=daharness-pg.service
+
+err() { echo "daharness-pg: $*" >&2; }
+die() { err "$*"; exit 1; }
+
+usage() {
+	cat <<'USAGE'
+daharness-pg — engagement-cobweb Postgres lane (optional; cross-distro)
+
+  daharness-pg init     provision/repair the dedicated cluster (:5433) +
+                        harness db + lane roles; mirror pg.env's
+                        HARNESS_DB_HOST into the cluster bind; write
+                        /etc/daharness/pg.env
+  daharness-pg start    start the 'daharness' cluster
+  daharness-pg stop     stop the 'daharness' cluster (journal rows spool
+                        to ids.db while down, flush on next start)
+  daharness-pg status   cluster + port + env-file state
+
+Run init/start/stop via sudo. Uses pg_createcluster on Debian/Kali and
+falls back to initdb/pg_ctl on Arch/CachyOS/Fedora/etc.
+USAGE
+}
+
+gen_hex() {
+	openssl rand -hex 16 2>/dev/null \
+		|| dd if=/dev/urandom bs=16 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n'
+}
+
+need_root() {
+	[ "$(id -u)" -eq 0 ] || die "$1 must run as root (sudo daharness-pg $1)"
+}
+
+use_debian_clusters() {
+	command -v pg_createcluster >/dev/null 2>&1 \
+		&& command -v pg_ctlcluster >/dev/null 2>&1 \
+		&& command -v pg_lsclusters >/dev/null 2>&1
+}
+
+pg_home_dir() {
+	local home
+	home=$(getent passwd postgres 2>/dev/null | cut -d: -f6)
+	if [ -n "$home" ]; then
+		printf '%s\n' "$home"
+	elif [ -d /var/lib/postgres ]; then
+		printf '%s\n' /var/lib/postgres
+	else
+		printf '%s\n' /var/lib/postgresql
+	fi
+}
+
+pgdata_dir() {
+	if [ -n "${HARNESS_PGDATA:-}" ]; then
+		printf '%s\n' "$HARNESS_PGDATA"
+	else
+		printf '%s/%s\n' "$(pg_home_dir)" "$CLUSTER"
+	fi
+}
+
+pg_sock_dir() {
+	if [ -d /run/postgresql ]; then
+		printf '%s\n' /run/postgresql
+	else
+		printf '%s\n' /run/postgresql
+	fi
+}
+
+ensure_sock_dir() {
+	local sdir
+	sdir=$(pg_sock_dir)
+	if [ ! -d "$sdir" ]; then
+		if command -v systemd-tmpfiles >/dev/null 2>&1 && [ -f /usr/lib/tmpfiles.d/postgresql.conf ]; then
+			systemd-tmpfiles --create /usr/lib/tmpfiles.d/postgresql.conf >/dev/null 2>&1 || true
+		fi
+		if [ ! -d "$sdir" ]; then
+			mkdir -p "$sdir" || die "cannot create $sdir"
+		fi
+	fi
+	chown postgres:postgres "$sdir" 2>/dev/null || true
+	chmod 0775 "$sdir" 2>/dev/null || true
+}
+
+cluster_major() {
+	pg_lsclusters --no-header 2>/dev/null | awk -v c="$CLUSTER" '$2 == c { print $1; exit }'
+}
+
+generic_cluster_exists() {
+	[ -f "$(pgdata_dir)/PG_VERSION" ]
+}
+
+generic_cluster_running() {
+	generic_cluster_exists \
+		&& runuser -u postgres -- pg_ctl -D "$(pgdata_dir)" status >/dev/null 2>&1
+}
+
+systemd_unit_present() {
+	[ -d /run/systemd/system ] \
+		&& command -v systemctl >/dev/null 2>&1 \
+		&& systemctl list-unit-files "$PG_UNIT" >/dev/null 2>&1 \
+		&& [ "$(systemctl show -p LoadState --value "$PG_UNIT" 2>/dev/null)" = "loaded" ]
+}
+
+run_roles_script() {
+	POSTGRES_USER=postgres POSTGRES_DB="$DBNAME" PGPORT="$PORT" \
+	HARNESS_DB_PASSWORD_OPERATOR="$PW_OPERATOR" \
+	HARNESS_DB_PASSWORD_BRAIN="$PW_BRAIN" \
+	HARNESS_DB_PASSWORD_GATEWAY="$PW_GATEWAY" \
+	HARNESS_DB_PASSWORD_REPL="$PW_REPL" \
+	runuser -u postgres -- bash "$INIT_DIR/001_roles.sh"
+}
+
+run_sql() {
+	runuser -u postgres -- psql -q -p "$PORT" -v ON_ERROR_STOP=1 \
+		--dbname="$DBNAME" -f "$1"
+}
+
+wait_ready() {
+	i=0
+	while ! pg_isready -q -p "$PORT" 2>/dev/null; do
+		i=$((i + 1)); [ "$i" -gt 25 ] && return 1
+		sleep 1
+	done
+	return 0
+}
+
+# pg_hba managed block: one scram line per RFC1918 block, comma-jointed
+# lane roles. on = strip + rewrite, off = strip only (loopback bind).
+apply_lane_hba() { # <cluster confdir> on|off
+	local conf="$1/pg_hba.conf" on="$2" fown fmode
+	[ -f "$conf" ] || { err "missing $conf"; return 1; }
+	fown=$(stat -c '%U:%G' "$conf")
+	fmode=$(stat -c '%a' "$conf")
+	HBA_CHANGED=0
+	grep -q '^# BEGIN daharness-pg managed' "$conf" && HBA_CHANGED=1
+	sed -i '/^# BEGIN daharness-pg managed/,/^# END daharness-pg managed/d' "$conf" \
+		|| { err "cannot rewrite $conf"; return 1; }
+	if [ "$on" = on ]; then
+		HBA_CHANGED=1
+		[ "$(tail -n 1 "$conf" | wc -c)" -gt 1 ] && printf '\n' >> "$conf"
+		printf '%s\n' \
+			"# BEGIN daharness-pg managed — lane roles via scram-sha-256 (daharness-pg(1))" \
+			"host ${DBNAME} repl_lane,gateway_lane,brain_lane,harness_operator 172.16.0.0/12 scram-sha-256" \
+			"host ${DBNAME} repl_lane,gateway_lane,brain_lane,harness_operator 10.0.0.0/8 scram-sha-256" \
+			"host ${DBNAME} repl_lane,gateway_lane,brain_lane,harness_operator 192.168.0.0/16 scram-sha-256" \
+			"# END daharness-pg managed" >> "$conf" \
+			|| { err "cannot append lane block to $conf"; return 1; }
+	fi
+	chown "$fown" "$conf" 2>/dev/null
+	chmod "$fmode" "$conf" 2>/dev/null
+	return 0
+}
+
+write_bind_conf() { # <confdir> <host> <default_label>
+	local confdir="$1" host="${2:-127.0.0.1}" default_label="$3" conf want
+	conf="$confdir/conf.d/daharness-pg.conf"
+	: "${BIND_CHG:=0}"
+	case "$host" in
+		0.0.0.0|::|'*') want='*' ;;
+		127.0.0.1|localhost|::1) want="" ;;
+		*) want="$host" ;;
+	esac
+	if [ -n "$want" ]; then
+		BIND_APPLIED=$want
+		mkdir -p "$confdir/conf.d" 2>/dev/null
+		{
+			echo "# managed by daharness-pg(1) — mirrors HARNESS_DB_HOST in ${PG_ENV}"
+			echo "listen_addresses = '$want'"
+		} > "$conf.new"
+		if cmp -s "$conf.new" "$conf"; then
+			rm -f "$conf.new"
+		else
+			mv "$conf.new" "$conf" && chmod 0644 "$conf" && BIND_CHG=1
+		fi
+		HBA_ON=on
+	else
+		BIND_APPLIED="127.0.0.1"
+		if [ -f "$conf" ]; then
+			rm -f "$conf" && BIND_CHG=1
+			echo "bind override removed — cluster back on ${default_label}"
+		fi
+		HBA_ON=off
+	fi
+}
+
+apply_lane_bind_debian() { # <major> <db host>
+	local major="$1" host="${2:-127.0.0.1}" confdir
+	confdir="/etc/postgresql/$major/$CLUSTER"
+	BIND_CHG=0
+	HBA_CHANGED=0
+	write_bind_conf "$confdir" "$host" "the Debian default localhost bind"
+	apply_lane_hba "$confdir" "$HBA_ON" || return 1
+	if [ "$BIND_CHG" = 1 ]; then
+		echo "rebinding cluster ${major}/${CLUSTER} (restart) ..."
+		pg_ctlcluster "$major" "$CLUSTER" restart || { err "cluster restart failed"; return 1; }
+		wait_ready || { err "cluster not ready after restart"; return 1; }
+	elif [ "$HBA_CHANGED" = 1 ]; then
+		pg_ctlcluster "$major" "$CLUSTER" reload >/dev/null 2>&1 \
+			|| err "pg_hba reload skipped (cluster reload failed)"
+	fi
+	return 0
+}
+
+apply_lane_bind_generic() { # <pgdata> <db host>
+	local pgdata="$1" host="${2:-127.0.0.1}"
+	BIND_CHG=0
+	HBA_CHANGED=0
+	write_bind_conf "$pgdata" "$host" "the loopback default bind"
+	chown -R postgres:postgres "$pgdata/conf.d" 2>/dev/null || true
+	apply_lane_hba "$pgdata" "$HBA_ON" || return 1
+	if [ "$BIND_CHG" = 1 ]; then
+		echo "rebinding cluster ${CLUSTER} (${pgdata}) (restart) ..."
+		runuser -u postgres -- pg_ctl -D "$pgdata" -l "$pgdata/postgresql.log" -m fast restart \
+			|| { err "cluster restart failed"; return 1; }
+		wait_ready || { err "cluster not ready after restart"; return 1; }
+	elif [ "$HBA_CHANGED" = 1 ]; then
+		runuser -u postgres -- pg_ctl -D "$pgdata" reload >/dev/null 2>&1 \
+			|| err "pg_hba reload skipped (cluster reload failed)"
+	fi
+	return 0
+}
+
+ensure_generic_conf() { # <pgdata>
+	local pgdata="$1" pconf="$1/postgresql.conf" base_conf="$1/conf.d/00-daharness-base.conf" sdir
+	sdir=$(pg_sock_dir)
+	mkdir -p "$pgdata/conf.d" || die "cannot create $pgdata/conf.d"
+	if ! grep -Eq "^[[:space:]]*include_dir[[:space:]]*=[[:space:]]*'conf\.d'" "$pconf"; then
+		printf "\n# Managed by daharness-pg(1)\ninclude_dir = 'conf.d'\n" >> "$pconf"
+	fi
+	cat > "$base_conf" <<EOF
+# Managed by daharness-pg(1) — dedicated cluster config (leaves :5432 untouched)
+port = ${PORT}
+listen_addresses = '127.0.0.1'
+unix_socket_directories = '${sdir}'
+EOF
+	chown -R postgres:postgres "$pgdata/conf.d"
+	chmod 0750 "$pgdata/conf.d"
+	chmod 0644 "$base_conf"
+	chown postgres:postgres "$pconf"
+}
+
+finish_init_bundle() { # <cluster_label> <remediation_hint>
+	local cluster_label="$1" restart_hint="$2"
+
+	export PGPORT="$PORT"
+	wait_ready || die "cluster did not become ready on :${PORT}"
+
+	DB_PRESENT=$(runuser -u postgres -- psql -p "$PORT" -tAc \
+		"SELECT 1 FROM pg_database WHERE datname='${DBNAME}'" 2>&1) \
+		|| die "cannot query pg_database on ${cluster_label} (:${PORT}): ${DB_PRESENT}"
+	if ! printf '%s' "$DB_PRESENT" | grep -q 1; then
+		runuser -u postgres -- createdb -p "$PORT" "$DBNAME" \
+			|| die "createdb ${DBNAME} failed"
+		echo "created database '${DBNAME}'"
+	fi
+
+	# Reuse existing lane knobs + passwords when pg.env is present.
+	if [ -f "$PG_ENV" ]; then
+		# shellcheck disable=SC1090
+		. "$PG_ENV"
+		if [ "${HARNESS_DB_PASSWORD_OPERATOR:-}" ] && [ "${HARNESS_DB_PASSWORD_BRAIN:-}" ] \
+			&& [ "${HARNESS_DB_PASSWORD_GATEWAY:-}" ] && [ "${HARNESS_DB_PASSWORD_REPL:-}" ]; then
+			echo "reusing existing lane knobs + passwords from ${PG_ENV}"
+		fi
+	fi
+	PW_OPERATOR=${HARNESS_DB_PASSWORD_OPERATOR:-$(gen_hex)}
+	PW_BRAIN=${HARNESS_DB_PASSWORD_BRAIN:-$(gen_hex)}
+	PW_GATEWAY=${HARNESS_DB_PASSWORD_GATEWAY:-$(gen_hex)}
+	PW_REPL=${HARNESS_DB_PASSWORD_REPL:-$(gen_hex)}
+	: "${PW_OPERATOR:?gen_hex failed}" "${PW_BRAIN:?gen_hex failed}" \
+		"${PW_GATEWAY:?gen_hex failed}" "${PW_REPL:?gen_hex failed}"
+	DB_HOST="${HARNESS_DB_HOST:-127.0.0.1}"
+	DB_PORT="${HARNESS_DB_PORT:-$PORT}"
+
+	if [ "$DB_PORT" = "$PORT" ]; then
+		if [ "$BACKEND" = "debian" ]; then
+			apply_lane_bind_debian "$MAJOR" "$DB_HOST" || die "cluster bind wiring failed"
+		else
+			apply_lane_bind_generic "$PGDATA" "$DB_HOST" || die "cluster bind wiring failed"
+		fi
+	else
+		echo "pg.env points the lane at a foreign server (HARNESS_DB_PORT=${DB_PORT}, not :${PORT}) — local cluster bind untouched"
+	fi
+
+	echo "running init bundle (roles, schemas, functions, operator ACL) ..."
+	run_roles_script || die "001_roles.sh failed (bundle output above)"
+	run_sql "$INIT_DIR/002_schemas.sql" || die "002_schemas.sql failed"
+	run_sql "$INIT_DIR/003_functions.sql" || die "003_functions.sql failed"
+	run_sql "$INIT_DIR/004_operator_registry_acl.sql" || die "004_operator_registry_acl.sql failed"
+	run_sql "$INIT_DIR/005_stream_diary.sql" || die "005_stream_diary.sql failed"
+
+	mkdir -p "$(dirname "$PG_ENV")"
+	umask 027
+	{
+		echo "# daharness engagement-cobweb lane — generated by 'daharness-pg init'."
+		echo "# Sourced by the systemd units (EnvironmentFile=-) and by operator"
+		echo "# shells that run the REPL (. ${PG_ENV}). Rotate: move this file"
+		echo "# aside, re-run init, restart daharness units."
+		echo "HARNESS_DB_HOST=${DB_HOST}"
+		echo "HARNESS_DB_PORT=${DB_PORT}"
+		echo "HARNESS_DB_NAME=${DBNAME}"
+		echo "HARNESS_DB_PASSWORD_OPERATOR=${PW_OPERATOR}"
+		echo "HARNESS_DB_PASSWORD_BRAIN=${PW_BRAIN}"
+		echo "HARNESS_DB_PASSWORD_GATEWAY=${PW_GATEWAY}"
+		echo "HARNESS_DB_PASSWORD_REPL=${PW_REPL}"
+	} > "${PG_ENV}.new" || die "cannot write ${PG_ENV}.new"
+	chown root:daharness "${PG_ENV}.new" 2>/dev/null \
+		|| err "group 'daharness' missing; leaving ${PG_ENV}.new root:root"
+	chmod 0640 "${PG_ENV}.new"
+	mv "${PG_ENV}.new" "$PG_ENV"
+
+	case "${BIND_APPLIED:-127.0.0.1}" in
+		'*')
+			bind_txt="0.0.0.0:${PORT} (listen '*', managed hba for lane roles)"
+			probe_host=127.0.0.1
+			;;
+		127.0.0.1)
+			bind_txt="127.0.0.1:${PORT} (host lanes only)"
+			probe_host=127.0.0.1
+			;;
+		*)
+			bind_txt="${BIND_APPLIED}:${PORT} (pinned bind)"
+			probe_host="$BIND_APPLIED"
+			;;
+	esac
+
+	cat <<EOF
+engagement-Postgres lane is up (${BACKEND}):
+  cluster ${cluster_label} on ${bind_txt}, database ${DBNAME}
+  lane knobs written to ${PG_ENV} (root:daharness 0640)
+  restart the daharness units to pick them up:
+    ${restart_hint}
+  probe (host lane):
+    PGPASSWORD=\$(grep ^HARNESS_DB_PASSWORD_REPL ${PG_ENV} | cut -d= -f2) \\
+      psql -h ${probe_host} -p ${PORT} -U repl_lane -d ${DBNAME} -c 'select 1'
+EOF
+}
+
+cmd_init_debian() {
+	BACKEND=debian
+	MAJOR=$(cluster_major)
+	if [ -z "$MAJOR" ]; then
+		MAJOR=$(psql --version | sed -n 's/^psql (PostgreSQL) \([0-9]*\).*/\1/p')
+		[ -n "$MAJOR" ] || die "cannot detect a server major (psql --version) — is postgresql installed?"
+		echo "creating dedicated cluster '${CLUSTER}' (PostgreSQL ${MAJOR}, port ${PORT}) ..."
+		pg_createcluster --start -p "$PORT" "$MAJOR" "$CLUSTER" >/dev/null \
+			|| die "pg_createcluster failed for ${MAJOR}/${CLUSTER}"
+	else
+		echo "cluster ${MAJOR}/${CLUSTER} exists; ensuring it is running ..."
+		pg_ctlcluster "$MAJOR" "$CLUSTER" start 2>/dev/null || true
+	fi
+
+	if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+		if ! systemctl is-enabled postgresql.service >/dev/null 2>&1; then
+			systemctl preset postgresql.service >/dev/null 2>&1 \
+				|| systemctl enable postgresql.service >/dev/null 2>&1 \
+				|| err "could not enable postgresql.service — run: sudo systemctl enable postgresql.service"
+			echo "postgresql.service re-armed for boot (was disabled)"
+		fi
+	fi
+
+	finish_init_bundle "${MAJOR}/${CLUSTER}" "sudo systemctl restart daharness daharness-kernel"
+}
+
+cmd_init_generic() {
+	BACKEND=initdb
+	for tool in initdb pg_ctl psql createdb; do
+		command -v "$tool" >/dev/null 2>&1 || {
+			err "missing $tool — install PostgreSQL first:"
+			die "  Arch/CachyOS: sudo pacman -S postgresql | Fedora: sudo dnf install postgresql-server"
+		}
+	done
+	id postgres >/dev/null 2>&1 || die "system user 'postgres' not found — install the postgresql server package"
+
+	PGDATA=$(pgdata_dir)
+	ensure_sock_dir
+
+	if [ ! -f "$PGDATA/PG_VERSION" ]; then
+		echo "creating dedicated cluster '${CLUSTER}' at ${PGDATA} (port ${PORT}) ..."
+		mkdir -p "$PGDATA" || die "cannot create $PGDATA"
+		chown postgres:postgres "$PGDATA" || die "cannot chown $PGDATA"
+		chmod 0700 "$PGDATA"
+		runuser -u postgres -- initdb -D "$PGDATA" \
+			--auth-local=peer --auth-host=scram-sha-256 --encoding=UTF8 \
+			|| die "initdb failed for ${PGDATA}"
+	else
+		echo "cluster '${CLUSTER}' exists at ${PGDATA}; ensuring config and status ..."
+	fi
+
+	ensure_generic_conf "$PGDATA"
+
+	if ! generic_cluster_running; then
+		runuser -u postgres -- pg_ctl -D "$PGDATA" -l "$PGDATA/postgresql.log" start \
+			|| die "pg_ctl start failed (check ${PGDATA}/postgresql.log)"
+	fi
+
+	MAJOR=$(cat "$PGDATA/PG_VERSION" 2>/dev/null || echo "?")
+	finish_init_bundle "${MAJOR}/${CLUSTER} (${PGDATA})" "sudo systemctl restart daharness daharness-kernel"
+
+	if systemd_unit_present; then
+		if ! systemctl is-enabled "$PG_UNIT" >/dev/null 2>&1; then
+			systemctl enable "$PG_UNIT" >/dev/null 2>&1 \
+				|| err "could not enable ${PG_UNIT} — run: sudo systemctl enable ${PG_UNIT}"
+			echo "enabled ${PG_UNIT} for boot"
+		fi
+		# Hand off to systemd so systemctl status/stop/restart own the PID.
+		if ! systemctl is-active "$PG_UNIT" >/dev/null 2>&1 && generic_cluster_running; then
+			runuser -u postgres -- pg_ctl -D "$PGDATA" -m fast stop >/dev/null 2>&1 || true
+			systemctl start "$PG_UNIT" >/dev/null 2>&1 \
+				|| err "could not hand off to ${PG_UNIT} — run: sudo systemctl start ${PG_UNIT}"
+		fi
+	else
+		echo "note: no ${PG_UNIT} unit installed; start on reboot via 'sudo daharness-pg start' or install daharness-pg.service"
+	fi
+}
+
+cmd_init() {
+	need_root init
+	[ -d "$INIT_DIR" ] || die "init bundle missing: $INIT_DIR"
+	if use_debian_clusters; then
+		cmd_init_debian
+	else
+		cmd_init_generic
+	fi
+}
+
+cmd_start() {
+	need_root start
+	if use_debian_clusters; then
+		MAJOR=$(cluster_major)
+		[ -n "$MAJOR" ] || die "no '${CLUSTER}' cluster yet — run: sudo daharness-pg init"
+		pg_ctlcluster "$MAJOR" "$CLUSTER" start
+		echo "cluster ${MAJOR}/${CLUSTER} started on :${PORT}"
+		return 0
+	fi
+	PGDATA=$(pgdata_dir)
+	[ -f "$PGDATA/PG_VERSION" ] || die "no '${CLUSTER}' cluster at ${PGDATA} — run: sudo daharness-pg init"
+	ensure_sock_dir
+	if generic_cluster_running; then
+		echo "cluster '${CLUSTER}' (${PGDATA}) already running on :${PORT}"
+		return 0
+	fi
+	if systemd_unit_present; then
+		systemctl start "$PG_UNIT"
+	else
+		runuser -u postgres -- pg_ctl -D "$PGDATA" -l "$PGDATA/postgresql.log" start
+	fi
+	echo "cluster '${CLUSTER}' (${PGDATA}) started on :${PORT}"
+}
+
+cmd_stop() {
+	need_root stop
+	if use_debian_clusters; then
+		MAJOR=$(cluster_major)
+		[ -n "$MAJOR" ] || die "no '${CLUSTER}' cluster to stop"
+		pg_ctlcluster "$MAJOR" "$CLUSTER" stop
+		echo "cluster ${MAJOR}/${CLUSTER} stopped (journal rows spool to ids.db while down)"
+		return 0
+	fi
+	PGDATA=$(pgdata_dir)
+	[ -f "$PGDATA/PG_VERSION" ] || die "no '${CLUSTER}' cluster at ${PGDATA} to stop"
+	if systemd_unit_present && systemctl is-active "$PG_UNIT" >/dev/null 2>&1; then
+		systemctl stop "$PG_UNIT"
+	elif generic_cluster_running; then
+		runuser -u postgres -- pg_ctl -D "$PGDATA" -m fast stop
+	else
+		echo "cluster '${CLUSTER}' (${PGDATA}) is already stopped"
+		return 0
+	fi
+	echo "cluster '${CLUSTER}' (${PGDATA}) stopped (journal rows spool to ids.db while down)"
+}
+
+cmd_status() {
+	if use_debian_clusters; then
+		echo "backend: debian (pg_createcluster)"
+		if pg_lsclusters --no-header 2>/dev/null | grep -q " ${CLUSTER} "; then
+			pg_lsclusters --no-header 2>/dev/null | grep " ${CLUSTER} "
+		else
+			echo "cluster '${CLUSTER}': not provisioned (lane off; SQLite stores active)"
+			return 0
+		fi
+		MAJOR=$(cluster_major)
+		conf="/etc/postgresql/${MAJOR}/${CLUSTER}/conf.d/daharness-pg.conf"
+	else
+		PGDATA=$(pgdata_dir)
+		echo "backend: initdb/pg_ctl (${PGDATA})"
+		if [ ! -f "$PGDATA/PG_VERSION" ]; then
+			echo "cluster '${CLUSTER}': not provisioned (lane off; SQLite stores active)"
+			return 0
+		fi
+		MAJOR=$(cat "$PGDATA/PG_VERSION" 2>/dev/null || echo "?")
+		if generic_cluster_running; then
+			echo "cluster ${MAJOR}/${CLUSTER}: online (port ${PORT})"
+		else
+			echo "cluster ${MAJOR}/${CLUSTER}: stopped (port ${PORT})"
+		fi
+		conf="${PGDATA}/conf.d/daharness-pg.conf"
+	fi
+
+	if [ -f "$conf" ]; then
+		echo "bind: $(sed -n "s/^listen_addresses *= *//p" "$conf" | head -1 | tr -d "'")"
+	else
+		echo "bind: 127.0.0.1 (default loopback)"
+	fi
+	if pg_isready -q -p "$PORT" 2>/dev/null; then
+		echo "unix socket .s.PGSQL.${PORT}: ready"
+	else
+		echo "unix socket .s.PGSQL.${PORT}: NOT ready"
+	fi
+	if [ -f "$PG_ENV" ]; then
+		echo "knobs: ${PG_ENV} present ($(stat -c '%U:%a' "$PG_ENV" 2>/dev/null))"
+	else
+		echo "knobs: ${PG_ENV} missing (units cannot reach the lane yet)"
+	fi
+}
+
+case "${1:-}" in
+	init)   shift; cmd_init "$@" ;;
+	start)  shift; cmd_start "$@" ;;
+	stop)   shift; cmd_stop "$@" ;;
+	status) shift; cmd_status "$@" ;;
+	-h|--help|help) usage ;;
+	*) usage >&2; exit 2 ;;
+esac

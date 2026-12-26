@@ -83,3 +83,12 @@ dabooks/*
 wtf/
 ideas.md
 
+####new arrivals
+arch/src
+arch/pkg
+*.pkg.tar.zst
+*.whl
+*.tar.gz
+*.zip
+*.tar.bz2
+*.tar.xz

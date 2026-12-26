@@ -1,0 +1,233 @@
+# Maintainer: surzal
+# Arch / CachyOS PKGBUILD for daharness (with BlackArch optional tools).
+#
+# By default this builds from the sibling checkout at ../daharness. Override
+# with DAHARNESS_SRC=/path/to/daharness makepkg -si if needed.
+#
+# Package names verified against Arch / CachyOS / BlackArch sync DBs.
+# pymetasploit3 is absent from pacman repos and Arch ships python-mcp 2.x while
+# daharness targets mcp==1.29.0, so both are fetched via source=() with their
+# PyPI sha256 and installed into /usr/share/daharness/vendor during package()
+# (tracked by pacman; no network/pip calls in post_install).
+
+pkgname=daharness
+pkgver=0.2.0
+pkgrel=3
+pkgdesc='Headless, MCP-capable orchestration harness for authorized security research'
+arch=('x86_64' 'aarch64')
+url='https://github.com/Surzal-kali/dadeb'
+license=('GPL-3.0-or-later')
+
+depends=(
+  'python'
+  'python-pip'
+  'nmap'
+  'openssl'
+  'python-beautifulsoup4'
+  'python-cryptography'
+  'python-dnspython'
+  'python-dotenv'
+  'python-fastapi'
+  'python-httpx'
+  'python-jupyter-client'
+  'impacket'
+  'python-ipykernel'
+  'ipython'
+  'python-paramiko'
+  'python-prompt_toolkit'
+  'python-pyasn1'
+  'python-pydantic'
+  'python-pymysql'
+  'python-requests'
+  'python-scapy'
+  'python-starlette'
+  'python-urllib3'
+  'uvicorn'
+  'python-psutil'
+  'python-numpy'
+  'python-anyio'
+  'python-httpx-sse'
+  'python-jsonschema'
+  'python-pydantic-settings'
+  'python-pyjwt'
+  'python-python-multipart'
+  'python-sse-starlette'
+  'python-typing_extensions'
+  'python-typing-inspection'
+  'python-msgpack'
+  'python-retry'
+  'python-pyopenssl'
+)
+
+makedepends=('gcc' 'python-setuptools' 'python-wheel')
+
+optdepends=(
+  'postgresql: engagement/journal Postgres lane on :5433 (run: sudo daharness-pg init)'
+  'python-psycopg: Postgres driver for the engagement/journal lane'
+  'metasploit: msfconsole/msfrpcd/msfvenom lane (BlackArch)'
+  'zaproxy: OWASP ZAP web scanning sidecar (BlackArch)'
+  'jadx: APK/DEX decompilation lane (BlackArch)'
+  'java-runtime: Java runtime for jadx and zaproxy'
+  'radare2: binary static analysis lane'
+  'r2ghidra: radare2 Ghidra decompiler plugin (pdg)'
+  'amass: subdomain enumeration lane (BlackArch)'
+  'exploitdb: searchsploit offline Exploit-DB lookup (BlackArch)'
+  'ffuf: web fuzzing lane (BlackArch)'
+  'hydra: credential brute-force lane (BlackArch)'
+  'sqlmap: SQL injection testing lane (BlackArch)'
+  'masscan: fast raw-socket port scanning'
+  'hashcat: GPU/CPU password cracking'
+  'john: John the Ripper password cracking'
+  'openldap: ldapsearch client for auxiliaries/ldap_search.py'
+  'seclists: SecLists wordlists (BlackArch)'
+  'dirb: dirb wordlists (BlackArch)'
+  'dirbuster: dirbuster wordlists (BlackArch)'
+  'wfuzz: wfuzz wordlists (BlackArch)'
+  'dnsrecon: dnsrecon wordlists (BlackArch)'
+  'python-pytest: run tests / daharness-repl selftest'
+  'rust: optional Rust crates under /usr/share/daharness/rust/'
+  'libpcap: live wire capture for rust/pcap'
+)
+
+backup=('etc/daharness/daharness.env')
+install=daharness.install
+noextract=('mcp-1.29.0-py3-none-any.whl')
+source=(
+  'daharness-pg'
+  'daharness-pg.service'
+  'daharness.sysusers'
+  'daharness.tmpfiles'
+  'https://files.pythonhosted.org/packages/source/p/pymetasploit3/pymetasploit3-1.0.6.tar.gz'
+  'https://files.pythonhosted.org/packages/01/c8/248b201f6d753d69fd5d6506011abbb35a946d9142b2ae311a948fd0be3d/mcp-1.29.0-py3-none-any.whl'
+)
+sha256sums=(
+  'SKIP'
+  'SKIP'
+  'SKIP'
+  'SKIP'
+  'cb8601428eaf6befcd12e13e0967ae7a8d1a1081c49c465806bd561fdd2a1f14'
+  'f5a075bb611f23d6f4d080c6a1699fa62772eebc562ba9e66b306ddde1c755f7'
+)
+
+_resolve_srcdir() {
+  printf '%s\n' "${DAHARNESS_SRC:-$startdir/..}"
+}
+
+build() {
+  local src
+  src="$(_resolve_srcdir)"
+  if [ ! -f "$src/bootstrap.py" ]; then
+    echo "daharness PKGBUILD: source checkout not found at $src" >&2
+    return 1
+  fi
+  gcc -shared -fPIC -O2 \
+    -o "$srcdir/frameit.so" \
+    "$src/listeners/plugins/frameit.c"
+}
+
+package() {
+  local src d
+  src="$(_resolve_srcdir)"
+  #[ ] TODO: when adding official folders to the system package, come back here and name the folder. 
+  install -d -m 0755 "$pkgdir/usr/share/daharness"
+  for d in daharness utils auxiliaries payloads listeners replkit tests; do
+    cp -a "$src/$d" "$pkgdir/usr/share/daharness/"
+  done
+  cp -a -- "$src"/*.py "$pkgdir/usr/share/daharness/"
+
+  # Install built C plugin without dirtying the source checkout.
+  install -D -m 0755 "$srcdir/frameit.so" \
+    "$pkgdir/usr/share/daharness/listeners/plugins/frameit.so"
+
+  # Vendor pymetasploit3 and mcp==1.29.0 directly into the package (tracked by
+  # pacman; runtime deps come from pacman, and sitecustomize.py prepends
+  # vendor/ so mcp 1.x shadows any system python-mcp 2.x).
+  install -d -m 0755 "$pkgdir/usr/share/daharness/vendor"
+  /usr/bin/python3 -m pip install --no-cache-dir --no-deps \
+    --no-build-isolation --break-system-packages \
+    --target "$pkgdir/usr/share/daharness/vendor" \
+    "$srcdir/pymetasploit3-1.0.6" \
+    "$srcdir/mcp-1.29.0-py3-none-any.whl"
+
+  # dacustoms scaffold + scope templates.
+  install -d -m 0755 "$pkgdir/usr/share/daharness/packaging/dacustoms"
+  cp -a "$src/packaging/dacustoms/"* "$pkgdir/usr/share/daharness/packaging/dacustoms/"
+
+  install -D -m 0644 "$src/packaging/examples/scope/lab_local-lab.json" \
+    "$pkgdir/usr/share/daharness/examples/scope/lab_local-lab.json"
+  install -D -m 0644 "$src/packaging/examples/scope/armed_packet_scope.json" \
+    "$pkgdir/usr/share/daharness/examples/scope/armed_packet_scope.json"
+
+  install -D -m 0644 "$src/.env.example" "$pkgdir/usr/share/daharness/.env.example"
+  install -m 0644 "$src/pyproject.toml" "$pkgdir/usr/share/daharness/pyproject.toml"
+
+  # Config & login-shell plumbing.
+  install -D -m 0644 "$src/packaging/etc/daharness.env" \
+    "$pkgdir/etc/daharness/daharness.env"
+  install -D -m 0644 "$src/packaging/profile/daharness.sh" \
+    "$pkgdir/etc/profile.d/daharness.sh"
+
+  # CLI wrappers (cross-distro daharness-pg replaces Debian-only version).
+  install -D -m 0755 "$src/packaging/bin/daharness" "$pkgdir/usr/bin/daharness"
+  install -D -m 0755 "$src/packaging/bin/daharness-kernel" "$pkgdir/usr/bin/daharness-kernel"
+  install -D -m 0755 "$src/packaging/bin/daharness-repl" "$pkgdir/usr/bin/daharness-repl"
+  install -D -m 0755 "$src/packaging/bin/daharness-index" "$pkgdir/usr/bin/daharness-index"
+  install -D -m 0755 "$src/packaging/bin/daharness-rust" "$pkgdir/usr/bin/daharness-rust"
+  install -D -m 0755 "$srcdir/daharness-pg" "$pkgdir/usr/bin/daharness-pg"
+
+  # Stub generator + import floor driver.
+  install -D -m 0644 "$src/scripts/gen_repl_stubs.py" \
+    "$pkgdir/usr/share/daharness/scripts/gen_repl_stubs.py"
+  install -D -m 0644 "$src/scripts/pyright_typeshed_builtins.pyi" \
+    "$pkgdir/usr/share/daharness/scripts/pyright_typeshed_builtins.pyi"
+  install -D -m 0644 "$src/packaging/l2_import_floor.py" \
+    "$pkgdir/usr/share/daharness/packaging/l2_import_floor.py"
+
+  # Portable Postgres init bundle (used by daharness-pg init).
+  install -d -m 0755 "$pkgdir/usr/share/daharness/postgres/init"
+  install -m 0644 \
+    "$src/packaging/postgres/init/001_roles.sh" \
+    "$src/packaging/postgres/init/002_schemas.sql" \
+    "$src/packaging/postgres/init/003_functions.sql" \
+    "$src/packaging/postgres/init/004_operator_registry_acl.sql" \
+    "$src/packaging/postgres/init/005_stream_diary.sql" \
+    "$pkgdir/usr/share/daharness/postgres/init/"
+
+  # Rust crate sources (build artifacts/sockets pruned).
+  install -d -m 0755 "$pkgdir/usr/share/daharness/rust"
+  for d in scratch pcap brain; do
+    cp -a "$src/rust/$d" "$pkgdir/usr/share/daharness/rust/"
+  done
+  find "$pkgdir/usr/share/daharness/rust" -type d \
+    \( -name target -o -name run \) -prune -exec rm -rf {} +
+  find "$pkgdir/usr/share/daharness/rust" -type s -delete
+
+  # systemd units, sysusers, and tmpfiles (Arch canonical paths).
+  install -D -m 0644 "$src/packaging/systemd/daharness.service" \
+    "$pkgdir/usr/lib/systemd/system/daharness.service"
+  # Also sweep orphaned msfrpcd on restart/crash (upstream ExecStartPre only
+  # sweeps ZAP and thebrain.py, leaving msfrpcd holding :55553 under KillMode=process).
+  sed -i "s|kill -9 \$pids 2>/dev/null \|\| true; }'$|kill -9 \$pids 2>/dev/null \|\| true; }; pids=\$(pgrep -u \"\$uid\" -f \"[m]sfrpcd\" \|\| true); [ -z \"\$pids\" ] \|\| { kill \$pids 2>/dev/null; sleep 2; kill -9 \$pids 2>/dev/null \|\| true; }'|" \
+    "$pkgdir/usr/lib/systemd/system/daharness.service"
+  install -D -m 0644 "$src/packaging/systemd/daharness-kernel.service" \
+    "$pkgdir/usr/lib/systemd/system/daharness-kernel.service"
+  install -D -m 0644 "$srcdir/daharness-pg.service" \
+    "$pkgdir/usr/lib/systemd/system/daharness-pg.service"
+  install -D -m 0644 "$srcdir/daharness.sysusers" \
+    "$pkgdir/usr/lib/sysusers.d/daharness.conf"
+  install -D -m 0644 "$srcdir/daharness.tmpfiles" \
+    "$pkgdir/usr/lib/tmpfiles.d/daharness.conf"
+
+  install -d -m 0755 "$pkgdir/usr/share/doc/daharness/systemd-user"
+  install -m 0644 "$src/packaging/systemd/user/"*.service \
+    "$pkgdir/usr/share/doc/daharness/systemd-user/"
+
+  # Man pages.
+  install -d -m 0755 "$pkgdir/usr/share/man/man1" "$pkgdir/usr/share/man/man7"
+  install -m 0644 "$src/packaging/man/"*.1 "$pkgdir/usr/share/man/man1/"
+  install -m 0644 "$src/packaging/man/"*.7 "$pkgdir/usr/share/man/man7/"
+
+  # Prune any stray __pycache__ copied from the checkout before compiling.
+  find "$pkgdir/usr/share/daharness" -type d -name '__pycache__' -prune -exec rm -rf {} +
+  /usr/bin/python3 -m compileall -q -f -s "$pkgdir" "$pkgdir/usr/share/daharness"
+}

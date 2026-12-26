@@ -1,0 +1,97 @@
+x-daharness-base: &daharness-base
+  build:
+    context: .
+    dockerfile: kali.Dockerfile
+  image: daharness-kali:local
+  init: true
+  restart: unless-stopped
+  network_mode: host
+  gpus: all
+  cap_add:
+    - NET_RAW
+    - NET_ADMIN
+    - NET_BIND_SERVICE
+  working_dir: /workspace/daharness
+  environment: &daharness-environment
+    WORKSPACE_ROOT: /var/lib/daharness
+    PYTHONPATH: /workspace/daharness
+    BRAIN_SOCKET: /workspace/daharness/run/brain.sock
+    DACUSTOMS_DIR: /var/lib/daharness/dacustoms
+    NVIDIA_VISIBLE_DEVICES: all
+    NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    PYTHONUNBUFFERED: "1"
+  volumes:
+    - .:/workspace/daharness
+    - daharness-state:/var/lib/daharness
+    - ./dacustoms:/var/lib/daharness/dacustoms
+    - daharness-pg-config:/etc/daharness
+  stop_grace_period: 30s
+
+services:
+  daharness:
+    <<: *daharness-base
+    command: ["/usr/local/bin/daharness-container-entrypoint"]
+    stop_grace_period: 45s
+    volumes:
+      - .:/workspace/daharness:ro
+      - daharness-state:/var/lib/daharness
+      - ./dacustoms:/var/lib/daharness/dacustoms
+      - daharness-pg-config:/etc/daharness
+      - daharness-pg-etc:/etc/postgresql
+      - daharness-pg-data:/var/lib/postgresql
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import os,socket; s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect(os.environ['BRAIN_SOCKET']); s.close()"
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 45s
+
+  jupyter:
+    <<: *daharness-base
+    environment:
+      <<: *daharness-environment
+      JUPYTER_RUNTIME_DIR: /var/lib/daharness/jupyter-runtime
+    command:
+      - jupyter
+      - server
+      - --no-browser
+      - --ip=127.0.0.1
+      - --port=8888
+      - --ServerApp.allow_root=True
+      - --ServerApp.root_dir=/var/lib/daharness
+    depends_on:
+      daharness:
+        condition: service_healthy
+
+  daweb:
+    image: node:24-bookworm-slim
+    init: true
+    restart: unless-stopped
+    network_mode: host
+    working_dir: /workspace/daharness/daweb
+    volumes:
+      - ./daweb:/workspace/daharness/daweb
+      - .env:/workspace/daharness/.env:ro
+      - daweb-node-modules:/workspace/daharness/daweb/node_modules
+    command:
+      - sh
+      - -c
+      - |
+        if [ ! -f node_modules/.package-lock.json ] || [ package-lock.json -nt node_modules/.package-lock.json ]; then
+          npm ci --no-audit --no-fund
+        fi
+        exec npm run dev -- --host 127.0.0.1 --port 5173 --strictPort
+    depends_on:
+      daharness:
+        condition: service_healthy
+
+volumes:
+  daharness-state:
+  daharness-pg-config:
+  daharness-pg-etc:
+  daharness-pg-data:
+  daweb-node-modules:

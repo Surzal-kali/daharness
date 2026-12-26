@@ -1,0 +1,98 @@
+_seed_state() {
+    local state_root=/var/lib/daharness
+
+    if command -v systemd-sysusers >/dev/null 2>&1; then
+        systemd-sysusers daharness.conf >/dev/null 2>&1 || true
+    fi
+    if ! getent passwd daharness >/dev/null 2>&1; then
+        useradd --system --user-group --home-dir "$state_root" \
+            --shell /usr/bin/nologin daharness 2>/dev/null || true
+    fi
+
+    if command -v systemd-tmpfiles >/dev/null 2>&1; then
+        systemd-tmpfiles --create daharness.conf >/dev/null 2>&1 || true
+    fi
+
+    mkdir -p "$state_root"/{dropbox,binaries,apk,dacustoms,scope}
+    chown daharness:daharness "$state_root" "$state_root"/{dropbox,binaries,apk,dacustoms,scope} 2>/dev/null || true
+    chmod 2770 "$state_root" "$state_root"/{dropbox,binaries,apk,dacustoms,scope} 2>/dev/null || true
+
+    # Ghost-uid reconcile on reinstall + ensure SQLite files/sidecars stay group-writable.
+    find "$state_root" -xdev \( ! -user daharness -o ! -group daharness \) \
+        -exec chown daharness:daharness {} + 2>/dev/null || true
+    find "$state_root" -maxdepth 1 -type f ! -perm -g+w \
+        -exec chmod g+rw {} + 2>/dev/null || true
+    if [ -d "$state_root/run" ]; then
+        find "$state_root/run" -xdev -maxdepth 2 -type f \
+            \( -name '*.db' -o -name '*.db-wal' -o -name '*.db-shm' -o -name '*.db-journal' \) \
+            ! -path '*/jobs/*' ! -path '*/worker_queue/*' \
+            ! -perm -g+w -exec chmod g+rw {} + 2>/dev/null || true
+    fi
+
+    # Seed dacustoms __init__.py if missing (never clobber operator edits).
+    if [ ! -f "$state_root/dacustoms/__init__.py" ] && [ -r /usr/share/daharness/packaging/dacustoms/__init__.py ]; then
+        install -m 0660 -o daharness -g daharness \
+            /usr/share/daharness/packaging/dacustoms/__init__.py \
+            "$state_root/dacustoms/__init__.py" 2>/dev/null || true
+    fi
+
+    # Seed editable local-lab scope template if absent.
+    if [ ! -e "$state_root/scope/lab_local-lab.json" ] && [ -r /usr/share/daharness/examples/scope/lab_local-lab.json ]; then
+        install -m 0660 -o daharness -g daharness \
+            /usr/share/daharness/examples/scope/lab_local-lab.json \
+            "$state_root/scope/lab_local-lab.json" 2>/dev/null || true
+    fi
+}
+
+_arm_default_scope() {
+    local armed=/var/lib/daharness/scope/.armed_packet_scope.json
+    if [ ! -e "$armed" ] && [ -r /usr/share/daharness/examples/scope/armed_packet_scope.json ] \
+        && [ -r /var/lib/daharness/scope/lab_local-lab.json ]; then
+        install -m 0660 -o daharness -g daharness \
+            /usr/share/daharness/examples/scope/armed_packet_scope.json "$armed" 2>/dev/null || true
+    fi
+}
+
+_generate_gateway_key() {
+    if [ -r /etc/daharness/daharness.env ] && grep -q '^GATEWAY_API_KEY=""$' /etc/daharness/daharness.env; then
+        local key
+        key=$(openssl rand -hex 32 2>/dev/null || od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
+        if [ -n "$key" ]; then
+            sed -i "s|^GATEWAY_API_KEY=.*$|GATEWAY_API_KEY=\"$key\"|" /etc/daharness/daharness.env
+            echo "daharness: generated GATEWAY_API_KEY in /etc/daharness/daharness.env"
+        fi
+    fi
+}
+
+post_install() {
+    _seed_state
+    _arm_default_scope
+    _generate_gateway_key
+
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+
+    cat <<'EOF'
+daharness installed. Next steps:
+  1. Add yourself to the shared group (then re-login or run `newgrp daharness`):
+       sudo usermod -aG daharness $USER
+  2. Index the tool registry (ships empty on fresh install):
+       sudo daharness-index
+  3. (Optional) Provision the dedicated PostgreSQL lane on :5433:
+       sudo daharness-pg init
+  4. Enable & start services:
+       sudo systemctl enable --now daharness daharness-kernel
+  5. Verify lanes:
+       daharness doctor
+EOF
+}
+
+post_upgrade() {
+    _seed_state
+    _generate_gateway_key
+
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+}

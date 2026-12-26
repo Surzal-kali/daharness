@@ -1,0 +1,22 @@
+[Unit]
+Description=daharness dedicated PostgreSQL cluster (:5433)
+Documentation=man:daharness-pg(1)
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=forking
+User=postgres
+Group=postgres
+Environment=PGDATA=/var/lib/postgres/daharness
+PIDFile=/var/lib/postgres/daharness/postmaster.pid
+RuntimeDirectory=postgresql
+RuntimeDirectoryMode=0775
+RuntimeDirectoryPreserve=yes
+ExecStart=/usr/bin/pg_ctl -D ${PGDATA} -l ${PGDATA}/postgresql.log start
+ExecStop=/usr/bin/pg_ctl -D ${PGDATA} -m fast stop
+ExecReload=/usr/bin/pg_ctl -D ${PGDATA} reload
+TimeoutSec=120
+
+[Install]
+WantedBy=multi-user.target

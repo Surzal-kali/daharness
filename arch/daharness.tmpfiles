@@ -1,0 +1,7 @@
+d /run/daharness 0770 daharness daharness -
+d /var/lib/daharness 2770 daharness daharness -
+d /var/lib/daharness/dropbox 2770 daharness daharness -
+d /var/lib/daharness/binaries 2770 daharness daharness -
+d /var/lib/daharness/apk 2770 daharness daharness -
+d /var/lib/daharness/dacustoms 2770 daharness daharness -
+d /var/lib/daharness/scope 2770 daharness daharness -
