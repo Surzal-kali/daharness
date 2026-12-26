@@ -935,8 +935,8 @@ fn set_wal(conn: &Connection) -> Result<()> {
 /// readonly database" because WAL mode needs write access to `scratch.db`,
 /// `-wal`, and `-shm`. The python repair shells `chown` out; the port calls
 /// the syscalls directly via nix (no PATH dependency, no timeout dance).
-/// Never raises — a failed repair logs and lets the caller proceed (the
-/// projection layer degrades gracefully to field-capping without scratch).
+/// Never raises — a failed repair lets the caller proceed (the projection
+/// layer degrades gracefully to field-capping without scratch).
 ///
 /// SECURITY: this runs as root over paths the (non-root) workspace owner
 /// controls. Every operation is no-follow: `lchown` for the top-level files,
@@ -988,16 +988,6 @@ fn repair_ownership_if_needed(db_path: &Path, data_dir: &Path) {
     }
 
     if !is_root {
-        eprintln!(
-            "[scratch] warning: {} and/or WAL/SHM/scratch-data files are root-owned but the \
-             framework is running as non-root (uid={}). SQLite WAL mode needs write access to \
-             all three DB files; scratch storage will degrade. Fix: run once as root to trigger \
-             the auto-repair, or run: sudo chown -R {target_uid}:{target_gid} {db} {data}/",
-            db_path.display(),
-            geteuid().as_raw(),
-            db = db_path.display(),
-            data = data_dir.display(),
-        );
         return;
     }
 
@@ -1010,11 +1000,6 @@ fn repair_ownership_if_needed(db_path: &Path, data_dir: &Path) {
         }
     }
     chown_tree_nofollow(data_dir, uid, gid);
-    eprintln!(
-        "[scratch] Root guard: chowned scratch DB + WAL + SHM + data dir back to \
-         uid={target_uid} (workspace owner). A prior root run had root-owned these files, \
-         which would make the next non-root run fail with 'readonly database'."
-    );
 }
 
 /// Max directory depth the repair walk descends (scratch-data is flat in
@@ -1038,14 +1023,7 @@ fn chown_tree_nofollow(root: &Path, uid: Uid, gid: Gid) {
 
     let dir = match Dir::open(root, nofollow_dir_flags(), Mode::empty()) {
         Ok(d) => d,
-        Err(e) => {
-            eprintln!(
-                "[scratch] Root guard: not walking {} ({e}); refusing to follow a symlinked or \
-                 non-directory data dir",
-                root.display()
-            );
-            return;
-        }
+        Err(_) => return,
     };
     let _ = nix::unistd::fchown(dir.as_raw_fd(), Some(uid), Some(gid));
     chown_dir_entries(dir, uid, gid, 0);
