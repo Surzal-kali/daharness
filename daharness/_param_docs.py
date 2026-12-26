@@ -55,8 +55,9 @@ def parse_param_docs(func: Callable) -> dict[str, str]:
 
     # NumPy-style: "Parameters\n----------\nname : type\n    description"
     numpy_match = re.search(
-        r"Parameters\s*\n\s*-+\s*\n((?:.+\n?)+?)(?=\n\s*[A-Z][a-z]+\s*\n|\n\s*-+|\Z)",
+        r"^Parameters[ \t]*\n[ \t]*-+[ \t]*\n(.*?)(?=\n[ \t]*[A-Z][a-z]+[ \t]*\n|\n[ \t]*-+|\Z)",
         doc,
+        re.MULTILINE | re.DOTALL
     )
     if numpy_match:
         block = numpy_match.group(1)
