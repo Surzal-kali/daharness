@@ -1010,11 +1010,7 @@ fn repair_ownership_if_needed(db_path: &Path, data_dir: &Path) {
         }
     }
     chown_tree_nofollow(data_dir, uid, gid);
-    eprintln!(
-        "[scratch] Root guard: chowned scratch DB + WAL + SHM + data dir back to \
-         uid={target_uid} (workspace owner). A prior root run had root-owned these files, \
-         which would make the next non-root run fail with 'readonly database'."
-    );
+
 }
 
 /// Max directory depth the repair walk descends (scratch-data is flat in
