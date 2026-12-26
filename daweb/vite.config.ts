@@ -51,8 +51,8 @@ export default defineConfig(({ mode }) => {
   let gatewayApiKey = process.env.GATEWAY_API_KEY || localEnv.GATEWAY_API_KEY || ''
   if (isLoopbackUrl(gatewayTarget) && !gatewayApiKey) {
     gatewayApiKey =
-      readEnvFileKey(resolve(process.cwd(), '..', '.env'), 'GATEWAY_API_KEY') ||
-      readEnvFileKey('/etc/daharness/daharness.env', 'GATEWAY_API_KEY')
+      readEnvFileKey('/etc/daharness/daharness.env', 'GATEWAY_API_KEY') ||
+      readEnvFileKey(resolve(process.cwd(), '..', '.env'), 'GATEWAY_API_KEY') 
   }
 
   const bridgeProxy = {
