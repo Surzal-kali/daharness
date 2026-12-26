@@ -1,0 +1,214 @@
+"""Operator-managed runtime overrides for model and embedding endpoints.
+
+Persisted as a ``0600`` JSON file under ``resolve_workspace_root()``:
+``run/runtime_config.json`` (``RUNTIME_CONFIG_PATH`` env overrides).
+
+Design rules:
+- Env vars remain the bootstrap fallback; saving an override here lets the
+  operator reconfigure ``EMBED_URL`` / ``EMBED_MODEL`` / ``EMBED_API_KEY`` and
+  the driving-LLM endpoint from the UI without restarting the gateway.
+- Empty string / ``None`` on update clears that override back to the env
+  fallback.
+- ``masked_view()`` NEVER returns raw API keys — only boolean ``*_set`` flags
+  so secrets are strictly write-only over HTTP.
+- All URLs are validated to ``http://`` or ``https://`` schemes only.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from constants import resolve_workspace_root
+
+logger = logging.getLogger(__name__)
+
+_ALLOWED_FIELDS = (
+    "embed_url",
+    "embed_model",
+    "embed_api_key",
+    "model_base_url",
+    "model_name",
+    "model_api_key",
+    "system_prompt",
+)
+
+_URL_FIELDS = ("embed_url", "model_base_url")
+_SECRET_FIELDS = ("embed_api_key", "model_api_key")
+
+_cache_lock = threading.Lock()
+_cache_path: Path | None = None
+_cache_mtime_ns: int = -1
+_cache_data: dict[str, str] = {}
+
+
+def config_path() -> Path:
+    """Resolve the runtime-config JSON path at call time."""
+    env = os.getenv("RUNTIME_CONFIG_PATH", "").strip()
+    if env:
+        return Path(env)
+    return resolve_workspace_root() / "run" / "runtime_config.json"
+
+
+def validate_http_url(raw: str, *, field_name: str = "url") -> str:
+    """Normalize and validate an HTTP(S) URL (rejects file://, gopher://, etc.)."""
+    clean = (raw or "").strip().rstrip("/")
+    if not clean:
+        return ""
+    parsed = urlparse(clean)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(
+            f"Invalid {field_name}: must be an http:// or https:// URL with a host."
+        )
+    return clean
+
+
+def load_overrides() -> dict[str, str]:
+    """Return mtime-cached runtime config overrides (best-effort, never raises)."""
+    global _cache_path, _cache_mtime_ns, _cache_data
+    path = config_path()
+    try:
+        st = path.stat()
+    except OSError:
+        with _cache_lock:
+            _cache_path = path
+            _cache_mtime_ns = -1
+            _cache_data = {}
+        return {}
+
+    with _cache_lock:
+        if _cache_path == path and _cache_mtime_ns == st.st_mtime_ns:
+            return dict(_cache_data)
+
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        logger.debug("failed reading runtime_config.json at %s", path, exc_info=True)
+        return {}
+
+    cleaned: dict[str, str] = {}
+    if isinstance(raw, dict):
+        for key in _ALLOWED_FIELDS:
+            val = raw.get(key)
+            if isinstance(val, str) and val.strip():
+                cleaned[key] = val.strip()
+
+    with _cache_lock:
+        _cache_path = path
+        _cache_mtime_ns = st.st_mtime_ns
+        _cache_data = cleaned
+    return dict(cleaned)
+
+
+def get_override(key: str) -> str:
+    """Read one override value, or ``""`` when unset."""
+    return load_overrides().get(key, "")
+
+
+def update_overrides(patch: dict[str, Any]) -> tuple[dict[str, str], bool]:
+    """Atomically apply ``patch`` to runtime overrides.
+
+    Returns ``(new_overrides, embed_changed)`` so callers can tell the operator
+    to re-index when ``embed_url`` or ``embed_model`` changed.
+    """
+    global _cache_path, _cache_mtime_ns, _cache_data
+    current = load_overrides()
+    before_embed = (current.get("embed_url", ""), current.get("embed_model", ""))
+
+    for key, value in patch.items():
+        if key not in _ALLOWED_FIELDS:
+            raise ValueError(f"Unsupported runtime config field: {key!r}")
+        if value is None:
+            current.pop(key, None)
+            continue
+        if not isinstance(value, str):
+            raise ValueError(f"Runtime config field {key!r} must be a string or null")
+        clean = value.strip()
+        if not clean:
+            current.pop(key, None)
+            continue
+        if key in _URL_FIELDS:
+            clean = validate_http_url(clean, field_name=key)
+        current[key] = clean
+
+    path = config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(".json.tmp")
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(current, fh, indent=2, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+    try:
+        mtime_ns = path.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = -1
+
+    with _cache_lock:
+        _cache_path = path
+        _cache_mtime_ns = mtime_ns
+        _cache_data = dict(current)
+
+    after_embed = (current.get("embed_url", ""), current.get("embed_model", ""))
+    return dict(current), before_embed != after_embed
+
+
+def masked_view() -> dict[str, Any]:
+    """Safe HTTP view of current runtime settings + env fallback presence."""
+    data = load_overrides()
+    embed_url_env = os.getenv("EMBED_URL", "").strip()
+    embed_model_env = os.getenv("EMBED_MODEL", "").strip()
+    embed_key_env = bool(os.getenv("EMBED_API_KEY", "").strip())
+
+    return {
+        "embed_url": data.get("embed_url", ""),
+        "embed_model": data.get("embed_model", ""),
+        "embed_api_key_set": "embed_api_key" in data,
+        "embed_url_effective": data.get("embed_url") or embed_url_env or "http://localhost:11434/api/embed",
+        "embed_model_effective": data.get("embed_model") or embed_model_env or "nomic-embed-text",
+        "embed_api_key_effective": ("embed_api_key" in data) or embed_key_env,
+        "embed_from_override": any(k in data for k in ("embed_url", "embed_model", "embed_api_key")),
+        "model_base_url": data.get("model_base_url", ""),
+        "model_name": data.get("model_name", ""),
+        "model_api_key_set": "model_api_key" in data,
+        "system_prompt": data.get("system_prompt", ""),
+        "env_defaults": {
+            "embed_url": embed_url_env,
+            "embed_model": embed_model_env,
+            "embed_api_key_set": embed_key_env,
+        },
+    }
+
+
+def resolve_model_connection(
+    *,
+    base_url: str | None = None,
+    model: str | None = None,
+    api_key: str | None = None,
+) -> tuple[str, str, str]:
+    """Resolve ``(base_url, model, api_key)`` with request > override precedence."""
+    data = load_overrides()
+    raw_url = (base_url or "").strip() or data.get("model_base_url", "")
+    resolved_url = validate_http_url(raw_url, field_name="base_url") if raw_url else ""
+    resolved_model = (model or "").strip() or data.get("model_name", "")
+    resolved_key = (api_key or "").strip() or data.get("model_api_key", "")
+    return resolved_url, resolved_model, resolved_key

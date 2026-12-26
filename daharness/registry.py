@@ -300,7 +300,9 @@ class ToolRegistry(ExecutorMixin):
 
         return parse_embed_response(payload)[0]
 
-    async def register_tool(self, manifest: ToolManifest | list[ToolManifest]):
+    async def register_tool(
+        self, manifest: ToolManifest | list[ToolManifest], *, force: bool = False
+    ):
         manifests = manifest if isinstance(manifest, list) else [manifest]
         results = []
         for m in manifests:
@@ -329,12 +331,12 @@ class ToolRegistry(ExecutorMixin):
                     and old_meta.get("next_hints") == new_next_json
                     and old_meta.get("untrusted_target") == new_untrusted
                 )
-                if unchanged:
+                if unchanged and not force:
                     continue
-                # Definition changed (doc/args/transport/path): drop the stale
-                # vector so the re-embed below refreshes it.
+                # Definition changed (or forced re-embed after embed endpoint/model
+                # change): drop the stale vector so the re-embed below refreshes it.
                 logger.info(
-                    f"[register] Tool '{m.module_id}' changed; re-embedding"
+                    f"[register] Tool '{m.module_id}' {'forced re-index' if force else 'changed'}; re-embedding"
                 )
                 self.collection.delete(ids=[m.module_id])
 

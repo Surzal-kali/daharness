@@ -996,7 +996,11 @@ class APIGateway:
         from web_bridge import create_bridge_router
 
         self.app.include_router(
-            create_bridge_router(lambda: self.memory_service)
+            create_bridge_router(
+                lambda: self.memory_service,
+                tool_registry_provider=lambda: self.tool_registry,
+                meta_tool_dispatcher=self.in_process_dispatch,
+            )
         )
 
         # --- MCP transport route --------------------------------------------
@@ -1015,6 +1019,197 @@ class APIGateway:
                 else _MCP_UNAVAILABLE,
             )
         )
+
+    # --- In-process meta-tool dispatch (used by daweb chat proxy) -------------
+
+    async def in_process_dispatch(
+        self,
+        name: str,
+        arguments: dict,
+        *,
+        agent_id: str,
+        turn_key: str | None = None,
+    ) -> tuple[Any, bool]:
+        """Dispatch one of the 5 meta-tools directly in-process.
+
+        Returns ``(payload, is_error)`` reusing the exact registry, budget,
+        projection, memory, and scratch-store logic shared by REST and MCP —
+        with zero JSON-RPC or ``TextContent`` double-encoding overhead.
+        """
+        from utils.agent_identity import resolve_agent_id
+
+        resolved_agent_id, agent_provenance = resolve_agent_id(agent_id)
+        try:
+            if name == TOOL_SEARCH:
+                intent = arguments.get("intent")
+                if not intent:
+                    return {"error": f"{TOOL_SEARCH}: 'intent' is required"}, True
+                from daharness.registry import SEARCH_MAX_TOP_K
+
+                top_k = max(1, min(int(arguments.get("top_k") or 5), SEARCH_MAX_TOP_K))
+                if self.tool_registry is None:
+                    return {"error": self._registry_unavailable("chat tools_search")}, True
+                manifests = await self.tool_registry.find_tools(intent, top_k=top_k)
+                if not manifests:
+                    return {"intent": intent, "candidates": []}, False
+                return {
+                    "intent": intent,
+                    "candidates": [
+                        self.tool_registry.describe_manifest(m, lean=True) for m in manifests
+                    ],
+                }, False
+
+            if name == TOOL_EXECUTE:
+                if self.tool_registry is None:
+                    return {"error": self._registry_unavailable("chat tools_execute")}, True
+                tool_id = arguments.get("tool_id")
+                intent = arguments.get("intent")
+                if tool_id:
+                    manifest = await self.tool_registry.find_tool_by_id(tool_id)
+                    if not manifest:
+                        return {"error": f"No tool found with id '{tool_id}'"}, True
+                elif intent:
+                    manifest = await self.tool_registry.find_best_tool(intent)
+                    if not manifest:
+                        return {"error": f"No tool found for intent: {intent}"}, True
+                else:
+                    return {
+                        "error": f"{TOOL_EXECUTE}: either 'tool_id' or 'intent' is required."
+                    }, True
+
+                tool_args = arguments.get("arguments") or {}
+                unknown = self._check_unknown_args(manifest, tool_args)
+                if unknown:
+                    return {
+                        "error": (
+                            f"Arguments not in tool '{manifest.module_id}' schema: {unknown}. "
+                            f"Accepted keys: {sorted(self._manifest_param_names(manifest))}"
+                        )
+                    }, True
+
+                budget_decision, budget_meta = self.tool_budget.pre_dispatch(
+                    resolved_agent_id, turn_key, manifest.module_id
+                )
+                if budget_decision == BUDGET_EXHAUSTED:
+                    return budget_meta, False
+
+                result = await self.tool_registry.execute_tool(
+                    manifest,
+                    tool_args,
+                    session_id=resolved_agent_id,
+                    agent_identity=(resolved_agent_id, agent_provenance),
+                    journal_lane="daweb_lane",
+                )
+                mode = (arguments.get("result_mode") or "large").strip().lower()
+                if isinstance(result, dict):
+                    from utils.result_projection import project_result
+
+                    result = project_result(
+                        result,
+                        result_mode=mode,
+                        tool_id=manifest.module_id,
+                        agent_id=resolved_agent_id,
+                        chat_id=None,
+                        page_offset=int(arguments.get("page_offset") or 0),
+                        page_limit=int(arguments.get("page_limit") or 50),
+                    )
+                if budget_decision == BUDGET_LAST:
+                    result = wrap_result(
+                        result,
+                        terminal_directive(
+                            BUDGET_LAST, budget_meta["used"], budget_meta["limit"]
+                        ),
+                        budget_meta,
+                    )
+                return {
+                    "tool_id": manifest.module_id,
+                    "tool_name": manifest.external_sanitized_description,
+                    "result": result,
+                }, False
+
+            if name == MEMORY_SEARCH:
+                namespace = arguments.get("namespace") or "engagement"
+                query_text = arguments.get("query_text")
+                if not query_text:
+                    return {"error": f"{MEMORY_SEARCH}: 'query_text' is required"}, True
+                res = await asyncio.to_thread(
+                    self.memory_service.search,
+                    namespace=namespace,
+                    query_text=query_text,
+                    agent_id=arguments.get("agent_id"),
+                )
+                return res, False
+
+            if name == MEMORY_RECALL:
+                namespace = arguments.get("namespace") or "engagement"
+                query_embedding = arguments.get("query_embedding")
+                query_text = arguments.get("query_text")
+                if not query_embedding:
+                    if not query_text:
+                        return {
+                            "error": f"{MEMORY_RECALL}: provide 'query_text' or 'query_embedding'"
+                        }, True
+                    from web_bridge import _compute_embedding
+
+                    query_embedding = await asyncio.to_thread(_compute_embedding, query_text)
+                res = await asyncio.to_thread(
+                    self.memory_service.recall,
+                    namespace=namespace,
+                    query_embedding=query_embedding,
+                    limit=int(arguments.get("limit") or 5),
+                    agent_id=arguments.get("agent_id"),
+                )
+                return res, False
+
+            if name == SCRATCH_SEARCH:
+                scratch_ref = arguments.get("scratch_ref")
+                if not scratch_ref:
+                    return {"error": f"{SCRATCH_SEARCH}: 'scratch_ref' is required"}, True
+                budget_decision, budget_meta = self.tool_budget.pre_dispatch(
+                    resolved_agent_id, turn_key, SCRATCH_SEARCH
+                )
+                if budget_decision == BUDGET_EXHAUSTED:
+                    return budget_meta, False
+                from utils.result_projection import _LARGE_MODE_BYTE_CAP, _cap_result_fields
+                from utils.scratch_store import get_store
+
+                store = get_store()
+                result = store.retrieve(
+                    scratch_ref,
+                    agent_id=resolved_agent_id,
+                    offset=int(arguments.get("offset") or 0),
+                    limit=int(arguments.get("limit") or 0),
+                    filter_pattern=arguments.get("filter"),
+                    regex_pattern=arguments.get("regex"),
+                    fields=arguments.get("fields"),
+                    context_lines=int(arguments.get("context_lines") or 0),
+                )
+                if result.get("status") == "error":
+                    return {"error": result["error"]}, True
+                try:
+                    result_size = len(json.dumps(result, default=str).encode("utf-8"))
+                except (TypeError, ValueError):
+                    result_size = 0
+                if result_size > _LARGE_MODE_BYTE_CAP:
+                    result = _cap_result_fields(result)
+                    result["_scratch_search_capped"] = {
+                        "original_size_bytes": result_size,
+                        "byte_cap": _LARGE_MODE_BYTE_CAP,
+                    }
+                if budget_decision == BUDGET_LAST:
+                    result = wrap_result(
+                        result,
+                        terminal_directive(
+                            BUDGET_LAST, budget_meta["used"], budget_meta["limit"]
+                        ),
+                        budget_meta,
+                    )
+                return result, False
+
+            return {"error": f"Unknown tool: {name}"}, True
+        except Exception as exc:  # noqa: BLE001 - surface cleanly to chat loop
+            logger.error("[gateway] in_process_dispatch '%s' failed: %s", name, exc, exc_info=True)
+            return {"error": f"{name}: {exc}"}, True
 
     # --- MCP handlers ---------------------------------------------------------
     def _register_mcp_handlers(self) -> None:

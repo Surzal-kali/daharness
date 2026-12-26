@@ -36,25 +36,35 @@ from typing import Any
 DEFAULT_EMBED_URL = "http://localhost:11434/api/embed"
 
 
+def _override(key: str) -> str:
+    """Read an operator-saved runtime override, falling back silently if absent."""
+    try:
+        from utils.runtime_config import get_override
+        return get_override(key)
+    except Exception:
+        return ""
+
+
 def embed_model() -> str:
-    """Model id for the embed body (``EMBED_MODEL``, default nomic-embed-text)."""
-    return os.getenv("EMBED_MODEL", "").strip() or "nomic-embed-text"
+    """Model id for the embed body (runtime override, else ``EMBED_MODEL``)."""
+    return _override("embed_model") or os.getenv("EMBED_MODEL", "").strip() or "nomic-embed-text"
 
 
 def resolve_embed_url() -> str:
     """Full POST target for the embeddings endpoint.
 
-    ``EMBED_URL`` verbatim when set; otherwise the bare shipped default.
-    Trailing slashes are stripped so string-appends stay sane.
+    Runtime override wins when set; otherwise ``EMBED_URL`` verbatim, else the
+    bare shipped default. Trailing slashes are stripped so string-appends stay
+    sane.
     """
-    url = os.getenv("EMBED_URL", "").strip()
+    url = _override("embed_url") or os.getenv("EMBED_URL", "").strip()
     return url.rstrip("/") if url else DEFAULT_EMBED_URL
 
 
 def auth_headers() -> dict[str, str]:
-    """Headers for the embed POST: Bearer auth iff ``EMBED_API_KEY`` is set."""
+    """Headers for the embed POST: Bearer auth iff an override or ``EMBED_API_KEY`` is set."""
     headers = {"Content-Type": "application/json"}
-    key = os.getenv("EMBED_API_KEY", "").strip()
+    key = _override("embed_api_key") or os.getenv("EMBED_API_KEY", "").strip()
     if key:
         headers["Authorization"] = f"Bearer {key}"
     return headers

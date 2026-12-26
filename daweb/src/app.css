@@ -1066,3 +1066,619 @@ textarea:focus-visible {
   align-self: flex-start;
   margin-top: 4px;
 }
+
+/* ── Tool call cards, composer toggle & runtime controls ───────────────────── */
+
+.composer-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.tools-toggle {
+  border: 1px solid #71818b;
+  border-radius: 5px;
+  background: transparent;
+  color: #71818b;
+  cursor: pointer;
+  font: 9px/1 var(--mono);
+  letter-spacing: 0.4px;
+  padding: 5px 8px;
+}
+
+.tools-toggle.active {
+  border-color: #fc29ce;
+  color: #fc29ce;
+}
+
+.tool-card {
+  margin: 0 0 12px 44px;
+  border: 1px solid #71818b;
+  border-radius: 8px;
+  background: #000000;
+  overflow: hidden;
+}
+
+.tool-card.tool-error {
+  border-color: #ff22007a;
+}
+
+.tool-card-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  cursor: pointer;
+  font: 11px/1.3 var(--mono);
+  color: #ffffff;
+  list-style: none;
+}
+
+.tool-card-summary::-webkit-details-marker {
+  display: none;
+}
+
+.tool-card-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #fc29ce;
+  flex: 0 0 auto;
+}
+
+.tool-card.tool-error .tool-card-dot {
+  background: #ff4433;
+}
+
+.tool-card-state {
+  margin-left: auto;
+  color: #71818b;
+  font-size: 9px;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+}
+
+.tool-card-body {
+  border-top: 1px solid #71818b;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tool-card-section pre {
+  margin: 5px 0 0;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: #ffffff;
+  font: 10px/1.45 var(--mono);
+}
+
+.settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+  margin-bottom: 10px;
+}
+
+.settings-row {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 10px;
+  align-items: center;
+}
+
+.settings-row .field-input {
+  flex: 1 1 auto;
+  margin-top: 0;
+}
+
+.scope-platform-input {
+  max-width: 110px;
+}
+
+.disabled-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.disabled-chip {
+  border: 1px solid #fc29ce;
+  border-radius: 999px;
+  background: transparent;
+  color: #fc29ce;
+  cursor: pointer;
+  font: 10px/1 var(--mono);
+  padding: 5px 9px;
+}
+
+.scope-allowlist-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.blessed-chip {
+  border: 1px solid #71818b;
+  border-radius: 999px;
+  background: transparent;
+  color: #ffffff;
+  cursor: pointer;
+  font: 10px/1 var(--mono);
+  padding: 5px 9px;
+}
+
+.blessed-chip:hover {
+  border-color: #fc29ce;
+  color: #fc29ce;
+}
+
+.blessed-host-chip {
+  border: 1px solid #71818b;
+  border-radius: 999px;
+  color: #71818b;
+  font: 10px/1 var(--mono);
+  padding: 5px 9px;
+}
+
+/* ── Resizable sidebar & dual-mode operator console lane ───────────────────── */
+
+.sidebar {
+  height: 100vh;
+  overflow: hidden;
+}
+
+.sidebar-resizer {
+  position: absolute;
+  top: 0;
+  right: -3px;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  z-index: 20;
+}
+
+.sidebar-resizer:hover {
+  background: rgba(252, 41, 206, 0.35);
+}
+
+.console-lane {
+  margin-top: 16px;
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-height: 360px;
+  max-height: none;
+  padding: 12px;
+  border: 1px solid #71818b;
+  border-radius: 9px;
+  background: #000000;
+  gap: 8px;
+}
+
+.console-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.console-mode-switch {
+  display: inline-flex;
+  margin-top: 5px;
+  border: 1px solid #71818b;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.console-mode-btn {
+  border: 0;
+  background: transparent;
+  color: #71818b;
+  cursor: pointer;
+  font: 10px/1 var(--mono);
+  padding: 5px 10px;
+}
+
+.console-mode-btn.active {
+  background: #fc29ce;
+  color: #000000;
+  font-weight: 600;
+}
+
+.console-hint {
+  margin: 0;
+  color: #71818b;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.console-cli-wrap,
+.console-kernel-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+.console-quick-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.console-chip {
+  border: 1px solid #71818b;
+  border-radius: 5px;
+  background: transparent;
+  color: #ffffff;
+  cursor: pointer;
+  font: 9px/1 var(--mono);
+  padding: 4px 7px;
+}
+
+.console-chip:hover:not(:disabled) {
+  border-color: #fc29ce;
+  color: #fc29ce;
+}
+
+.console-chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.console-chip-muted {
+  color: #71818b;
+}
+
+.console-log {
+  flex: 1 1 auto;
+  min-height: 100px;
+  overflow-y: auto;
+  border: 1px solid #71818b;
+  border-radius: 6px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.console-empty {
+  margin: 0;
+  color: #71818b;
+  font: 10px/1.4 var(--mono);
+}
+
+.console-entry {
+  border-bottom: 1px solid rgba(113, 129, 139, 0.35);
+  padding-bottom: 6px;
+}
+
+.console-entry:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+.console-entry-cmd {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: #ffffff;
+  font: 10px/1.3 var(--mono);
+  word-break: break-all;
+}
+
+.console-prompt {
+  color: #fc29ce;
+}
+
+.console-dur {
+  margin-left: auto;
+  color: #71818b;
+  font-size: 9px;
+  flex: 0 0 auto;
+}
+
+.console-out,
+.console-res,
+.console-err {
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font: 10px/1.4 var(--mono);
+  max-height: 180px;
+  overflow: auto;
+}
+
+.console-out {
+  color: #d8e1e6;
+}
+
+.console-res {
+  color: #fc29ce;
+}
+
+.console-err {
+  color: #ff6655;
+}
+
+.console-err-banner {
+  margin: 0;
+  color: #ff6655;
+  font: 10px/1.4 var(--mono);
+}
+
+.console-cli-form {
+  display: flex;
+  gap: 6px;
+}
+
+.console-cli-input {
+  flex: 1 1 auto;
+  margin-top: 0;
+  font: 10px/1.3 var(--mono);
+  padding: 6px 8px;
+}
+
+.console-run-btn {
+  border: 0;
+  border-radius: 6px;
+  background: #fc29ce;
+  color: #000000;
+  cursor: pointer;
+  font: 600 10px/1 var(--mono);
+  padding: 0 11px;
+}
+
+.console-run-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.kernel-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.kernel-state {
+  color: #71818b;
+  font: 9px/1 var(--mono);
+}
+
+.kernel-btns {
+  display: flex;
+  gap: 4px;
+}
+
+.kernel-cells {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 110px;
+}
+
+.kernel-cell {
+  border: 1px solid #71818b;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.kernel-cell-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 6px;
+  border-bottom: 1px solid rgba(113, 129, 139, 0.35);
+}
+
+.kernel-in-label {
+  color: #71818b;
+  font: 9px/1 var(--mono);
+}
+
+.kernel-cell-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.kernel-cell-input {
+  width: 100%;
+  box-sizing: border-box;
+  border: 0;
+  background: #000000;
+  color: #ffffff;
+  font: 10px/1.45 var(--mono);
+  padding: 6px 8px;
+  resize: vertical;
+  min-height: 48px;
+}
+
+.kernel-cell-out {
+  border-top: 1px solid rgba(113, 129, 139, 0.35);
+  padding: 6px 8px;
+  background: #050505;
+}
+
+.kernel-cell-out.is-error {
+  border-top-color: #ff22007a;
+}
+
+.add-cell-btn {
+  align-self: flex-start;
+}
+
+/* ── Open-terminal operator REPL surface ───────────────────────────────────── */
+
+.terminal-surface {
+  flex: 1 1 auto;
+  min-height: 210px;
+  overflow-y: auto;
+  border: 1px solid #71818b;
+  border-radius: 6px;
+  background: #020202;
+  padding: 9px 10px;
+  font: 11px/1.45 var(--mono);
+  cursor: text;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.terminal-banner {
+  color: #71818b;
+  font-size: 10px;
+  margin-bottom: 2px;
+}
+
+.terminal-entry {
+  border-bottom: 1px solid rgba(113, 129, 139, 0.22);
+  padding-bottom: 5px;
+}
+
+.terminal-cmd-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: #ffffff;
+  word-break: break-word;
+}
+
+.terminal-prompt-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.terminal-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: #ffffff;
+  font: 11px/1.45 var(--mono);
+  padding: 0;
+}
+
+.terminal-input:focus-visible {
+  outline: none;
+}
+
+.terminal-spinner {
+  color: #fc29ce;
+}
+
+.terminal-completions {
+  list-style: none;
+  margin: 2px 0;
+  padding: 4px;
+  border: 1px solid #71818b;
+  border-radius: 6px;
+  background: #080808;
+  max-height: 150px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.terminal-comp-item {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #ffffff;
+  cursor: pointer;
+  padding: 3px 6px;
+  text-align: left;
+  font: 10px/1.3 var(--mono);
+}
+
+.terminal-comp-item:hover {
+  background: rgba(252, 41, 206, 0.16);
+}
+
+.terminal-comp-text {
+  color: #fc29ce;
+  flex: 0 0 auto;
+}
+
+.terminal-comp-meta {
+  color: #71818b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 9px;
+}
+
+.tool-toggle-list-wrap {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tool-toggle-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 260px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tool-toggle-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid #71818b;
+  border-radius: 6px;
+}
+
+.tool-toggle-item.is-disabled {
+  border-color: #ff22007a;
+}
+
+.tool-toggle-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tool-toggle-info code {
+  color: #ffffff;
+  font: 10px/1.3 var(--mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-toggle-info span {
+  color: #71818b;
+  font-size: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
