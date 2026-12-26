@@ -946,8 +946,9 @@ class FrameworkLoader:
                     "swallowed exception in _reap_proc", exc_info=True)
 
         async def _reap():
-            if tasks:
-                await asyncio.gather(*(t for t in tasks), return_exceptions=True)
+            # Reap child processes FIRST so a cancelled asyncio.to_thread task
+            # blocked on synchronous I/O (e.g. ZAP's 120s HTTP timeout) can
+            # never stall SIGTERM/SIGKILL reaping and leave orphans behind.
             if procs:
                 await asyncio.gather(*(_reap_proc(p) for p in procs), return_exceptions=True)
             # Close any child log fds (e.g. the ZAP daemon's /tmp/zap.log
@@ -965,6 +966,17 @@ class FrameworkLoader:
                         logging.getLogger(__name__).debug(
                             "swallowed exception in _reap", exc_info=True)
             self._child_log_fds = log_fds
+            if tasks:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*(t for t in tasks), return_exceptions=True),
+                        timeout=5,
+                    )
+                except TimeoutError:
+                    logger.warning(
+                        "[!] Background tasks did not exit within 5s after "
+                        "cancellation (likely a blocked thread); continuing shutdown."
+                    )
 
         # Shield so a task cancellation (asyncio.run's KeyboardInterrupt path)
         # can't cut reaping short; children already got SIGTERM above, and the
