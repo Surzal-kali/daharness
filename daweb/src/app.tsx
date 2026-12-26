@@ -1,8 +1,15 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import './app.css'
-import { bridge, BridgeError, type ChatMessage, type ChatSession, type MemoryEntry } from './bridge.ts'
+import {
+  bridge,
+  BridgeError,
+  type ChatMessage,
+  type ChatSession,
+  type MemoryEntry,
+} from './bridge.ts'
 
-type ViewTab = 'chat' | 'memories'
+type ViewTab = 'chat' | 'memories' | 'settings'
+type AuthGateState = 'loading' | 'unconfigured' | 'locked' | 'authenticated' | 'offline'
 
 type CompletionResponse = {
   choices?: Array<{
@@ -15,11 +22,27 @@ type CompletionResponse = {
   }
 }
 
+const ENDPOINT_STORAGE_KEY = 'daweb.endpointSettings.v1'
+
 const suggestions = [
   'What can this harness help me do?',
   'Help me understand the tool registry',
   'Summarize my current setup',
 ]
+
+function loadSavedEndpoints(): { baseUrl: string; model: string } {
+  try {
+    const raw = window.localStorage.getItem(ENDPOINT_STORAGE_KEY)
+    if (!raw) return { baseUrl: '', model: '' }
+    const parsed = JSON.parse(raw) as { baseUrl?: unknown; model?: unknown }
+    return {
+      baseUrl: typeof parsed.baseUrl === 'string' ? parsed.baseUrl : '',
+      model: typeof parsed.model === 'string' ? parsed.model : '',
+    }
+  } catch {
+    return { baseUrl: '', model: '' }
+  }
+}
 
 function getErrorMessage(data: unknown, fallback: string) {
   if (
@@ -44,8 +67,16 @@ function upsertSession(list: ChatSession[], session: ChatSession): ChatSession[]
 }
 
 export function App() {
-  const [baseUrl, setBaseUrl] = useState('')
-  const [model, setModel] = useState('')
+  const initialEndpoints = loadSavedEndpoints()
+  const [authState, setAuthState] = useState<AuthGateState>('loading')
+  const [authUser, setAuthUser] = useState<string | null>(null)
+  const [loginUsername, setLoginUsername] = useState('operator')
+  const [loginPassword, setLoginPassword] = useState('')
+  const [loginError, setLoginError] = useState('')
+  const [loginBusy, setLoginBusy] = useState(false)
+
+  const [baseUrl, setBaseUrl] = useState(initialEndpoints.baseUrl)
+  const [model, setModel] = useState(initialEndpoints.model)
   const [apiKey, setApiKey] = useState('')
   const [draft, setDraft] = useState('')
   const [messages, setMessages] = useState<ChatMessage[]>([])
@@ -64,6 +95,10 @@ export function App() {
   const [memoryWarning, setMemoryWarning] = useState('')
   const [memoryBusy, setMemoryBusy] = useState(false)
   const [operatorStatus, setOperatorStatus] = useState<'unknown' | 'enabled' | 'disabled' | 'unauthorized'>('unknown')
+  const [operatorError, setOperatorError] = useState('')
+  const [operatorKeyInput, setOperatorKeyInput] = useState('')
+  const [operatorBusy, setOperatorBusy] = useState(false)
+  const [operatorMessage, setOperatorMessage] = useState('')
   const [editingMemoryId, setEditingMemoryId] = useState<string | null>(null)
   const [editingMemoryDraft, setEditingMemoryDraft] = useState('')
   const [savedNoticeId, setSavedNoticeId] = useState<string | null>(null)
@@ -72,41 +107,172 @@ export function App() {
   const messageListRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
+    try {
+      window.localStorage.setItem(ENDPOINT_STORAGE_KEY, JSON.stringify({ baseUrl, model }))
+    } catch {
+      // Ignore storage quota or private-mode errors.
+    }
+  }, [baseUrl, model])
+
+  useEffect(() => {
     messageListRef.current?.scrollTo({
       top: messageListRef.current.scrollHeight,
       behavior: 'smooth',
     })
   }, [messages, busy])
 
-  useEffect(() => {
-    let cancelled = false
-    bridge
-      .listSessions()
-      .then((list) => {
-        if (cancelled) return
-        setSessions(list)
-        setBridgeStatus('online')
-      })
-      .catch((caught) => {
-        if (cancelled) return
-        if (caught instanceof BridgeError && caught.status === 401) {
-          setBridgeStatus('unauthorized')
-          return
-        }
-        setBridgeStatus('offline')
-      })
-    return () => {
-      cancelled = true
+  function handleUnauthorized(caught: unknown): boolean {
+    if (caught instanceof BridgeError && caught.status === 401) {
+      setAuthState('locked')
+      setAuthUser(null)
+      setOperatorStatus('unauthorized')
+      setBridgeStatus('unauthorized')
+      return true
     }
+    return false
+  }
+
+  async function loadWorkspaceSessions() {
+    try {
+      const list = await bridge.listSessions()
+      setSessions(list)
+      setBridgeStatus('online')
+    } catch (caught) {
+      if (handleUnauthorized(caught)) return
+      setBridgeStatus('offline')
+    }
+  }
+
+  async function checkAuthStatus() {
+    setAuthState('loading')
+    setLoginError('')
+    try {
+      const status = await bridge.authStatus()
+      setOperatorError(status.operator_error || '')
+      if (!status.operator_enabled) {
+        setOperatorStatus('disabled')
+      } else {
+        setOperatorStatus(status.operator_unlocked ? 'enabled' : 'unauthorized')
+      }
+      if (!status.auth_enabled) {
+        setAuthState('unconfigured')
+        setAuthUser(null)
+        setBridgeStatus('offline')
+        return
+      }
+      if (!status.authenticated) {
+        setAuthState('locked')
+        setAuthUser(null)
+        setBridgeStatus('unauthorized')
+        return
+      }
+      setAuthUser(status.username || 'operator')
+      setAuthState('authenticated')
+      await loadWorkspaceSessions()
+    } catch {
+      setAuthState('offline')
+      setBridgeStatus('offline')
+    }
+  }
+
+  useEffect(() => {
+    void checkAuthStatus()
   }, [])
 
   useEffect(() => {
-    if (activeTab === 'memories' && bridgeStatus === 'online') {
+    if (authState === 'authenticated' && activeTab === 'memories' && bridgeStatus === 'online') {
       void refreshNamespaces()
       void refreshOperatorStatus()
       void refreshMemories(memoryNamespace, memoryQuery, memoryAgentFilter)
     }
-  }, [activeTab, bridgeStatus])
+    if (authState === 'authenticated' && activeTab === 'settings') {
+      void refreshOperatorStatus()
+    }
+  }, [authState, activeTab, bridgeStatus])
+
+  async function submitLogin() {
+    if (!loginPassword) return
+    setLoginBusy(true)
+    setLoginError('')
+    try {
+      const res = await bridge.login(loginUsername.trim() || 'operator', loginPassword)
+      setLoginPassword('')
+      setAuthUser(res.username || 'operator')
+      setAuthState('authenticated')
+      setError('')
+      await checkAuthStatus()
+    } catch (caught) {
+      if (caught instanceof BridgeError) {
+        setLoginError(caught.message)
+        if (caught.status === 503) setAuthState('unconfigured')
+      } else {
+        setLoginError('Unable to reach the bridge. Check that api_gateway.py is running.')
+      }
+    } finally {
+      setLoginBusy(false)
+    }
+  }
+
+  async function signOut() {
+    try {
+      await bridge.logout()
+    } catch {
+      // Clear local UI state even if the network call fails.
+    }
+    setAuthState('locked')
+    setAuthUser(null)
+    setOperatorStatus('unauthorized')
+    setOperatorKeyInput('')
+    setOperatorMessage('')
+    setSessions([])
+    setActiveSessionId(null)
+    setMessages([])
+    setMemories([])
+    setApiKey('')
+    setActiveTab('chat')
+    setBridgeStatus('unauthorized')
+  }
+
+  async function unlockOperator() {
+    const key = operatorKeyInput.trim()
+    if (!key) return
+    setOperatorBusy(true)
+    setOperatorMessage('')
+    setOperatorError('')
+    try {
+      await bridge.unlockOperator(key)
+      setOperatorKeyInput('')
+      setOperatorStatus('enabled')
+      setOperatorMessage('Operator session unlocked via HttpOnly cookie.')
+    } catch (caught) {
+      if (handleUnauthorized(caught)) return
+      if (caught instanceof BridgeError && caught.status === 503) {
+        setOperatorStatus('disabled')
+        setOperatorError(caught.message)
+      } else {
+        setOperatorStatus('unauthorized')
+        setOperatorError(caught instanceof Error ? caught.message : 'Invalid OPERATOR_API_KEY.')
+      }
+    } finally {
+      setOperatorBusy(false)
+    }
+  }
+
+  async function lockOperator() {
+    setOperatorBusy(true)
+    setOperatorMessage('')
+    setOperatorError('')
+    try {
+      await bridge.lockOperator()
+      setOperatorStatus('unauthorized')
+      setOperatorMessage('Operator session locked.')
+    } catch (caught) {
+      if (handleUnauthorized(caught)) return
+      setOperatorError(caught instanceof Error ? caught.message : 'Failed to lock operator session.')
+    } finally {
+      setOperatorBusy(false)
+    }
+  }
 
   const canSend = Boolean(baseUrl.trim() && model.trim() && draft.trim() && !busy)
 
@@ -120,7 +286,8 @@ export function App() {
       setBridgeStatus('online')
       return created.session_id
     } catch (caught) {
-      setBridgeStatus(caught instanceof BridgeError && caught.status === 401 ? 'unauthorized' : 'offline')
+      if (handleUnauthorized(caught)) return null
+      setBridgeStatus('offline')
       return null
     }
   }
@@ -128,6 +295,7 @@ export function App() {
   async function selectSession(sessionId: string) {
     setError('')
     setActiveSessionId(sessionId)
+    setActiveTab('chat')
     try {
       const data = await bridge.getChat(sessionId)
       const filtered = data.messages.filter(
@@ -137,6 +305,7 @@ export function App() {
       setSessions((current) => upsertSession(current, data.session))
       setBridgeStatus('online')
     } catch (caught) {
+      if (handleUnauthorized(caught)) return
       setError(caught instanceof Error ? caught.message : 'Failed to load conversation.')
     }
   }
@@ -152,6 +321,7 @@ export function App() {
         setMemories([])
       }
     } catch (caught) {
+      if (handleUnauthorized(caught)) return
       setError(caught instanceof Error ? caught.message : 'Failed to delete conversation.')
     }
   }
@@ -160,8 +330,8 @@ export function App() {
     try {
       const list = await bridge.listNamespaces()
       setAvailableNamespaces(list.includes('engagement') ? list : ['engagement', ...list])
-    } catch {
-      // Non-fatal: keep existing namespace suggestions.
+    } catch (caught) {
+      handleUnauthorized(caught)
     }
   }
 
@@ -182,6 +352,7 @@ export function App() {
       setMemorySearchMode(result.search_mode)
       setMemoryWarning(result.warning || '')
     } catch (caught) {
+      if (handleUnauthorized(caught)) return
       setError(caught instanceof Error ? caught.message : 'Failed to load memories.')
     } finally {
       setMemoryBusy(false)
@@ -198,7 +369,7 @@ export function App() {
     setError('')
     try {
       if (bridgeStatus === 'unauthorized') {
-        throw new Error('Bridge auth failed (401) — restart Vite with GATEWAY_API_KEY configured.')
+        throw new Error('Session expired — sign in again to save memories.')
       }
       if (bridgeStatus === 'offline') {
         throw new Error('Bridge is offline — start api_gateway.py to save memories.')
@@ -225,6 +396,7 @@ export function App() {
         await refreshMemories(memoryNamespace, memoryQuery, memoryAgentFilter)
       }
     } catch (caught) {
+      if (handleUnauthorized(caught)) return
       setError(caught instanceof Error ? caught.message : 'Failed to save memory.')
     } finally {
       setMemoryBusy(false)
@@ -235,9 +407,12 @@ export function App() {
     try {
       await bridge.operatorStatus()
       setOperatorStatus('enabled')
+      setOperatorError('')
     } catch (caught) {
+      if (handleUnauthorized(caught)) return
       if (caught instanceof BridgeError && caught.status === 503) {
         setOperatorStatus('disabled')
+        setOperatorError(caught.message)
       } else if (caught instanceof BridgeError && caught.status === 403) {
         setOperatorStatus('unauthorized')
       } else {
@@ -281,6 +456,7 @@ export function App() {
       setEditingMemoryId(null)
       setEditingMemoryDraft('')
     } catch (caught) {
+      if (handleUnauthorized(caught)) return
       setError(caught instanceof Error ? caught.message : 'Failed to update memory.')
     } finally {
       setMemoryBusy(false)
@@ -298,6 +474,7 @@ export function App() {
       })
       setMemories((current) => current.map((item) => (item.id === entry.id ? { ...item, ...updated } : item)))
     } catch (caught) {
+      if (handleUnauthorized(caught)) return
       setError(caught instanceof Error ? caught.message : 'Failed to update protection flag.')
     } finally {
       setMemoryBusy(false)
@@ -328,6 +505,7 @@ export function App() {
       }
       setMemories((current) => current.filter((item) => item.id !== entry.id))
     } catch (caught) {
+      if (handleUnauthorized(caught)) return
       setError(caught instanceof Error ? caught.message : 'Failed to delete memory.')
     } finally {
       setMemoryBusy(false)
@@ -359,7 +537,8 @@ export function App() {
           )
         })
         .catch((caught) => {
-          setBridgeStatus(caught instanceof BridgeError && caught.status === 401 ? 'unauthorized' : 'offline')
+          if (handleUnauthorized(caught)) return
+          setBridgeStatus('offline')
         })
     }
 
@@ -411,7 +590,8 @@ export function App() {
             setSessions((current) => upsertSession(current, session))
           })
           .catch((caught) => {
-            setBridgeStatus(caught instanceof BridgeError && caught.status === 401 ? 'unauthorized' : 'offline')
+            if (handleUnauthorized(caught)) return
+            setBridgeStatus('offline')
           })
       }
     } catch (caught) {
@@ -434,7 +614,107 @@ export function App() {
     setActiveTab('chat')
   }
 
+  if (authState !== 'authenticated') {
+    return (
+      <div class="auth-gate">
+        <div class="auth-card">
+          <div class="brand auth-brand">
+            <span class="brand-mark">DA</span>
+            <span>
+              <strong>daHARNESS</strong>
+              <small>LOCAL CONTROL PLANE</small>
+            </span>
+          </div>
+
+          {authState === 'loading' ? (
+            <p class="auth-copy">Verifying session with bridge…</p>
+          ) : authState === 'offline' ? (
+            <>
+              <h1 class="auth-title">Bridge offline</h1>
+              <p class="auth-copy">
+                daweb fails closed until it can verify your session with <code>api_gateway.py</code>.
+              </p>
+              <button class="memory-action-button primary auth-submit" onClick={() => void checkAuthStatus()}>
+                Retry connection
+              </button>
+            </>
+          ) : authState === 'unconfigured' ? (
+            <>
+              <h1 class="auth-title">Login not configured</h1>
+              <p class="auth-copy">
+                Set <code>DAWEB_PASSWORD</code> or <code>DAWEB_PASSWORD_HASH</code> (and optionally{' '}
+                <code>DAWEB_USERNAME</code>, default <code>operator</code>) in your <code>.env</code>,
+                then restart <code>api_gateway.py</code>.
+              </p>
+              <button class="memory-action-button primary auth-submit" onClick={() => void checkAuthStatus()}>
+                Recheck status
+              </button>
+            </>
+          ) : (
+            <form
+              class="auth-form"
+              onSubmit={(event) => {
+                event.preventDefault()
+                void submitLogin()
+              }}
+            >
+              <h1 class="auth-title">Sign in</h1>
+              <p class="auth-copy">
+                Session state is stored in an <code>HttpOnly</code> cookie across tabs. Operator
+                controls unlock separately inside Settings.
+              </p>
+
+              {loginError && (
+                <div class="error-banner" role="alert">
+                  <span>{loginError}</span>
+                  <button type="button" onClick={() => setLoginError('')} aria-label="Dismiss error">
+                    ×
+                  </button>
+                </div>
+              )}
+
+              <label class="field-label" for="login-username">Username</label>
+              <input
+                id="login-username"
+                class="field-input"
+                type="text"
+                value={loginUsername}
+                onInput={(event) => setLoginUsername(event.currentTarget.value)}
+                autocomplete="username"
+              />
+
+              <label class="field-label" for="login-password">Password</label>
+              <input
+                id="login-password"
+                class="field-input"
+                type="password"
+                placeholder="DAWEB_PASSWORD"
+                value={loginPassword}
+                onInput={(event) => setLoginPassword(event.currentTarget.value)}
+                autocomplete="current-password"
+              />
+
+              <button
+                class="memory-action-button primary auth-submit"
+                type="submit"
+                disabled={loginBusy || !loginPassword}
+              >
+                {loginBusy ? 'Signing in…' : 'Sign in'}
+              </button>
+            </form>
+          )}
+        </div>
+      </div>
+    )
+  }
+
   const activeSession = sessions.find((s) => s.session_id === activeSessionId) || null
+  const tabLabel =
+    activeTab === 'chat'
+      ? activeSession?.title || 'Chat'
+      : activeTab === 'memories'
+        ? 'Memories'
+        : 'Settings'
 
   return (
     <div class="workspace">
@@ -470,11 +750,16 @@ export function App() {
             <span>Memories</span>
             <span class="nav-tag">{memoryNamespace}</span>
           </button>
-          <div class="nav-item muted">
-            <span class="nav-icon" aria-hidden="true">◇</span>
-            <span>Tool registry</span>
-            <span class="coming-soon">SOON</span>
-          </div>
+          <button
+            class={`nav-item nav-button ${activeTab === 'settings' ? 'active' : ''}`}
+            onClick={() => setActiveTab('settings')}
+          >
+            <span class="nav-icon" aria-hidden="true">⚙</span>
+            <span>Settings</span>
+            <span class="nav-tag">
+              {operatorStatus === 'enabled' ? 'OP ON' : 'OP LOCK'}
+            </span>
+          </button>
         </div>
 
         {sessions.length > 0 && (
@@ -508,66 +793,42 @@ export function App() {
           </div>
         )}
 
-        <section class="connection-panel" aria-labelledby="connection-title">
+        <section class="connection-panel repl-placeholder" aria-labelledby="repl-title">
           <div class="connection-heading">
             <div>
-              <p class="section-label">MODEL CONNECTION</p>
-              <h2 id="connection-title">OpenAI-compatible</h2>
+              <p class="section-label">KERNEL / REPL</p>
+              <h2 id="repl-title">Console lane</h2>
             </div>
-            <span class={`connection-indicator ${baseUrl.trim() && model.trim() ? 'configured' : ''}`} />
+            <span class={`connection-indicator ${operatorStatus === 'enabled' ? 'configured' : ''}`} />
           </div>
-
-          <label class="field-label" for="endpoint">API base URL</label>
-          <input
-            id="endpoint"
-            class="field-input"
-            type="url"
-            placeholder="https://model-host:port/v1"
-            value={baseUrl}
-            onInput={(event) => setBaseUrl(event.currentTarget.value)}
-            autocomplete="url"
-          />
-          <p class="field-hint">The chat endpoint path is added automatically.</p>
-
-          <label class="field-label" for="model">Model</label>
-          <input
-            id="model"
-            class="field-input"
-            type="text"
-            placeholder="model-name"
-            value={model}
-            onInput={(event) => setModel(event.currentTarget.value)}
-            autocomplete="off"
-          />
-
-          <label class="field-label" for="api-key">
-            API key <span class="optional-label">OPTIONAL</span>
-          </label>
-          <input
-            id="api-key"
-            class="field-input"
-            type="password"
-            placeholder="only if needed"
-            value={apiKey}
-            onInput={(event) => setApiKey(event.currentTarget.value)}
-            autocomplete="new-password"
-          />
           <p class="security-note">
-            Kept in memory only; cleared when you reload. Avoid using a long-lived key on shared devices.
+            {operatorStatus === 'enabled'
+              ? 'Operator session unlocked. Cell-based IPython console attaches here next.'
+              : 'Locked. Unlock OPERATOR_API_KEY in Settings to enable the kernel & scope REPL.'}
           </p>
+          {operatorStatus !== 'enabled' && (
+            <button
+              class="memory-action-button repl-unlock-button"
+              type="button"
+              onClick={() => setActiveTab('settings')}
+            >
+              Open Settings
+            </button>
+          )}
         </section>
 
         <div class="sidebar-footer">
           <span class={`footer-pulse ${bridgeStatus === 'online' ? 'online' : ''}`} />
-          <span>
+          <span class="footer-label">
             {bridgeStatus === 'online'
-              ? 'Bridge connected (/bridge)'
+              ? `Signed in · ${authUser || 'operator'}`
               : bridgeStatus === 'unauthorized'
-                ? 'Bridge 401 · missing API key'
-                : bridgeStatus === 'offline'
-                  ? 'Bridge offline · local only'
-                  : 'Connecting to bridge…'}
+                ? 'Session expired'
+                : 'Bridge offline'}
           </span>
+          <button class="signout-button" type="button" onClick={() => void signOut()}>
+            Sign out
+          </button>
         </div>
       </aside>
 
@@ -576,14 +837,16 @@ export function App() {
           <div class="breadcrumb">
             <span>Workspace</span>
             <span class="breadcrumb-slash">/</span>
-            <strong>{activeTab === 'chat' ? activeSession?.title || 'Chat' : 'Memories'}</strong>
+            <strong>{tabLabel}</strong>
           </div>
           <div class="topbar-status">
             <span class="status-lock" aria-hidden="true">◇</span>
             <span>
-              {activeSession
-                ? `Session ${activeSession.session_id}`
-                : 'Endpoint settings stay in this tab'}
+              {operatorStatus === 'enabled'
+                ? 'Operator unlocked'
+                : activeSession
+                  ? `Session ${activeSession.session_id}`
+                  : model.trim() || 'Configure model in Settings'}
             </span>
           </div>
         </header>
@@ -676,7 +939,11 @@ export function App() {
               >
                 <textarea
                   aria-label="Message"
-                  placeholder="Message your model..."
+                  placeholder={
+                    baseUrl.trim() && model.trim()
+                      ? 'Message your model...'
+                      : 'Configure your model endpoint in Settings first...'
+                  }
                   value={draft}
                   onInput={(event) => setDraft(event.currentTarget.value)}
                   onKeyDown={(event) => {
@@ -696,7 +963,7 @@ export function App() {
               </form>
             </div>
           </>
-        ) : (
+        ) : activeTab === 'memories' ? (
           <section class="memory-panel">
             {error && (
               <div class="error-banner" role="alert">
@@ -790,11 +1057,11 @@ export function App() {
                 Operator:{' '}
                 <code>
                   {operatorStatus === 'enabled'
-                    ? 'armed'
+                    ? 'unlocked'
                     : operatorStatus === 'disabled'
-                      ? 'key unset (agent rules only)'
+                      ? 'key unset (503)'
                       : operatorStatus === 'unauthorized'
-                        ? 'key rejected (403)'
+                        ? 'locked (unlock in Settings)'
                         : 'checking'}
                 </code>
               </p>
@@ -825,9 +1092,7 @@ export function App() {
 
             {bridgeStatus !== 'online' ? (
               <p class="memory-empty">
-                {bridgeStatus === 'unauthorized'
-                  ? 'Bridge rejected authentication (401). Set GATEWAY_API_KEY and restart the Vite server.'
-                  : 'Bridge is offline. Start api_gateway.py to browse or store memories.'}
+                Bridge is offline. Start api_gateway.py to browse or store memories.
               </p>
             ) : memories.length === 0 ? (
               <p class="memory-empty">No memories found in namespace “{memoryNamespace}”.</p>
@@ -905,6 +1170,146 @@ export function App() {
                 })}
               </ul>
             )}
+          </section>
+        ) : (
+          <section class="settings-panel">
+            <div class="settings-card">
+              <div class="connection-heading">
+                <div>
+                  <p class="section-label">OPERATOR ACCESS</p>
+                  <h2>Elevated controls</h2>
+                </div>
+                <span class={`connection-indicator ${operatorStatus === 'enabled' ? 'configured' : ''}`} />
+              </div>
+
+              <p class="settings-copy">
+                Status:{' '}
+                <code>
+                  {operatorStatus === 'enabled'
+                    ? 'unlocked (HttpOnly cookie)'
+                    : operatorStatus === 'disabled'
+                      ? 'disabled (OPERATOR_API_KEY unset or equals GATEWAY_API_KEY)'
+                      : 'locked'}
+                </code>
+              </p>
+
+              {operatorError && (
+                <div class="error-banner" role="alert">
+                  <span>{operatorError}</span>
+                  <button type="button" onClick={() => setOperatorError('')} aria-label="Dismiss error">
+                    ×
+                  </button>
+                </div>
+              )}
+              {operatorMessage && <p class="settings-notice">{operatorMessage}</p>}
+
+              {operatorStatus === 'enabled' ? (
+                <button
+                  class="memory-action-button"
+                  type="button"
+                  disabled={operatorBusy}
+                  onClick={() => void lockOperator()}
+                >
+                  {operatorBusy ? 'Locking…' : 'Lock operator session'}
+                </button>
+              ) : (
+                <form
+                  class="operator-unlock-form"
+                  onSubmit={(event) => {
+                    event.preventDefault()
+                    void unlockOperator()
+                  }}
+                >
+                  <label class="field-label" for="operator-key-input">OPERATOR_API_KEY</label>
+                  <input
+                    id="operator-key-input"
+                    class="field-input"
+                    type="password"
+                    placeholder="Enter OPERATOR_API_KEY to unlock"
+                    value={operatorKeyInput}
+                    onInput={(event) => setOperatorKeyInput(event.currentTarget.value)}
+                    autocomplete="new-password"
+                    disabled={operatorStatus === 'disabled' || operatorBusy}
+                  />
+                  <button
+                    class="memory-action-button primary"
+                    type="submit"
+                    disabled={operatorStatus === 'disabled' || operatorBusy || !operatorKeyInput.trim()}
+                  >
+                    {operatorBusy ? 'Verifying…' : 'Unlock'}
+                  </button>
+                </form>
+              )}
+              <p class="security-note">
+                Verified server-side against <code>OPERATOR_API_KEY</code> and never stored in browser
+                storage. Logging out revokes this session too.
+              </p>
+            </div>
+
+            <div class="settings-card">
+              <div class="connection-heading">
+                <div>
+                  <p class="section-label">MODEL CONNECTION</p>
+                  <h2>OpenAI-compatible</h2>
+                </div>
+                <span class={`connection-indicator ${baseUrl.trim() && model.trim() ? 'configured' : ''}`} />
+              </div>
+
+              <label class="field-label" for="endpoint">API base URL</label>
+              <input
+                id="endpoint"
+                class="field-input"
+                type="url"
+                placeholder="https://model-host:port/v1"
+                value={baseUrl}
+                onInput={(event) => setBaseUrl(event.currentTarget.value)}
+                autocomplete="url"
+              />
+              <p class="field-hint">
+                Saved in this browser across tabs and reloads. The chat endpoint path is added automatically.
+              </p>
+
+              <label class="field-label" for="model">Model</label>
+              <input
+                id="model"
+                class="field-input"
+                type="text"
+                placeholder="model-name"
+                value={model}
+                onInput={(event) => setModel(event.currentTarget.value)}
+                autocomplete="off"
+              />
+
+              <label class="field-label" for="api-key">
+                API key <span class="optional-label">OPTIONAL</span>
+              </label>
+              <input
+                id="api-key"
+                class="field-input"
+                type="password"
+                placeholder="only if needed"
+                value={apiKey}
+                onInput={(event) => setApiKey(event.currentTarget.value)}
+                autocomplete="new-password"
+              />
+              <p class="security-note">
+                Kept in memory only until the backend chat proxy takes over completions.
+              </p>
+            </div>
+
+            <div class="settings-card settings-card-muted">
+              <div class="connection-heading">
+                <div>
+                  <p class="section-label">TOOL REGISTRY &amp; SCOPE</p>
+                  <h2>Next controls</h2>
+                </div>
+                <span class="coming-soon">PLANNED</span>
+              </div>
+              <p class="settings-copy">
+                Tool disabling, armed scope rules, and embed endpoint overrides mount here once
+                connected to <code>/operator/scope</code> and runtime config.
+              </p>
+            </div>
           </section>
         )}
       </main>

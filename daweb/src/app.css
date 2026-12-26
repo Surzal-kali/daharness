@@ -934,3 +934,135 @@ textarea:focus-visible {
     width: calc(100% - 32px);
   }
 }
+
+/* ── Auth gate & settings panel ────────────────────────────────────────────── */
+
+.auth-gate {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: #000000;
+  color: #ffffff;
+}
+
+.auth-card {
+  width: min(400px, 100%);
+  padding: 28px 26px;
+  border: 1px solid #71818b;
+  border-radius: 12px;
+  background: #000000;
+}
+
+.auth-brand {
+  margin: 0 0 22px;
+}
+
+.auth-title {
+  margin: 0 0 10px;
+  font-size: 22px;
+  font-weight: 560;
+  letter-spacing: -0.5px;
+}
+
+.auth-copy {
+  margin: 0 0 18px;
+  color: #71818b;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+}
+
+.auth-submit {
+  margin-top: 16px;
+  width: 100%;
+}
+
+.repl-placeholder {
+  margin-top: auto;
+  border: 1px solid #71818b;
+}
+
+.repl-unlock-button {
+  margin-top: 10px;
+  width: 100%;
+}
+
+.footer-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.signout-button {
+  margin-left: auto;
+  border: 1px solid #71818b;
+  border-radius: 5px;
+  background: transparent;
+  color: #ffffff;
+  cursor: pointer;
+  font: 9px/1 var(--mono);
+  letter-spacing: 0.4px;
+  padding: 5px 7px;
+}
+
+.signout-button:hover {
+  border-color: #fc29ce;
+  color: #fc29ce;
+}
+
+.settings-panel {
+  width: min(760px, calc(100% - 48px));
+  margin: 26px auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  overflow-y: auto;
+  padding-bottom: 24px;
+}
+
+.settings-card {
+  padding: 20px 18px;
+  border: 1px solid #71818b;
+  border-radius: 10px;
+  background: #000000;
+}
+
+.settings-card h2 {
+  margin: 2px 0 0;
+  font-size: 15px;
+  font-weight: 540;
+}
+
+.settings-card-muted {
+  opacity: 0.72;
+}
+
+.settings-copy {
+  margin: 0 0 12px;
+  color: #71818b;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.settings-notice {
+  margin: 0 0 12px;
+  color: #fc29ce;
+  font: 11px/1.4 var(--mono);
+}
+
+.operator-unlock-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.operator-unlock-form .memory-action-button {
+  align-self: flex-start;
+  margin-top: 4px;
+}

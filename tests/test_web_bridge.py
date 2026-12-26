@@ -459,3 +459,181 @@ async def test_operator_memory_routes_fail_closed_and_bypass_strikes(tmp_path, m
         MemoryService.reset_forget_strikes()
         store.close()
 
+
+def test_web_session_store_hashing_kind_isolation_and_cascade(tmp_path):
+    from utils.web_auth import WebSessionStore, hash_password, verify_site_credentials
+    import sqlite3
+
+    store = WebSessionStore(tmp_path / "daweb_sessions.db")
+    try:
+        site_tok, _ = store.create_session("site", username="alice")
+        op_tok, _ = store.create_session("operator", parent_token=site_tok)
+
+        # Kind isolation: site token is never valid as operator and vice versa.
+        assert store.validate(site_tok, "site") is not None
+        assert store.validate(site_tok, "operator") is None
+        assert store.validate(op_tok, "operator") is not None
+        assert store.validate(op_tok, "site") is None
+
+        # Only SHA-256 hashes are persisted — raw tokens never appear in DB.
+        conn = sqlite3.connect(str(tmp_path / "daweb_sessions.db"))
+        rows = [r[0] for r in conn.execute("SELECT token_hash FROM web_sessions").fetchall()]
+        conn.close()
+        assert site_tok not in rows and op_tok not in rows
+        assert all(len(r) == 64 for r in rows)
+
+        # Revoking the parent site session cascades to its linked operator session.
+        assert store.revoke(site_tok) is True
+        assert store.validate(site_tok, "site") is None
+        assert store.validate(op_tok, "operator") is None
+
+        # Expired sessions fail validation and are cleaned up.
+        exp_tok, _ = store.create_session("site", username="alice", ttl_seconds=-1)
+        assert store.validate(exp_tok, "site") is None
+
+        # scrypt helper sanity.
+        encoded = hash_password("hunter2")
+        assert encoded.startswith("scrypt$")
+        assert encoded != "hunter2"
+        assert verify_site_credentials("operator", "hunter2") is False
+    finally:
+        store.close()
+
+
+async def test_web_bridge_login_gate_and_operator_cookie_flow(tmp_path, monkeypatch):
+    from utils.web_auth import (
+        OPERATOR_COOKIE_NAME,
+        SITE_COOKIE_NAME,
+        WebSessionStore,
+        hash_password,
+    )
+
+    monkeypatch.setenv("GATEWAY_API_KEY", "gw-secret")
+    monkeypatch.delenv("DAWEB_PASSWORD", raising=False)
+    monkeypatch.delenv("DAWEB_PASSWORD_HASH", raising=False)
+
+    chat_store = ChatSessionStore(tmp_path / "chat.db")
+    auth_store = WebSessionStore(tmp_path / "auth.db")
+    memory = MemoryService(str(tmp_path / "vectors.db"))
+    MemoryService.reset_forget_strikes()
+    app = FastAPI()
+    app.include_router(
+        create_bridge_router(
+            lambda: memory,
+            lambda: chat_store,
+            embed_fn=_fake_embed,
+            operator_api_key="op-secret",
+            auth_store_provider=lambda: auth_store,
+        )
+    )
+    proxy_hdr = {"X-Daweb-Proxy": "1"}
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            # 1. Fail closed when DAWEB_PASSWORD / HASH unset.
+            st0 = await client.get("/auth/status", headers=proxy_hdr)
+            assert st0.status_code == 200
+            assert st0.json()["auth_enabled"] is False
+            assert (await client.get("/sessions", headers=proxy_hdr)).status_code == 503
+            assert (
+                await client.post(
+                    "/auth/login",
+                    headers=proxy_hdr,
+                    json={"username": "operator", "password": "pw"},
+                )
+            ).status_code == 503
+
+            # 2. Configure scrypt hash + username.
+            monkeypatch.setenv("DAWEB_USERNAME", "surz")
+            monkeypatch.setenv("DAWEB_PASSWORD_HASH", hash_password("s3cr3t-pass"))
+
+            # Unauthenticated proxied calls are rejected (401).
+            assert (await client.get("/sessions", headers=proxy_hdr)).status_code == 401
+            assert (await client.get("/memories", headers=proxy_hdr)).status_code == 401
+            assert (
+                await client.post("/operator/unlock", headers=proxy_hdr, json={"key": "op-secret"})
+            ).status_code == 401
+
+            # Wrong credentials -> 401.
+            bad = await client.post(
+                "/auth/login",
+                headers=proxy_hdr,
+                json={"username": "surz", "password": "wrong"},
+            )
+            assert bad.status_code == 401
+
+            # Valid login -> HttpOnly SameSite=Strict cookie.
+            ok = await client.post(
+                "/auth/login",
+                headers=proxy_hdr,
+                json={"username": "surz", "password": "s3cr3t-pass"},
+            )
+            assert ok.status_code == 200
+            assert ok.json()["authenticated"] is True
+            set_cookie = ok.headers.get("set-cookie", "").lower()
+            assert SITE_COOKIE_NAME in set_cookie
+            assert "httponly" in set_cookie
+            assert "samesite=strict" in set_cookie
+
+            # Site routes now work; operator routes are STILL locked (403).
+            assert (await client.get("/sessions", headers=proxy_hdr)).status_code == 200
+            assert (await client.get("/operator/status", headers=proxy_hdr)).status_code == 403
+
+            # Unlock operator with wrong key -> 403.
+            bad_op = await client.post(
+                "/operator/unlock", headers=proxy_hdr, json={"key": "nope"}
+            )
+            assert bad_op.status_code == 403
+
+            # Unlock operator with real key -> HttpOnly daweb_operator cookie.
+            ok_op = await client.post(
+                "/operator/unlock", headers=proxy_hdr, json={"key": "op-secret"}
+            )
+            assert ok_op.status_code == 200
+            op_cookie_hdr = ok_op.headers.get("set-cookie", "").lower()
+            assert OPERATOR_COOKIE_NAME in op_cookie_hdr
+            assert "httponly" in op_cookie_hdr
+            assert "samesite=strict" in op_cookie_hdr
+
+            assert (await client.get("/operator/status", headers=proxy_hdr)).status_code == 200
+            assert (
+                await client.get("/operator/memories/status", headers=proxy_hdr)
+            ).status_code == 200
+
+            # Lock operator -> operator locked again, site login stays valid.
+            assert (await client.post("/operator/lock", headers=proxy_hdr)).status_code == 200
+            assert (await client.get("/operator/status", headers=proxy_hdr)).status_code == 403
+            assert (await client.get("/sessions", headers=proxy_hdr)).status_code == 200
+
+            # Re-unlock then logout -> BOTH site and operator sessions are revoked.
+            assert (
+                await client.post("/operator/unlock", headers=proxy_hdr, json={"key": "op-secret"})
+            ).status_code == 200
+            saved_op_token = client.cookies.get(OPERATOR_COOKIE_NAME)
+            assert saved_op_token is not None
+            assert (await client.post("/auth/logout", headers=proxy_hdr)).status_code == 200
+            assert auth_store.validate(saved_op_token, "operator") is None
+            assert (await client.get("/sessions", headers=proxy_hdr)).status_code == 401
+            assert (await client.get("/operator/status", headers=proxy_hdr)).status_code == 401
+
+            # Rate limiting kicks in after repeated login failures -> 429.
+            for _ in range(10):
+                r = await client.post(
+                    "/auth/login",
+                    headers=proxy_hdr,
+                    json={"username": "surz", "password": "bad"},
+                )
+                assert r.status_code == 401
+            limited = await client.post(
+                "/auth/login",
+                headers=proxy_hdr,
+                json={"username": "surz", "password": "bad"},
+            )
+            assert limited.status_code == 429
+            assert "retry-after" in {k.lower() for k in limited.headers}
+    finally:
+        MemoryService.reset_forget_strikes()
+        auth_store.close()
+        chat_store.close()
+

@@ -52,7 +52,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 import httpx
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from daharness.embedding import embed_request, parse_embed_response
@@ -61,6 +61,15 @@ from utils.chat_sessions import (
     VALID_ROLES,
     get_store,
     normalize_model_agent_id,
+)
+from utils.web_auth import (
+    LoginRateLimiter,
+    OPERATOR_COOKIE_NAME,
+    SITE_COOKIE_NAME,
+    WebSessionStore,
+    get_session_store,
+    site_auth_configured,
+    verify_site_credentials,
 )
 
 logger = logging.getLogger(__name__)
@@ -109,6 +118,15 @@ class OperatorUpdateMemoryRequest(BaseModel):
     text: str | None = None
     important: bool | None = None
     force: bool = False
+
+
+class LoginRequest(BaseModel):
+    username: str = "operator"
+    password: str
+
+
+class OperatorUnlockRequest(BaseModel):
+    key: str
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -169,49 +187,196 @@ def _list_collection_memories(
 # ── Router factory ────────────────────────────────────────────────────────────
 
 
+def _is_secure_request(request: Request) -> bool:
+    proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+    if proto:
+        return proto == "https"
+    return request.url.scheme == "https"
+
+
+def _client_ip(request: Request) -> str:
+    fwd = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    if fwd:
+        return fwd
+    return request.client.host if request.client else "unknown"
+
+
+def _set_auth_cookie(
+    response: Response,
+    *,
+    name: str,
+    value: str,
+    max_age: int,
+    secure: bool,
+) -> None:
+    response.set_cookie(
+        key=name,
+        value=value,
+        max_age=max_age,
+        path="/",
+        httponly=True,
+        samesite="strict",
+        secure=secure,
+    )
+
+
+def _clear_auth_cookie(response: Response, name: str) -> None:
+    response.delete_cookie(key=name, path="/", httponly=True, samesite="strict")
+
+
 def create_bridge_router(
     memory_service_provider: Callable[[], Any],
     store_provider: Callable[[], ChatSessionStore] | None = None,
     *,
     embed_fn: Callable[[str], list[float]] | None = None,
     operator_api_key: str | None = None,
+    auth_store_provider: Callable[[], WebSessionStore] | None = None,
     prefix: str = "",
 ) -> APIRouter:
-    """Build the reusable ``/sessions/...``, ``/memories/...``, and
-    fail-closed ``/operator/memories/...`` router.
+    """Build the reusable ``/auth/...``, ``/sessions/...``, ``/memories/...``,
+    and fail-closed ``/operator/...`` router.
 
     Providers are resolved lazily per request so constructing the router never
     opens SQLite files or instantiates ``MemoryService`` at import/boot time.
     """
     router = APIRouter(prefix=prefix, tags=["web-bridge"])
     _get_store = store_provider or get_store
+    _get_auth_store = auth_store_provider or get_session_store
     _embed = embed_fn or _compute_embedding
+    _rate_limiter = LoginRateLimiter()
 
-    def _require_operator(request: Request) -> None:
-        """Fail-closed operator auth via ``X-Operator-Key`` (distinct from
-        ``GATEWAY_API_KEY`` so models/MCP clients cannot self-promote)."""
+    def _operator_key_config() -> tuple[str | None, str | None]:
         expected = (
             operator_api_key.strip()
             if operator_api_key is not None
             else os.getenv("OPERATOR_API_KEY", "").strip()
         )
         if not expected:
-            raise HTTPException(
-                status_code=503,
-                detail="Operator memory routes disabled: OPERATOR_API_KEY is not configured.",
-            )
+            return None, "Operator routes disabled: OPERATOR_API_KEY is not configured."
         gateway_key = os.getenv("GATEWAY_API_KEY", "").strip()
         if gateway_key and secrets.compare_digest(expected, gateway_key):
+            return None, "Misconfiguration: OPERATOR_API_KEY must differ from GATEWAY_API_KEY."
+        return expected, None
+
+    def _require_site_session(request: Request) -> None:
+        """Gate proxied browser requests behind a verified ``daweb_session`` cookie.
+
+        Headless/direct API callers authenticated with ``GATEWAY_API_KEY`` do
+        not send ``X-Daweb-Proxy`` and retain direct API access. The daweb
+        proxy unconditionally sets ``X-Daweb-Proxy: 1`` and strips any
+        client-supplied ``X-Operator-Key``.
+        """
+        if request.headers.get("X-Daweb-Proxy", "").strip() != "1":
+            return
+        if not site_auth_configured():
             raise HTTPException(
                 status_code=503,
-                detail="Misconfiguration: OPERATOR_API_KEY must differ from GATEWAY_API_KEY.",
+                detail="Web login is not configured: set DAWEB_PASSWORD or DAWEB_PASSWORD_HASH.",
             )
-        provided = request.headers.get("X-Operator-Key", "").strip()
-        if not provided or not secrets.compare_digest(provided, expected):
+        token = request.cookies.get(SITE_COOKIE_NAME)
+        if _get_auth_store().validate(token, "site") is None:
             raise HTTPException(
-                status_code=403,
-                detail="Invalid or missing X-Operator-Key header.",
+                status_code=401,
+                detail="Authentication required. Sign in to access daweb.",
             )
+
+    def _require_operator(request: Request) -> None:
+        """Fail-closed operator auth via ``X-Operator-Key`` header or
+        ``daweb_operator`` HttpOnly session cookie (distinct from
+        ``GATEWAY_API_KEY`` so models/MCP clients cannot self-promote)."""
+        expected, err = _operator_key_config()
+        if expected is None:
+            raise HTTPException(status_code=503, detail=err)
+        provided_hdr = request.headers.get("X-Operator-Key", "").strip()
+        if provided_hdr:
+            if not secrets.compare_digest(provided_hdr, expected):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Invalid or missing X-Operator-Key header.",
+                )
+            return
+        op_token = request.cookies.get(OPERATOR_COOKIE_NAME)
+        if op_token and _get_auth_store().validate(op_token, "operator") is not None:
+            return
+        raise HTTPException(
+            status_code=403,
+            detail="Operator session locked: unlock with OPERATOR_API_KEY.",
+        )
+
+    protected = APIRouter(dependencies=[Depends(_require_site_session)])
+
+    # ── Web login & operator cookie session routes ────────────────────────────
+
+    @router.get("/auth/status")
+    async def auth_status(request: Request):
+        auth_enabled = site_auth_configured()
+        site_cookie = request.cookies.get(SITE_COOKIE_NAME)
+        site_sess = (
+            _get_auth_store().validate(site_cookie, "site")
+            if auth_enabled and site_cookie
+            else None
+        )
+        op_key, op_err = _operator_key_config()
+        op_unlocked = False
+        op_cookie = request.cookies.get(OPERATOR_COOKIE_NAME)
+        if (
+            op_key is not None
+            and op_cookie
+            and (site_sess is not None or request.headers.get("X-Daweb-Proxy", "").strip() != "1")
+        ):
+            op_unlocked = _get_auth_store().validate(op_cookie, "operator") is not None
+        return {
+            "auth_enabled": auth_enabled,
+            "authenticated": site_sess is not None,
+            "username": site_sess["username"] if site_sess else None,
+            "operator_enabled": op_key is not None,
+            "operator_error": op_err,
+            "operator_unlocked": op_unlocked,
+        }
+
+    @router.post("/auth/login")
+    async def auth_login(req: LoginRequest, request: Request, response: Response):
+        if not site_auth_configured():
+            raise HTTPException(
+                status_code=503,
+                detail="Web login is not configured: set DAWEB_PASSWORD or DAWEB_PASSWORD_HASH.",
+            )
+        client_ip = _client_ip(request)
+        retry_after = _rate_limiter.check("login", client_ip)
+        if retry_after is not None:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Too many failed login attempts. Retry in {retry_after}s.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        if not verify_site_credentials(req.username, req.password):
+            _rate_limiter.record_failure("login", client_ip)
+            raise HTTPException(status_code=401, detail="Invalid username or password.")
+        _rate_limiter.clear("login", client_ip)
+
+        clean_user = (req.username or "").strip()
+        token, ttl = _get_auth_store().create_session("site", username=clean_user)
+        _set_auth_cookie(
+            response,
+            name=SITE_COOKIE_NAME,
+            value=token,
+            max_age=ttl,
+            secure=_is_secure_request(request),
+        )
+        # Clear any stale operator cookie on a fresh site login.
+        _clear_auth_cookie(response, OPERATOR_COOKIE_NAME)
+        return {"authenticated": True, "username": clean_user, "expires_in": ttl}
+
+    @router.post("/auth/logout")
+    async def auth_logout(request: Request, response: Response):
+        store = _get_auth_store()
+        site_token = request.cookies.get(SITE_COOKIE_NAME)
+        op_token = request.cookies.get(OPERATOR_COOKIE_NAME)
+        store.revoke(op_token)
+        store.revoke(site_token)
+        _clear_auth_cookie(response, OPERATOR_COOKIE_NAME)
+        _clear_auth_cookie(response, SITE_COOKIE_NAME)
+        return {"authenticated": False}
 
     def _require_session(session_id: str) -> dict[str, Any]:
         session = _get_store().get_session(session_id)
@@ -429,7 +594,7 @@ def create_bridge_router(
 
     # ── Sessions ──────────────────────────────────────────────────────────────
 
-    @router.get("/sessions")
+    @protected.get("/sessions")
     async def list_sessions(
         include_archived: bool = False,
         agent_id: str | None = None,
@@ -443,7 +608,7 @@ def create_bridge_router(
         )
         return {"sessions": sessions}
 
-    @router.post("/sessions", status_code=201)
+    @protected.post("/sessions", status_code=201)
     async def create_session(req: CreateSessionRequest | None = None):
         body = req or CreateSessionRequest()
         try:
@@ -458,11 +623,11 @@ def create_bridge_router(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return session
 
-    @router.get("/sessions/{session_id}")
+    @protected.get("/sessions/{session_id}")
     async def get_session(session_id: str):
         return await asyncio.to_thread(_require_session, session_id)
 
-    @router.patch("/sessions/{session_id}")
+    @protected.patch("/sessions/{session_id}")
     async def update_session(session_id: str, req: UpdateSessionRequest):
         try:
             updated = await asyncio.to_thread(
@@ -478,7 +643,7 @@ def create_bridge_router(
             raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
         return updated
 
-    @router.delete("/sessions/{session_id}")
+    @protected.delete("/sessions/{session_id}")
     async def delete_session(session_id: str):
         deleted = await asyncio.to_thread(_get_store().delete_session, session_id)
         if not deleted:
@@ -487,7 +652,7 @@ def create_bridge_router(
 
     # ── Chat transcript (store & retrieve) ────────────────────────────────────
 
-    @router.get("/sessions/{session_id}/chat")
+    @protected.get("/sessions/{session_id}/chat")
     async def get_chat(
         session_id: str,
         limit: int = Query(default=500, ge=1, le=2000),
@@ -502,7 +667,7 @@ def create_bridge_router(
         )
         return {"session": session, "messages": messages}
 
-    @router.post("/sessions/{session_id}/chat", status_code=201)
+    @protected.post("/sessions/{session_id}/chat", status_code=201)
     async def append_chat_message(session_id: str, req: AppendMessageRequest):
         if req.role not in VALID_ROLES:
             raise HTTPException(status_code=400, detail=f"role must be one of {VALID_ROLES}")
@@ -526,13 +691,13 @@ def create_bridge_router(
 
     # ── Shared memory pool (existing harness namespaces) ──────────────────────
 
-    @router.get("/memories/namespaces")
+    @protected.get("/memories/namespaces")
     async def list_namespaces():
         svc = _require_memory_service()
         namespaces = await asyncio.to_thread(svc.list_namespaces)
         return {"namespaces": namespaces}
 
-    @router.get("/memories")
+    @protected.get("/memories")
     async def list_pool_memories(
         namespace: str = DEFAULT_MEMORY_NAMESPACE,
         q: str = "",
@@ -550,11 +715,11 @@ def create_bridge_router(
             limit=limit,
         )
 
-    @router.post("/memories", status_code=201)
+    @protected.post("/memories", status_code=201)
     async def store_pool_memory(req: CreateMemoryRequest):
         return await _store_memory(req=req, session_id=None)
 
-    @router.delete("/memories/{memory_id}")
+    @protected.delete("/memories/{memory_id}")
     async def delete_pool_memory(
         memory_id: str,
         namespace: str = DEFAULT_MEMORY_NAMESPACE,
@@ -570,7 +735,7 @@ def create_bridge_router(
 
     # ── Session-scoped aliases (default to shared pool unless session_only) ───
 
-    @router.get("/sessions/{session_id}/memories")
+    @protected.get("/sessions/{session_id}/memories")
     async def list_session_memories(
         session_id: str,
         namespace: str = DEFAULT_MEMORY_NAMESPACE,
@@ -590,12 +755,12 @@ def create_bridge_router(
             limit=limit,
         )
 
-    @router.post("/sessions/{session_id}/memories", status_code=201)
+    @protected.post("/sessions/{session_id}/memories", status_code=201)
     async def store_session_memory(session_id: str, req: CreateMemoryRequest):
         await asyncio.to_thread(_require_session, session_id)
         return await _store_memory(req=req, session_id=session_id)
 
-    @router.delete("/sessions/{session_id}/memories/{memory_id}")
+    @protected.delete("/sessions/{session_id}/memories/{memory_id}")
     async def delete_session_memory(
         session_id: str,
         memory_id: str,
@@ -618,12 +783,62 @@ def create_bridge_router(
     # strike counters, allows editing/protecting/deleting any entry, and still
     # requires explicit force=true to mutate important=true entries.
 
-    @router.get("/operator/memories/status")
+    @protected.get("/operator/status")
+    async def operator_status(request: Request):
+        _require_operator(request)
+        return {"enabled": True, "unlocked": True}
+
+    @protected.post("/operator/unlock")
+    async def operator_unlock(
+        req: OperatorUnlockRequest,
+        request: Request,
+        response: Response,
+    ):
+        expected, err = _operator_key_config()
+        if expected is None:
+            raise HTTPException(status_code=503, detail=err)
+        client_ip = _client_ip(request)
+        retry_after = _rate_limiter.check("operator_unlock", client_ip)
+        if retry_after is not None:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Too many failed unlock attempts. Retry in {retry_after}s.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        provided = (req.key or "").strip()
+        if not provided or not secrets.compare_digest(provided, expected):
+            _rate_limiter.record_failure("operator_unlock", client_ip)
+            raise HTTPException(status_code=403, detail="Invalid OPERATOR_API_KEY.")
+        _rate_limiter.clear("operator_unlock", client_ip)
+
+        parent_token = request.cookies.get(SITE_COOKIE_NAME)
+        if parent_token and _get_auth_store().validate(parent_token, "site") is None:
+            parent_token = None
+        token, ttl = _get_auth_store().create_session(
+            "operator",
+            parent_token=parent_token,
+        )
+        _set_auth_cookie(
+            response,
+            name=OPERATOR_COOKIE_NAME,
+            value=token,
+            max_age=ttl,
+            secure=_is_secure_request(request),
+        )
+        return {"unlocked": True, "expires_in": ttl}
+
+    @protected.post("/operator/lock")
+    async def operator_lock(request: Request, response: Response):
+        _get_auth_store().revoke(request.cookies.get(OPERATOR_COOKIE_NAME))
+        _clear_auth_cookie(response, OPERATOR_COOKIE_NAME)
+        return {"unlocked": False}
+
+    @protected.get("/operator/memories/status")
     async def operator_memory_status(request: Request):
         _require_operator(request)
         return {"enabled": True}
 
-    @router.patch("/operator/memories/{memory_id}")
+    @protected.patch("/operator/memories/{memory_id}")
     async def operator_update_memory(
         memory_id: str,
         req: OperatorUpdateMemoryRequest,
@@ -673,7 +888,7 @@ def create_bridge_router(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @router.delete("/operator/memories/{memory_id}")
+    @protected.delete("/operator/memories/{memory_id}")
     async def operator_delete_memory(
         memory_id: str,
         request: Request,
@@ -698,4 +913,5 @@ def create_bridge_router(
 
         return {"deleted": True, "id": memory_id, "namespace": namespace, "message": message}
 
+    router.include_router(protected)
     return router

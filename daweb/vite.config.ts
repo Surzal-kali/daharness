@@ -41,47 +41,45 @@ export default defineConfig(({ mode }) => {
   const gatewayTarget =
     process.env.DAHARNESS_GATEWAY_URL || localEnv.DAHARNESS_GATEWAY_URL || 'http://127.0.0.1:5000'
 
-  // Keep GATEWAY_API_KEY and OPERATOR_API_KEY server-side inside Vite's
-  // dev/preview proxy only — never expose them via VITE_* or import.meta.env.
-  // Auto-fallback to the local repo .env or deb env file only on loopback.
+  // Keep GATEWAY_API_KEY server-side inside Vite's dev/preview proxy only —
+  // never expose it via VITE_* or import.meta.env. Auto-fallback to the local
+  // repo .env or deb env file only on loopback.
+  //
+  // OPERATOR_API_KEY is intentionally NOT read or injected here: operators
+  // enter it explicitly in Settings to mint an HttpOnly daweb_operator cookie
+  // via POST /bridge/operator/unlock.
   let gatewayApiKey = process.env.GATEWAY_API_KEY || localEnv.GATEWAY_API_KEY || ''
-  let operatorApiKey = process.env.OPERATOR_API_KEY || localEnv.OPERATOR_API_KEY || ''
-  if (isLoopbackUrl(gatewayTarget)) {
-    if (!gatewayApiKey) {
-      gatewayApiKey =
-        readEnvFileKey(resolve(process.cwd(), '..', '.env'), 'GATEWAY_API_KEY') ||
-        readEnvFileKey('/etc/daharness/daharness.env', 'GATEWAY_API_KEY')
-    }
-    if (!operatorApiKey) {
-      operatorApiKey =
-        readEnvFileKey(resolve(process.cwd(), '..', '.env'), 'OPERATOR_API_KEY') ||
-        readEnvFileKey('/etc/daharness/daharness.env', 'OPERATOR_API_KEY')
-    }
+  if (isLoopbackUrl(gatewayTarget) && !gatewayApiKey) {
+    gatewayApiKey =
+      readEnvFileKey(resolve(process.cwd(), '..', '.env'), 'GATEWAY_API_KEY') ||
+      readEnvFileKey('/etc/daharness/daharness.env', 'GATEWAY_API_KEY')
   }
 
-  const baseHeaders = gatewayApiKey ? { 'X-API-Key': gatewayApiKey } : undefined
-  const operatorHeaders =
-    gatewayApiKey || operatorApiKey
-      ? {
-          ...(gatewayApiKey ? { 'X-API-Key': gatewayApiKey } : {}),
-          ...(operatorApiKey ? { 'X-Operator-Key': operatorApiKey } : {}),
-        }
-      : undefined
-
-  // Put /bridge/operator BEFORE /bridge so X-Operator-Key is only sent on
-  // operator memory routes, never attached to ordinary bridge calls.
   const bridgeProxy = {
-    '/bridge/operator': {
-      target: gatewayTarget,
-      changeOrigin: true,
-      rewrite: (path: string) => path.replace(/^\/bridge/, ''),
-      ...(operatorHeaders ? { headers: operatorHeaders } : {}),
-    },
     '/bridge': {
       target: gatewayTarget,
       changeOrigin: true,
       rewrite: (path: string) => path.replace(/^\/bridge/, ''),
-      ...(baseHeaders ? { headers: baseHeaders } : {}),
+      configure: (proxy: {
+        on: (
+          event: string,
+          handler: (proxyReq: {
+            setHeader: (name: string, value: string) => void
+            removeHeader: (name: string) => void
+          }) => void,
+        ) => void
+      }) => {
+        proxy.on('proxyReq', (proxyReq) => {
+          // Force X-Daweb-Proxy so the backend always requires the HttpOnly
+          // daweb_session cookie for browser traffic, and strip any ambient or
+          // client-supplied X-Operator-Key header.
+          proxyReq.setHeader('X-Daweb-Proxy', '1')
+          proxyReq.removeHeader('X-Operator-Key')
+          if (gatewayApiKey) {
+            proxyReq.setHeader('X-API-Key', gatewayApiKey)
+          }
+        })
+      },
     },
   }
 

@@ -37,6 +37,15 @@ export type MemoryQueryResponse = {
   memories: MemoryEntry[]
 }
 
+export type AuthStatus = {
+  auth_enabled: boolean
+  authenticated: boolean
+  username: string | null
+  operator_enabled: boolean
+  operator_error: string | null
+  operator_unlocked: boolean
+}
+
 export class BridgeError extends Error {
   status: number
 
@@ -51,6 +60,7 @@ const DEFAULT_BRIDGE_BASE = '/bridge'
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, {
+    credentials: 'same-origin',
     ...init,
     headers: {
       ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
@@ -185,8 +195,41 @@ export function createBridgeClient(baseUrl = DEFAULT_BRIDGE_BASE) {
       })
     },
 
-    async operatorStatus(): Promise<{ enabled: boolean }> {
-      return requestJson<{ enabled: boolean }>(`${base}/operator/memories/status`)
+    async authStatus(): Promise<AuthStatus> {
+      return requestJson<AuthStatus>(`${base}/auth/status`)
+    },
+
+    async login(
+      username: string,
+      password: string,
+    ): Promise<{ authenticated: boolean; username: string; expires_in: number }> {
+      return requestJson(`${base}/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username, password }),
+      })
+    },
+
+    async logout(): Promise<{ authenticated: boolean }> {
+      return requestJson(`${base}/auth/logout`, {
+        method: 'POST',
+      })
+    },
+
+    async unlockOperator(key: string): Promise<{ unlocked: boolean; expires_in: number }> {
+      return requestJson(`${base}/operator/unlock`, {
+        method: 'POST',
+        body: JSON.stringify({ key }),
+      })
+    },
+
+    async lockOperator(): Promise<{ unlocked: boolean }> {
+      return requestJson(`${base}/operator/lock`, {
+        method: 'POST',
+      })
+    },
+
+    async operatorStatus(): Promise<{ enabled: boolean; unlocked?: boolean }> {
+      return requestJson<{ enabled: boolean; unlocked?: boolean }>(`${base}/operator/status`)
     },
 
     async operatorUpdateMemory(
