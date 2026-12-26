@@ -478,23 +478,24 @@ class VectorStore:
         self._reconcile_db_modes()
 
     def _reconcile_db_modes(self) -> None:
-        """Ensure the DB + WAL/SHM sidecars are group-writable.
+        """Ensure the DB + WAL/SHM sidecars are group-writable and not world-accessible.
 
         The setgid state root (2770) makes the *directory* group-writable,
         but SQLite's WAL protocol needs the main DB file itself to be
         group-writable so the -wal/-shm dance works across lanes. A file
         created under a 022 umask (the WSL default) lands 644 and blocks
         the next WAL opener. This is a no-op on a healthy tree (the file
-        is already g+rw) and a silent heal on a broken one.
+        is already g+rw and o-rwx) and a silent heal on a broken one.
         """
         for suffix in ("", "-wal", "-shm"):
             p = Path(self.path + suffix)
-            if not p.exists():
-                continue
             try:
+                if p.is_symlink() or not p.exists():
+                    continue
                 mode = p.stat().st_mode & 0o777
-                if not mode & 0o020:  # group-write bit missing
-                    p.chmod(mode | 0o066)
+                target = (mode | 0o060) & ~0o007
+                if target != mode:
+                    p.chmod(target)
             except OSError:
                 pass
 

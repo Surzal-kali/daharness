@@ -203,10 +203,9 @@ class WebSessionStore:
             )
 
     def _harden_permissions(self) -> None:
-        try:
-            os.chmod(self.db_path, 0o600)
-        except OSError:
-            pass
+        # run/daweb_sessions.db follows the state-root group-shared convention
+        # (postinst sweeps run/*.db g+rw); reconcile_sqlite_modes ensures g+rw
+        # and strips world bits (0o007) on the DB and its WAL/SHM sidecars.
         try:
             reconcile_sqlite_modes(self.db_path)
         except Exception:

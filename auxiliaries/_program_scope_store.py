@@ -22,24 +22,75 @@ from urllib.parse import urlparse
 from constants import resolve_workspace_root
 
 
+def _tighten_dir_mode(path: Path, *, private: bool = False) -> None:
+    """Best-effort dir mode tightening; never follows symlinks."""
+    try:
+        if path.is_symlink() or not path.is_dir():
+            return
+        st = path.stat()
+        if private:
+            if st.st_uid == os.geteuid() and (st.st_mode & 0o777) != 0o700:
+                os.chmod(path, 0o700)
+        else:
+            mode = st.st_mode & 0o777
+            target = (mode | 0o070) & ~0o007
+            if target != mode:
+                os.chmod(path, target)
+    except OSError:
+        pass
+
+
+def _write_restricted_text(path: Path, content: str, *, mode: int) -> None:
+    """Write ``content`` to ``path`` with ``mode`` applied at creation time.
+
+    Uses a sibling temp file opened with ``os.open(..., mode)`` and atomic
+    ``os.replace`` so there is no world-readable window under a 022 umask.
+    """
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fh.fileno(), mode)
+            fh.write(content)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _fallback_scope_dir() -> Path:
+    """Per-UID private fallback dir when WORKSPACE_ROOT/scope is unwritable."""
+    return Path(tempfile.gettempdir()) / f"framework-scope-cache-{os.geteuid()}"
+
+
 def _scope_cache_path(handle: str, platform: str = "h1") -> Path:
     d = resolve_workspace_root() / "scope"
     try:
         d.mkdir(parents=True, exist_ok=True)
+        _tighten_dir_mode(d, private=False)
     except OSError:
         # Unwritable WORKSPACE_ROOT (sandboxed seat, rebuilt container, or a
         # stale/stomped .env pointing at another user's home): degrade to a
-        # stable per-user tmp dir so cache reads/writes stay best-effort and
-        # never crash arm()/load_program_scope.  2026-09-25 regression: this
-        # mkdir was unconditional and killed arm() with a raw PermissionError
-        # (test_arm_requires_manifest) whenever WORKSPACE_ROOT pointed
-        # somewhere the runner cannot create.
-        d = Path(tempfile.gettempdir()) / "framework-scope-cache"
+        # stable per-user private tmp dir so cache reads/writes stay
+        # best-effort and never crash arm()/load_program_scope.  2026-09-25
+        # regression: this mkdir was unconditional and killed arm() with a
+        # raw PermissionError (test_arm_requires_manifest) whenever
+        # WORKSPACE_ROOT pointed somewhere the runner cannot create.
+        d = _fallback_scope_dir()
         try:
-            d.mkdir(parents=True, exist_ok=True)
+            d.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _tighten_dir_mode(d, private=True)
         except OSError:
             pass  # even the fallback failed; callers' guards handle the miss
-    name = handle if platform == "h1" else f"{platform}_{handle}"
+    # Treat cache identifiers as filename components, never as paths.
+    safe_handle = re.sub(r"[^A-Za-z0-9_.-]", "_", str(handle)) or "_"
+    safe_platform = re.sub(r"[^A-Za-z0-9_.-]", "_", str(platform)) or "_"
+    name = safe_handle if platform == "h1" else f"{safe_platform}_{safe_handle}"
     return d / f"{name}.json"
 
 def _write_scope_file(manifest: dict[str, Any]) -> str | None:
@@ -103,7 +154,8 @@ def _write_scope_file(manifest: dict[str, Any]) -> str | None:
             seen.add(p)
             lines.append(p)
     try:
-        scope_path.write_text("\n".join(lines) + "\n")
+        scope_path.parent.mkdir(parents=True, exist_ok=True)
+        _write_restricted_text(scope_path, "\n".join(lines) + "\n", mode=0o660)
     except OSError as exc:
         # Derived .scope file is best-effort: the manifest stays valid even
         # when the workspace dir is unwritable (amass just gets no filter).
@@ -119,7 +171,8 @@ def _save_cache(handle: str, manifest: dict[str, Any], platform: str = "h1") -> 
     # because the cache dir is unwritable (callers ignore this return).
     try:
         p = _scope_cache_path(handle, platform)
-        p.write_text(_json.dumps(manifest, indent=2))
+        file_mode = 0o600 if p.parent == _fallback_scope_dir() else 0o660
+        _write_restricted_text(p, _json.dumps(manifest, indent=2), mode=file_mode)
         return str(p)
     except OSError as exc:
         logging.getLogger(__name__).warning(

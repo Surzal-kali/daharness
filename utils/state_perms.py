@@ -47,24 +47,26 @@ logger = logging.getLogger(__name__)
 
 
 def reconcile_sqlite_modes(db_path: str | os.PathLike[str], *, group_rw: int = 0o060) -> None:
-    """Ensure ``db_path`` (+ its WAL sidecars, if present) is group-rw.
+    """Ensure ``db_path`` (+ its WAL sidecars, if present) is group-rw and
+    not world-accessible.
 
     Best-effort and exception-free: every stat/chmod failure is a silent
     no-op (missing file, read-only mount, non-owner caller — the file was
-    already readable or someone else owns the heal). Only touches the
-    group bits; never widens owner bits.
+    already readable or someone else owns the heal). Skips symlinks, sets
+    group read/write bits, and strips world bits (``0o007``) left by a
+    ``022`` umask; never widens owner bits.
     """
     _group_read = 0o040
     p = Path(db_path)
     for suffix in ("", "-wal", "-shm", "-journal"):
         f = p.with_name(p.name + suffix)
         try:
-            if not f.exists():
+            if f.is_symlink() or not f.exists():
                 continue
             mode = f.stat().st_mode & 0o777
-            missing = (group_rw | _group_read) & ~mode
-            if missing:
-                f.chmod(mode | (group_rw | _group_read))
+            target = (mode | group_rw | _group_read) & ~0o007
+            if target != mode:
+                f.chmod(target)
         except OSError:
             # Non-owner lane (deb: operator vs daharness service user),
             # read-only mount, vanished sidecar — the owner lane's open

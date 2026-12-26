@@ -1,6 +1,7 @@
 import sqlite3
 
 from constants import resolve_workspace_root
+from utils.state_perms import reconcile_sqlite_modes
 
 _DEFAULT_DB = str(resolve_workspace_root() / "ids.db")
 
@@ -10,6 +11,7 @@ class DatabaseManager:
         self.conn = sqlite3.connect(db_path)
         self.c = self.conn.cursor()
         self._init_db()
+        reconcile_sqlite_modes(db_path)
 
     def _init_db(self):
         self.c.execute('''CREATE TABLE IF NOT EXISTS targets

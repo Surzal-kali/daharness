@@ -88,6 +88,7 @@ import ipaddress
 import json
 import os
 import re
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -147,14 +148,30 @@ _CACHE: dict[str, Any] = {"mtime": None, "state": None}
 # --------------------------------------------------------------------------- #
 
 def _write_state(state: dict[str, Any]) -> None:
-    """Atomic state write: stage to a ``.tmp`` sibling then ``os.replace``,
-    so a crash mid-write can never leave a truncated / half-armed state file
-    (a torn state file would parse as disarmed — fail-open)."""
+    """Atomic state write with 0o660 mode (no world-readable window).
+
+    Stages to a sibling temp file created via ``mkstemp`` (0o600), sets
+    ``0o660`` via ``fchmod`` (matching the shared ``daharness`` state-root
+    convention with zero world bits), then ``os.replace`` so a crash
+    mid-write can never leave a truncated / half-armed state file (a torn
+    state file would parse as disarmed — fail-open)."""
     p = _state_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps(state, indent=2))
-    os.replace(tmp, p)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{p.name}.", suffix=".tmp", dir=str(p.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fh.fileno(), 0o660)
+            fh.write(json.dumps(state, indent=2))
+        os.replace(tmp_path, p)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     _CACHE["mtime"] = p.stat().st_mtime
     _CACHE["state"] = state
 
