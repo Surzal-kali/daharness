@@ -81,7 +81,8 @@ def sync_protect_scope(zap: ZAPClient) -> dict[str, Any]:
             base = ident[2:] if ident.startswith("*.") else ident
             out.extend(_host_patterns(base))
         elif atype == "URL":
-            out.append(re.escape(ident.rstrip("/")) + ".*")
+            base = ident.rstrip("/")
+            out.append(rf"^{re.escape(base)}([/?#].*)?$")
         elif atype in ("ANDROID", "IOS", "BLOCKCHAIN"):
             skip.append({"asset": ident, "reason": f"{atype}: not a web surface"})
         elif atype == "CIDR":
@@ -113,6 +114,8 @@ def sync_protect_scope(zap: ZAPClient) -> dict[str, Any]:
     for asset in manifest.get("in_scope") or []:
         _asset_patterns(asset, includes, skipped)
 
+    includes = list(dict.fromkeys(includes))
+    excludes = list(dict.fromkeys(excludes))
     try:
         zap.context_new(context_name)
     except Exception as e:  # noqa: BLE001 - tolerate already_exists; refuse real failures
@@ -121,10 +124,10 @@ def sync_protect_scope(zap: ZAPClient) -> dict[str, Any]:
                 "status": "Failed",
                 "error": f"context setup failed: {type(e).__name__}: {e}",
             }
-    for rx in includes:
-        zap.context_include(context_name, rx)
-    for rx in excludes:
-        zap.context_exclude(context_name, rx)
+    # Replace the full include/exclude regex sets atomically so removed
+    # allowlist IPs, blessed hosts, or manifest assets never remain in the
+    # ZAP context after a re-sync.
+    zap.context_set_regexs(context_name, includes, excludes)
     zap.set_mode("protect")
 
     return {

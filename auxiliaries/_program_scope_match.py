@@ -7,8 +7,10 @@ stdlib, no state; both the facade tool and the scope gate consume it."""
 from __future__ import annotations
 
 import ipaddress
+import posixpath
+import re
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 # --- scope matching ---------------------------------------------------------
 
@@ -28,6 +30,19 @@ def _is_ip(s: str) -> bool:
         return True
     except ValueError:
         return False
+
+
+def _norm_url_path(path: str) -> str:
+    """Decode, collapse repeated slashes, resolve dot-segments, drop trailing '/'."""
+    decoded = unquote(path or "/")
+    collapsed = re.sub(r"/+", "/", decoded)
+    if not collapsed.startswith("/"):
+        collapsed = "/" + collapsed
+    normed = posixpath.normpath(collapsed)
+    # posixpath.normpath("//foo") preserves two leading slashes per POSIX.
+    if normed.startswith("//"):
+        normed = "/" + normed.lstrip("/")
+    return normed.rstrip("/") or "/"
 
 
 def _match_asset(target: str, asset: dict[str, Any]) -> bool:
@@ -53,11 +68,15 @@ def _match_asset(target: str, asset: dict[str, Any]) -> bool:
         if host != ahost:
             return False
         # if the asset has a path, a URL target under that path is in scope
-        apath = urlparse(ident if "://" in ident else f"http://{ident}").path or "/"
-        tpath = urlparse(t if "://" in t else f"http://{t}").path or "/"
-        if apath in ("/", ""):
+        apath = _norm_url_path(
+            urlparse(ident if "://" in ident else f"http://{ident}").path
+        )
+        tpath = _norm_url_path(
+            urlparse(t if "://" in t else f"http://{t}").path
+        )
+        if apath == "/":
             return True
-        return tpath == apath or tpath.startswith(apath.rstrip("/") + "/")
+        return tpath == apath or tpath.startswith(apath + "/")
     if atype == "CIDR":
         try:
             net = ipaddress.ip_network(ident, strict=False)
@@ -67,7 +86,14 @@ def _match_asset(target: str, asset: dict[str, Any]) -> bool:
             return False
     if atype in ("IP", "IP_ADDRESS"):
         try:
-            return ipaddress.ip_address(t.strip()) == ipaddress.ip_address(ident)
+            target_ip = ipaddress.ip_address(t.strip())
+        except ValueError:
+            try:
+                target_ip = ipaddress.ip_address(_host_of(t))
+            except ValueError:
+                return False
+        try:
+            return target_ip == ipaddress.ip_address(ident)
         except ValueError:
             return False
     if atype in ("ANDROID", "IOS"):

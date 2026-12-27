@@ -210,6 +210,17 @@ class ZAPClient:
     def context_exclude(self, name: str, regex: str) -> None:
         self._get("context/action/excludeFromContext", contextName=name, regex=regex)
 
+    def context_set_regexs(
+        self, name: str, includes: list[str], excludes: list[str]
+    ) -> None:
+        """Atomically replace a context's include and exclude regex lists."""
+        self._get(
+            "context/action/setContextRegexs",
+            contextName=name,
+            incRegexs=json.dumps(includes),
+            excRegexs=json.dumps(excludes),
+        )
+
     # ---- scan-config enforcement (Intigriti RoE) -------------------------
 
     def clear_ri_rules(self) -> list[dict[str, str]]:

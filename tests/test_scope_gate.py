@@ -378,3 +378,61 @@ class TestListShapedTargets:
         ok, reason = scope_gate.check_scan('["cctv.htb", "nope.lab"]')
         assert not ok, "one out-of-scope member refuses the whole list"
         assert "nope.lab" in reason
+
+
+class TestUrlPathMatching:
+    @pytest.fixture
+    def wildcard_with_oos_path(self, state_root):
+        scope_dir = state_root / "scope"
+        scope_dir.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "handle": "acme",
+            "platform": "lab",
+            "in_scope": [
+                {"asset_type": "WILDCARD", "asset_identifier": "*.example.com"},
+                {"asset_type": "IP", "asset_identifier": "10.0.0.42"},
+            ],
+            "out_of_scope_assets": [
+                {"asset_type": "URL", "asset_identifier": "https://example.com/admin"},
+                {"asset_type": "URL", "asset_identifier": "https://10.0.0.42/internal/"},
+            ],
+        }
+        (scope_dir / "lab_acme.json").write_text(json.dumps(manifest))
+        scope_gate._CACHE.clear()
+        res = scope_gate.arm("acme", platform="lab")
+        assert res["ok"], res
+        yield state_root
+        scope_gate.disarm()
+        scope_gate._CACHE.clear()
+
+    def test_oos_url_path_beats_wildcard(self, wildcard_with_oos_path):
+        for url in (
+            "https://example.com/admin",
+            "https://example.com/admin/",
+            "https://example.com/admin/users?id=1",
+            "https://example.com/foo/../admin",
+            "https://example.com//admin/panel",
+            "https://example.com/%61dmin",
+        ):
+            ok, reason = scope_gate.check_scan(url)
+            assert not ok, f"{url} should be refused: {reason}"
+            assert "out-of-scope" in reason
+
+    def test_in_scope_sibling_paths_still_allowed(self, wildcard_with_oos_path):
+        for url in (
+            "https://example.com/",
+            "https://example.com/app",
+            "https://example.com/administrator",
+            "https://sub.example.com/admin",
+            "https://10.0.0.42/public",
+        ):
+            ok, reason = scope_gate.check_scan(url)
+            assert ok, f"{url} should pass: {reason}"
+
+    def test_oos_url_path_beats_ip_asset(self, wildcard_with_oos_path):
+        for url in (
+            "https://10.0.0.42/internal",
+            "https://10.0.0.42/internal/debug",
+        ):
+            ok, reason = scope_gate.check_scan(url)
+            assert not ok, f"{url} should be refused: {reason}"

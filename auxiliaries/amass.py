@@ -122,6 +122,21 @@ _VALUE_FLAGS = {
 }
 
 
+def _check_amass_scope(target: str) -> str:
+    """Validate ``target`` against the operator-armed scope gate (fail-closed)."""
+    from utils.scope_gate import ScopeGateError, check_scan
+
+    cleaned = (target or "").strip()
+    if not cleaned:
+        raise ScopeGateError(
+            "scope gate: empty target; pass an explicit in-scope domain."
+        )
+    ok, reason = check_scan(cleaned)
+    if not ok:
+        raise ScopeGateError(f"scope gate: {reason}")
+    return cleaned
+
+
 def _validate_options(options: str) -> list[str]:
     """Parse and validate an options string against the flag allowlist.
 
@@ -391,7 +406,13 @@ def run_amass(target, options="", scope_platform=None, scope_handle=None):
         options: Extra amass flags (validated against an allowlist).
                  Passive by default; add '-active', '-brute', '-alts' as needed.
     """
+    target = _check_amass_scope(target)
     validated = _validate_options(options)
+    if "-df" in validated:
+        raise ValueError(
+            "disallowed amass flag: '-df' bypasses target scope gating; "
+            "pass the target domain via the 'target' argument instead."
+        )
 
     # Filter out -dir/-d/-oA from user options — -d and -oA are managed
     # internally; -dir is intentionally NOT used (we rely on amass's default
@@ -817,7 +838,13 @@ def subdomain_enum(target, options="", scope_platform=None, scope_handle=None):
             to run unfiltered (results flagged with a warning); a scan
             never silently inherits another company's scope.
     """
+    target = _check_amass_scope(target)
     validated = _validate_options(options)
+    if "-df" in validated:
+        raise ValueError(
+            "disallowed amass flag: '-df' bypasses target scope gating; "
+            "pass the target domain via the 'target' argument instead."
+        )
 
     # Filter out -dir/-d/-oA from user options — -d and -oA are managed
     # internally; -dir is intentionally NOT used (we rely on amass's default

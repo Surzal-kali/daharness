@@ -242,10 +242,11 @@ def _load_cert_input(cert_data: str) -> tuple:
     "comparable against decompiled smali pin arrays) and spki_sha256_b64, plus "
     "issuer, subject, SANs, notBefore/notAfter, days_remaining, cert "
     "fingerprints, key type/bits, TLS version, and the standard-chain "
-    "verification verdict as data. LIVE NETWORK FETCH — only use for targets "
-    "confirmed in-scope via check_scope; this tool connects to the target. "
-    "For offline analysis (CT-log/crt.sh-served certs, APK-bundled CAs, "
-    "automation-safe checks) use inspect_pem instead.",
+    "verification verdict as data. LIVE NETWORK FETCH — gated by "
+    "utils.scope_gate.check_scan before connecting (raises ScopeGateError "
+    "when out of scope while armed). For offline analysis "
+    "(CT-log/crt.sh-served certs, APK-bundled CAs, automation-safe checks) "
+    "use inspect_pem instead.",
     next_hints=["check_scope", "report_finding"],
 )
 def inspect_host(host: str, port: int = 443, sni: str = "", timeout: int = 8) -> dict[str, Any]:
@@ -267,6 +268,15 @@ def inspect_host(host: str, port: int = 443, sni: str = "", timeout: int = 8) ->
     Returns a dict with ``status``, the certificate field set, ``endpoint``,
     ``tls_version``, and ``verification`` (``ok`` or the failure reason).
     """
+    from utils.scope_gate import ScopeGateError, check_scan
+
+    host = (host or "").strip()
+    if not host:
+        raise ScopeGateError("scope gate: empty host; pass an explicit in-scope hostname or IP")
+    _sc_ok, _sc_reason = check_scan(host)
+    if not _sc_ok:
+        raise ScopeGateError(f"scope gate: {_sc_reason}")
+
     server_name = sni.strip() or host
     endpoint = f"{host}:{port}"
 

@@ -7,8 +7,9 @@ file-backed authority every other traffic tool honours.
 
 Scope enforcement (the point of this module)
 --------------------------------------------
-Every request the browser attempts is intercepted via ``context.route`` and
-classified by Playwright resource type:
+Every request the browser attempts is intercepted via ``context.route`` (HTTP)
+and ``context.route_web_socket`` (WebSocket), and classified by Playwright
+resource type:
 
   - **Navigations + programmatic requests** (document, xhr, fetch, websocket)
     are run through ``utils.scope_gate.check_scan`` on the request host and
@@ -80,6 +81,7 @@ from __future__ import annotations
 import logging
 
 import asyncio
+import inspect
 import json
 import os
 import re
@@ -94,6 +96,9 @@ try:
     _HAS_PW = True
 except Exception:  # noqa: BLE001
     _HAS_PW = False
+
+    class PWError(Exception):  # type: ignore[no-redef]
+        """Placeholder when playwright is not installed."""
 
 _HOST = os.getenv("PLAYWRIGHT_SIDECAR_HOST", "127.0.0.1")
 _PORT = int(os.getenv("PLAYWRIGHT_SIDECAR_PORT", "8484"))
@@ -152,6 +157,7 @@ if _HAS_PW:
 _GATED_RESOURCE_TYPES = frozenset(
     {"document", "xhr", "fetch", "websocket"}
 )
+_WS_URL_RE = re.compile(r"^wss?://", re.IGNORECASE)
 
 _CHALLENGE_MARKERS = (
     "just a moment", "attention required", "cf-chl", "cloudflare",
@@ -245,6 +251,36 @@ async def _route_handler(route, request) -> None:
 
 
 _BLOCKED: list[dict[str, Any]] = []  # ring buffer; jobs snapshot+trim
+
+
+async def _ws_route_handler(ws) -> None:
+    """Playwright WebSocket route interception: enforce scope before connect.
+
+    ``context.route`` does not intercept WebSocket handshakes; without
+    ``context.route_web_socket``, page scripts can open ``ws://`` / ``wss://``
+    connections to out-of-scope hosts.  When denied, ``ws.close`` is called
+    WITHOUT ``ws.connect_to_server()`` so no outbound connection is opened.
+    """
+    url = ws.url
+    ok, reason = _scope_ok(url)
+    if not ok:
+        _BLOCKED.append({
+            "url": url,
+            "type": "websocket",
+            "reason": reason,
+            "ts": time.time(),
+        })
+        try:
+            res = ws.close(code=1008, reason="Blocked by scope gate")
+            if inspect.isawaitable(res):
+                await res
+        except PWError:
+            return
+        return
+    try:
+        ws.connect_to_server()
+    except PWError:
+        pass
 
 
 def _snapshot_blocked(since: float) -> list[dict[str, Any]]:
@@ -367,6 +403,13 @@ class Sidecar:
         self.context = await self.browser.new_context(**ctx_kwargs)
         # Context-level route catches all pages/frames in the context.
         await self.context.route("**/*", _route_handler)
+        # WebSockets bypass context.route in Playwright; gate them explicitly.
+        if not hasattr(self.context, "route_web_socket"):
+            raise RuntimeError(
+                "playwright >= 1.48 required for WebSocket scope gating "
+                "(BrowserContext.route_web_socket unavailable)"
+            )
+        await self.context.route_web_socket(_WS_URL_RE, _ws_route_handler)
 
     async def stop(self) -> None:
         for j in self.jobs.values():

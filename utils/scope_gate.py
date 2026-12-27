@@ -218,11 +218,22 @@ def _load_manifest(handle: str, platform: str) -> dict[str, Any] | None:
 # --------------------------------------------------------------------------- #
 # --------------------------------------------------------------------------- #
 
-def _check_one(checkable: str | None, state: dict[str, Any]) -> tuple[bool, str]:
+def _check_one(
+    checkable: str | None,
+    state: dict[str, Any],
+    *,
+    raw_target: str | None = None,
+) -> tuple[bool, str]:
     """Verdict for a single hostname or IP against the armed scope.
 
     ``checkable`` may be ``None`` (unparseable) — refused under strict,
     allowed (non-gated) under non-strict so the tool's own validation runs.
+
+    ``raw_target`` (optional): the original unreduced URL when the caller
+    passed a full URL spec.  Host/IP tiers (allowlist, blessed_hosts,
+    DNS boundary, PTR) still key on bare ``checkable``, while manifest
+    matching (OOS + in-scope) receives ``raw_target`` so path-scoped URL
+    assets and exclusions are honored instead of silently dropped.
     """
     handle = state.get("handle", "")
     platform = state.get("platform", "h1")
@@ -291,13 +302,14 @@ def _check_one(checkable: str | None, state: dict[str, Any]) -> tuple[bool, str]
 
     in_assets = manifest.get("in_scope", [])
     out_assets = manifest.get("out_of_scope_assets", [])
+    match_target = (raw_target or checkable).strip()
 
-    # OOS always wins over a wildcard.
-    if _find_match(checkable, out_assets):
-        return False, f"{checkable} matches an explicitly out-of-scope asset; refused"
+    # OOS always wins over a wildcard (including path-scoped URL exclusions).
+    if _find_match(match_target, out_assets):
+        return False, f"{match_target} matches an explicitly out-of-scope asset; refused"
 
     # Tier 2: manifest match (domain/wildcard/URL for a hostname; CIDR/IP for an IP).
-    if _find_match(checkable, in_assets):
+    if _find_match(match_target, in_assets):
         if ip_boundary and not _is_ip(checkable):
             # Operator IP boundary: the manifest asset passes only when the
             # hostname resolves, RIGHT NOW, into the blessed IP set.  A stale
@@ -545,7 +557,8 @@ def check_scan(target: str | None) -> tuple[bool, str]:
         if broad:
             ok, reason = _check_broad(spec, state)
         else:
-            ok, reason = _check_one(checkable, state)
+            raw_url = spec if "://" in spec else None
+            ok, reason = _check_one(checkable, state, raw_target=raw_url)
         if not ok:
             return False, f"target {spec!r}: {reason}"
         # Surface non-strict WARNING verdicts in the aggregate too: the model
