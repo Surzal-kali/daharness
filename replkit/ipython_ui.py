@@ -58,7 +58,7 @@ _IPYTHON_TOOLBAR_NEWLINES = os.getenv("IPYTHON_TOOLBAR_NEWLINES", "expand").lowe
 # Tradeoff: when ON, the terminal's native drag-to-select is captured by
 # the app — hold Shift while dragging to force terminal-native selection
 # (works in GNOME Terminal, iTerm2, Windows Terminal, Konsole, etc.).
-_IPYTHON_MOUSE_SUPPORT = os.getenv("IPYTHON_MOUSE", "1").lower() not in ("0", "false", "no", "off")
+_IPYTHON_MOUSE_SUPPORT = os.getenv("IPYTHON_MOUSE", "0").lower() not in ("0", "false", "no", "off")
 # External editor for the IPython shell.  F2 (always on in IPython) opens
 # the current cell in $VISUAL/$EDITOR; we default to nvim so the escape
 # hatch lands in a full TUI IDE (LazyVim, copilot, neo-tree, telescope, …)
