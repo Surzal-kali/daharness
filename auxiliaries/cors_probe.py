@@ -78,19 +78,24 @@ def _cors_verdict(acao: str | None, acac: str | None, origin_sent: str) -> tuple
     )
 
 
-def _fetch(url: str, headers: dict[str, str], insecure: bool, timeout: float = 10.0):
-    """GET via utils.gated_http — in-scope redirects are followed hop-by-hop
-    with per-hop gate validation; a hop to an out-of-scope host raises
-    ScopeGateError (hard fail for these single-URL tools)."""
-    from utils.gated_http import gated_get
+def _fetch(
+    url: str, headers: dict[str, str], insecure: bool, timeout: float = 10.0
+) -> tuple[int, dict[str, str]]:
+    """Streaming GET via utils.gated_http — reads only status + headers.
 
-    r, _hops = gated_get(
+    In-scope redirects are followed hop-by-hop with per-hop gate validation;
+    a hop to an out-of-scope host raises ScopeGateError (hard fail for these
+    single-URL tools).
+    """
+    from utils.gated_http import gated_get_stream
+
+    with gated_get_stream(
         url,
         headers={"User-Agent": "framework-corsprobe/1.0", **(headers or {})},
         verify=not insecure,
         timeout=(5.0, max(1.0, float(timeout))),
-    )
-    return r
+    ) as (r, _hops):
+        return r.status_code, dict(r.headers)
 
 
 @framework_tool(
@@ -127,7 +132,7 @@ def check_cors(
     probes: list[dict[str, Any]] = []
     for label, origin in (("evil-origin", _EVIL_ORIGIN), ("null-origin", "null")):
         try:
-            r = _fetch(url, {"Origin": origin}, insecure, timeout)
+            status_code, resp_headers = _fetch(url, {"Origin": origin}, insecure, timeout)
         except requests.exceptions.SSLError:
             return {
                 "status": "Failed",
@@ -140,17 +145,18 @@ def check_cors(
                 "error": f"request failed: {type(e).__name__}",
                 "url": url,
             }
-        acao = r.headers.get("Access-Control-Allow-Origin")
-        acac = r.headers.get("Access-Control-Allow-Credentials")
+        lower_headers = {k.lower(): v for k, v in resp_headers.items()}
+        acao = lower_headers.get("access-control-allow-origin")
+        acac = lower_headers.get("access-control-allow-credentials")
         verdict, severity_hint = _cors_verdict(acao, acac, origin)
         probes.append(
             {
                 "case": label,
                 "origin_sent": origin,
-                "status_code": r.status_code,
+                "status_code": status_code,
                 "acao": acao,
                 "acac": acac,
-                "vary": r.headers.get("Vary"),
+                "vary": lower_headers.get("vary"),
                 "verdict": verdict,
                 "severity_hint": severity_hint,
                 "evidence": (

@@ -56,6 +56,7 @@ def _silence_insecure_warn(insecure: bool) -> None:
 _MAX_TARGETS = 256
 _MAX_PORTS = 8
 _MAX_REQUESTS = 1024
+_HEAD_BYTES = 65536
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 _BODY_STACK_MARKERS = (
     ("wp-content", "WordPress"),
@@ -101,54 +102,76 @@ def _fetch_one(
     (utils/gated_http): a 302 to an out-of-scope host BLOCKS that probe
     (reported in ``dead`` with the gate reason) instead of firing there.
     """
-    from utils.gated_http import gated_get
+    from utils.gated_http import gated_get_stream, read_bounded
     from utils.scope_gate import ScopeGateError
 
     _silence_insecure_warn(insecure)
     try:
-        r, hops = gated_get(
+        per_req_timeout = max(1.0, float(timeout))
+        with gated_get_stream(
             url,
             headers={"User-Agent": "framework-webprobe/1.0"},
             verify=not insecure,
-            timeout=(3.0, timeout),
-        )
-        head = r.text[:65536] if r.encoding is not None or r.content else ""
-        title_m = _TITLE_RE.search(head)
-        title = _ws.sub(" ", title_m.group(1)).strip()[:200] if title_m else None
-        stack: list[str] = []
-        server = r.headers.get("Server")
-        powered = r.headers.get("X-Powered-By") or r.headers.get("X-Generator")
-        if server:
-            stack.append(f"server:{server}")
-        if powered:
-            stack.append(f"powered:{powered}")
-        low = head.lower()
-        for c in r.cookies:
-            n = (c.name or "").lower()
-            if "phpsessid" in n and "PHP" not in stack:
-                stack.append("PHP")
-            elif "jsessionid" in n and "Java" not in stack:
-                stack.append("Java")
-            elif "asp.net_sessionid" in n and "ASP.NET" not in stack:
-                stack.append("ASP.NET")
-            elif "laravel_session" in n and "Laravel" not in stack:
-                stack.append("Laravel")
-            elif "csrftoken" in n and "Django" not in stack:
-                stack.append("Django")
-        for marker, label in _BODY_STACK_MARKERS:
-            if marker.lower() in low and label not in stack:
-                stack.append(label)
-        return {
-            "url": str(r.url),
-            "status": r.status_code,
-            "title": title,
-            "length": len(r.content),
-            "server": server,
-            "x_powered_by": powered,
-            "cookies": [c.name for c in r.cookies],
-            "stack_hints": stack,
-            "redirects": [h["url"] for h in hops[1:]],
-        }, None
+            timeout=(3.0, per_req_timeout),
+        ) as (r, hops):
+            raw_head, truncated = read_bounded(
+                r,
+                max_bytes=_HEAD_BYTES,
+                max_seconds=max(5.0, per_req_timeout * 2),
+            )
+            head = (
+                raw_head.decode(r.encoding or "utf-8", errors="replace")
+                if raw_head
+                else ""
+            )
+            title_m = _TITLE_RE.search(head)
+            title = _ws.sub(" ", title_m.group(1)).strip()[:200] if title_m else None
+            stack: list[str] = []
+            server = r.headers.get("Server")
+            powered = r.headers.get("X-Powered-By") or r.headers.get("X-Generator")
+            if server:
+                stack.append(f"server:{server}")
+            if powered:
+                stack.append(f"powered:{powered}")
+            low = head.lower()
+            cookie_names: list[str] = []
+            for c in r.cookies:
+                cookie_names.append(c.name)
+                n = (c.name or "").lower()
+                if "phpsessid" in n and "PHP" not in stack:
+                    stack.append("PHP")
+                elif "jsessionid" in n and "Java" not in stack:
+                    stack.append("Java")
+                elif "asp.net_sessionid" in n and "ASP.NET" not in stack:
+                    stack.append("ASP.NET")
+                elif "laravel_session" in n and "Laravel" not in stack:
+                    stack.append("Laravel")
+                elif "csrftoken" in n and "Django" not in stack:
+                    stack.append("Django")
+            for marker, label in _BODY_STACK_MARKERS:
+                if marker.lower() in low and label not in stack:
+                    stack.append(label)
+            cl_raw = r.headers.get("Content-Length")
+            length = len(raw_head)
+            if cl_raw is not None:
+                try:
+                    parsed_cl = int(cl_raw)
+                    if parsed_cl >= 0:
+                        length = parsed_cl
+                except ValueError:
+                    pass
+            return {
+                "url": str(r.url),
+                "status": r.status_code,
+                "title": title,
+                "length": length,
+                "truncated": truncated,
+                "server": server,
+                "x_powered_by": powered,
+                "cookies": cookie_names,
+                "stack_hints": stack,
+                "redirects": [h["url"] for h in hops[1:]],
+            }, None
     except ScopeGateError as e:
         return None, f"scope-gate-blocked: {e}"
     except requests.exceptions.SSLError:

@@ -98,16 +98,24 @@ def _fetch(url: str, timeout: float, insecure: bool) -> tuple[str | None, int, s
     scope-gate validation — a bundle that 302s out of scope is BLOCKED,
     never fetched.
     """
-    from utils.gated_http import gated_get
+    from utils.gated_http import gated_get_stream, read_bounded
     from utils.scope_gate import ScopeGateError
 
     try:
-        r, _hops = gated_get(
+        per_req_timeout = max(1.0, float(timeout))
+        with gated_get_stream(
             url,
             headers={"User-Agent": "framework-jsrecon/1.0"},
             verify=not insecure,
-            timeout=(5.0, timeout),
-        )
+            timeout=(5.0, per_req_timeout),
+        ) as (r, _hops):
+            raw, truncated = read_bounded(
+                r,
+                max_bytes=_MAX_BODY_BYTES,
+                max_seconds=max(10.0, per_req_timeout * 3),
+            )
+            status = r.status_code
+            encoding = r.encoding or "utf-8"
     except ScopeGateError as e:
         return None, 0, f"scope-gate-blocked: {e}"
     except requests.exceptions.SSLError:
@@ -118,9 +126,9 @@ def _fetch(url: str, timeout: float, insecure: bool) -> tuple[str | None, int, s
         return None, 0, f"{type(e).__name__}"
     except Exception as e:  # noqa: BLE001 - recon must never crash the run
         return None, 0, f"{type(e).__name__}:{e}"
-    if len(r.content) > _MAX_BODY_BYTES:
-        return None, r.status_code, "body-too-large"
-    return r.text, r.status_code, ""
+    if truncated:
+        return None, status, "body-too-large"
+    return raw.decode(encoding, errors="replace"), status, ""
 
 
 def _static_asset(path: str) -> bool:
