@@ -157,6 +157,8 @@ from replkit.brain_lane import (  # noqa: F401
 from replkit.completer import ToolReplCompleter  # noqa: F401
 from replkit.envelope import find, grep, keys, pluck, scratch  # noqa: F401
 from replkit.operator_cli import (  # noqa: F401
+    ENGAGEMENT_SUBCOMMANDS,
+    SCOPE_DISABLE_FLAGS,
     SCOPE_ON_FLAGS,
     SCOPE_SEARCH_FLAGS,
     SCOPE_SUBCOMMANDS,

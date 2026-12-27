@@ -30,7 +30,12 @@ from replkit.core import (
     run_tool,
 )
 from replkit.ipython_embed import run_embedded_ipython
-from replkit.operator_cli import (_engagement_command, _scope_command)
+from replkit.operator_cli import (
+    ENGAGEMENT_SUBCOMMANDS,
+    SCOPE_SUBCOMMANDS,
+    _engagement_command,
+    _scope_command,
+)
 
 # ── Rich input (prompt_toolkit) ──────────────────────────────────────────────
 # Falls back to plain input() when prompt_toolkit isn't installed.  The
@@ -80,7 +85,9 @@ def _find_tool_live(
 
 
 def repl_help():
-    print("""
+    scope_subs = "|".join(SCOPE_SUBCOMMANDS)
+    eng_subs = "|".join(ENGAGEMENT_SUBCOMMANDS)
+    print(f"""
 Tool REPL commands:
   list [filter]          List all tools (optional substring filter)
   search <query>         Semantic search via the registry (needs embed endpoint);
@@ -89,7 +96,7 @@ Tool REPL commands:
   resolve <tool_id>      Resolve a tool_id to its Python callable (dry run)
   sessions               Show Brain-held (SHARED with agent) vs REPL-local sessions
   run <tool_id> [--flag value ...]   Run a tool with flag args (schema-aware)
-  run <tool_id> --json '{...}'       Run a tool with JSON args
+  run <tool_id> --json '{{...}}'       Run a tool with JSON args
   run <tool_id>          Run with safe-default args (if defined)
   selftest [pytest args] Run the hermetic pytest unit suite (no live wires);
                          fires from any directory (anchored to the repo root):
@@ -116,14 +123,15 @@ Tool REPL commands:
                          lab_local-lab.json on the deb, scope/lab_local-lab.json
                          in the dev tree), then arm e.g.
                          `scope on local-lab --platform lab`.
-  scope status|off|add-ip <ip> [<hostname>]|rm-ip <ip>|list-ips|search <kw> [--assets]
+  scope {scope_subs}
+                         (run `scope` with no args for per-subcommand usage & flags)
   engagement on <slug> [<roe_note>]   Arm the engagement cobweb key (operator-only,
                          not exposed to the agent): journal + evidence rows across
                          every lane carry the slug so 'engagement purge <slug>'
                          erases one engagement in one transaction. 'engagement off'
                          disarms (rows keep their slug). Credential material is
                          bounded by the 24h floor, not mid-engage scrubbing.
-  engagement status|purge <slug>
+  engagement {eng_subs}
   help                   This message
   quit / exit            Leave the REPL
 
