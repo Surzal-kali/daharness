@@ -32,98 +32,220 @@ Design decisions baked into the wrapper (see the schema hand-off notes):
 * **Rate safety** — ``rate=None`` means "do not pass ``--rate``" so masscan
   uses its binary default of 100 pps, which is safe on a shared lab vnic.
   ``$MASSCAN_MAX_RATE`` clamps any caller-supplied rate and warns.
-* **Operational plumbing hidden** — ``--conf``, ``--resume*``, ``--shards``,
-  ``--echo``, ``--regress``, ``-sL``, ``--pfring``, ``--pcap-payloads``,
-  ``--nmap-payloads``, ``--http-user-agent``, ``--nmap`` and the
-  rotate/offset/dir knobs are stripped from ``flags``/``options`` so the
-  model can't destabilise a run via the escape hatch.
+* **Closed flag allowlist (CWE-20 fix)** — ``flags`` and ``options`` are
+  validated against a closed allowlist via :mod:`utils.cli_options`. Target
+  indirection (``-iL``/``--includefile``), config files (``-c``/``--conf``),
+  file readers (``--readscan``/``--excludefile``), operational plumbing
+  (``--resume*``, ``--shards``, ``--rotate*``, ``--echo``, ``--regress``,
+  ``-sL``, ``--pfring``, ``--pcap-payloads``, ``--nmap-payloads``,
+  ``--nmap``), and wrapper-owned flags (``-p``, ``--rate``, ``--exclude``,
+  ``-o*``, ``--adapter*``, ``-e``) are rejected fail-closed with
+  ``ValueError``. ``target``, ``ports``, ``rate``, ``adapter``, and
+  ``exclude`` are validated directly.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json as _json
 import os
-import shlex
+import re
 import socket
 import uuid
 from typing import Any
 from constants import framework_tool
 from utils.background_job import launch_job, poll_job, terminate_job, register_verdict_parser
+from utils.cli_options import FlagSpec, ParsedOptions, parse_allowed_flags
 
 
-# --- operational-plumbing denylist -------------------------------------------
+# --- strict input & option validation (CWE-20 / scope-inversion fix) ---------
 
-# Flags the wrapper must not let the model reach, because they destabilise
-# the launch/poll contract (conf files, resume state, sharding, echo/regress
-# test modes, alternate payload sources, etc.).  Each entry maps a bare flag
-# name to whether it consumes the next argv token as a value.
-_DENYLIST: dict[str, bool] = {
-    "-c": True,
-    "--conf": True,
-    "--resume": False,
-    "--resume-index": True,
-    "--resume-count": True,
-    "--shards": True,
-    "--rotate": True,
-    "--rotate-offset": True,
-    "--rotate-dir": True,
-    "--offset": True,
-    "--dir": True,
-    "--echo": False,
-    "--regress": False,
-    "-sL": False,
-    "--pfring": False,
-    "--pcap-payloads": True,
-    "--nmap-payloads": True,
-    "--http-user-agent": True,
-    "--nmap": False,
+_PORT_PART_RE = re.compile(r"^(?:[TU]:)?(\d{1,5})(?:-(\d{1,5}))?$", re.IGNORECASE)
+_IFACE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,14}$")
+_HOST_RE = re.compile(r"^[A-Za-z0-9.\[\]-]+(?::\d{1,5})?$")
+_SRC_PORT_RE = re.compile(r"^(\d{1,5})(?:-(\d{1,5}))?$")
+_METHOD_RE = re.compile(r"^[A-Za-z]{3,16}$")
+
+
+def _validate_masscan_ip_spec(raw: str, label: str = "target") -> str:
+    """Validate an IP, CIDR, hyphen-range, or comma/whitespace-merged list."""
+    if not isinstance(raw, str):
+        raise ValueError(f"{label} must be a string, got {type(raw).__name__}")
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError(f"{label} is required (IP, range, or CIDR)")
+    if "\x00" in cleaned or "\r" in cleaned or "\n" in cleaned:
+        raise ValueError(f"{label} must not contain control characters")
+    specs = [s for s in re.split(r"[\s,]+", cleaned) if s]
+    if not specs:
+        raise ValueError(f"{label} is required (IP, range, or CIDR)")
+    for spec in specs:
+        if spec.startswith("-"):
+            raise ValueError(f"{label} token must not start with '-': {spec!r}")
+        if "/" in spec:
+            try:
+                ipaddress.ip_network(spec, strict=False)
+            except ValueError as exc:
+                raise ValueError(f"invalid CIDR in {label}: {spec!r}") from exc
+            continue
+        if "-" in spec:
+            left, _, right = spec.rpartition("-")
+            try:
+                lo = ipaddress.ip_address(left)
+            except ValueError as exc:
+                raise ValueError(f"invalid range start in {label}: {spec!r}") from exc
+            if right.isdigit() and lo.version == 4 and 0 <= int(right) <= 255:
+                continue
+            try:
+                hi = ipaddress.ip_address(right)
+            except ValueError as exc:
+                raise ValueError(f"invalid range end in {label}: {spec!r}") from exc
+            if lo.version != hi.version:
+                raise ValueError(f"mixed IPv4/IPv6 range in {label}: {spec!r}")
+            continue
+        try:
+            ipaddress.ip_address(spec)
+        except ValueError as exc:
+            raise ValueError(
+                f"invalid IP/CIDR/range in {label}: {spec!r}"
+            ) from exc
+    return cleaned
+
+
+def _validate_masscan_ports(ports: str) -> str:
+    """Validate masscan ``-p`` port spec (e.g. ``80,443,20-25,U:161``)."""
+    if not isinstance(ports, str):
+        raise ValueError(f"ports must be a string, got {type(ports).__name__}")
+    cleaned = ports.strip()
+    if not cleaned:
+        return "80"
+    if "\x00" in cleaned or "\r" in cleaned or "\n" in cleaned or cleaned.startswith("-"):
+        raise ValueError(f"invalid ports spec: {ports!r}")
+    for part in cleaned.split(","):
+        tok = part.strip()
+        m = _PORT_PART_RE.fullmatch(tok)
+        if not m:
+            raise ValueError(f"invalid port spec token: {tok!r}")
+        lo = int(m.group(1))
+        hi = int(m.group(2)) if m.group(2) is not None else lo
+        if lo > 65535 or hi > 65535 or lo > hi:
+            raise ValueError(f"port range out of bounds (0-65535): {tok!r}")
+    return cleaned
+
+
+def _validate_ports_err(value: str) -> str | None:
+    try:
+        _validate_masscan_ports(value)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+def _validate_src_port_err(value: str) -> str | None:
+    m = _SRC_PORT_RE.fullmatch(value)
+    if not m:
+        return f"invalid source port spec: {value!r}"
+    lo = int(m.group(1))
+    hi = int(m.group(2)) if m.group(2) is not None else lo
+    if lo < 1 or hi > 65535 or lo > hi:
+        return f"source port range out of bounds (1-65535): {value!r}"
+    return None
+
+
+def _validate_http_path_err(value: str) -> str | None:
+    if not value.startswith("/"):
+        return f"expected URL path starting with '/', got {value!r}"
+    return None
+
+
+_MASSCAN_ALLOWED_FLAGS: dict[str, FlagSpec] = {
+    "--banners": FlagSpec(kind="bool"),
+    "--open": FlagSpec(kind="bool"),
+    "--open-only": FlagSpec(kind="bool"),
+    "--ping": FlagSpec(kind="bool"),
+    "--randomize-hosts": FlagSpec(kind="bool"),
+    "-Pn": FlagSpec(kind="bool"),
+    "-n": FlagSpec(kind="bool"),
+    "-v": FlagSpec(kind="bool"),
+    "--verbose": FlagSpec(kind="bool"),
+    "-d": FlagSpec(kind="bool"),
+    "--debug": FlagSpec(kind="bool"),
+    "-sS": FlagSpec(kind="bool"),
+    "--nocapture": FlagSpec(kind="str"),
+    "--capture": FlagSpec(
+        kind="enum", choices=frozenset({"cert", "html", "heartbleed", "ticketbleed"})
+    ),
+    "--exclude-ports": FlagSpec(kind="str", validator=_validate_ports_err),
+    "--source-port": FlagSpec(kind="str", validator=_validate_src_port_err),
+    "--ttl": FlagSpec(kind="int", min_value=1, max_value=255),
+    "--retries": FlagSpec(kind="int", min_value=0, max_value=10),
+    "--connection-timeout": FlagSpec(kind="int", min_value=1, max_value=300),
+    "--seed": FlagSpec(kind="int", min_value=0, max_value=(1 << 63) - 1),
+    "--hello-string": FlagSpec(kind="str"),
+    "--http-method": FlagSpec(kind="regex", pattern=_METHOD_RE),
+    "--http-url": FlagSpec(kind="str", validator=_validate_http_path_err),
+    "--http-host": FlagSpec(kind="regex", pattern=_HOST_RE),
+    "--http-version": FlagSpec(kind="enum", choices=frozenset({"1.0", "1.1"})),
+    "--http-header": FlagSpec(kind="header", repeatable=True),
+    "--http-field": FlagSpec(kind="header", repeatable=True),
 }
 
-# Core flags the wrapper manages itself; if the model also passes them via
-# ``flags``/``options`` we drop the duplicate so the fixed value wins.
-_OWNED_FLAGS = {
-    "-p", "--ports", "--rate", "--wait", "--exclude", "--excludefile",
-    "-oJ", "-oX", "-oB", "-oG", "-oL",
-    "--output-format", "--output-filename",
-    "--adapter-ip", "--adapter", "-e",
+_MASSCAN_REJECTED_REASONS: dict[str, str] = {
+    "-iL": "target include files bypass scope gating",
+    "--includefile": "target include files bypass scope gating",
+    "--range": "pass targets via the 'target' parameter (scope-gated)",
+    "--readscan": "arbitrary file read is forbidden",
+    "-c": "config files bypass scope gating and flag validation",
+    "--conf": "config files bypass scope gating and flag validation",
+    "--excludefile": "pass excludes via the 'exclude' parameter",
+    "-p": "use the 'ports' parameter on run_masscan",
+    "--ports": "use the 'ports' parameter on run_masscan",
+    "--rate": "use the 'rate' parameter on run_masscan",
+    "--exclude": "use the 'exclude' parameter on run_masscan",
+    "-e": "use the 'adapter' parameter on run_masscan",
+    "--adapter": "use the 'adapter' parameter on run_masscan",
+    "--adapter-ip": "adapter-ip is managed internally by the wrapper",
+    "--output-format": "output is managed internally (-oJ)",
+    "--output-filename": "output is managed internally (-oJ)",
+    "-oJ": "output is managed internally (-oJ)",
+    "-oX": "output is managed internally (-oJ)",
+    "-oB": "output is managed internally (-oJ)",
+    "-oG": "output is managed internally (-oJ)",
+    "-oL": "output is managed internally (-oJ)",
 }
 
 
-def _strip_denied(tokens: list[str]) -> tuple[list[str], list[str]]:
-    """Remove denylisted + owned flags from a token list.
+def _validate_masscan_options(flags: str | None, options: str | None) -> ParsedOptions:
+    """Validate merged ``flags`` + ``options`` against the closed allowlist."""
+    combined = " ".join(s.strip() for s in (flags or "", options or "") if s and s.strip())
+    return parse_allowed_flags(
+        combined,
+        _MASSCAN_ALLOWED_FLAGS,
+        style="gnu",
+        rejected_reasons=_MASSCAN_REJECTED_REASONS,
+        tool_name="masscan",
+    )
 
-    Returns ``(clean, dropped)`` where ``dropped`` is a list of the raw
-    tokens that were removed (flag + its value where applicable) for the
-    warning message.
-    """
-    clean: list[str] = []
-    dropped: list[str] = []
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        bare = tok.split("=", 1)[0]
-        if bare in _DENYLIST:
-            dropped.append(tok)
-            if _DENYLIST[bare] and "=" not in tok and i + 1 < len(tokens):
-                dropped.append(tokens[i + 1])
-                i += 2
-            else:
-                i += 1
-            continue
-        if bare in _OWNED_FLAGS:
-            dropped.append(tok)
-            # owned value-flags all take a separate token (masscan has no
-            # --flag=value form for these), so swallow the next token too
-            # unless it looks like another flag.
-            if i + 1 < len(tokens) and not tokens[i + 1].startswith("-"):
-                dropped.append(tokens[i + 1])
-                i += 2
-            else:
-                i += 1
-            continue
-        clean.append(tok)
-        i += 1
-    return clean, dropped
+
+def _check_masscan_secondary_scope(parsed: ParsedOptions) -> None:
+    """Scope-gate ``--http-host`` and static ``Host:`` HTTP probe headers."""
+    from utils.scope_gate import ScopeGateError, check_scan
+
+    for host in parsed.get_all("--http-host"):
+        ok, reason = check_scan(host)
+        if not ok:
+            raise ScopeGateError(f"scope gate (--http-host): {reason}")
+    for flag in ("--http-header", "--http-field"):
+        for header in parsed.get_all(flag):
+            hname, _, hval = header.partition(":")
+            if hname.strip().lower() != "host":
+                continue
+            host_val = hval.strip()
+            if not host_val:
+                continue
+            ok, reason = check_scan(host_val)
+            if not ok:
+                raise ScopeGateError(f"scope gate (Host header): {reason}")
 
 
 # --- adapter / self-exclude detection ---------------------------------------
@@ -410,14 +532,16 @@ def run_masscan(
             which can break scans on multi-interface hosts.  Pass this
             explicitly whenever the host has more than one NIC.
         flags: Free-form extra masscan flags as a single string
-            (e.g. ``"--banners --open-only"``).  Owned/dangerous flags are
-            stripped (see module docstring).
+            (e.g. ``"--banners --open-only"``).  Validated against a closed
+            allowlist — ``-iL``/``--includefile``, ``-c``/``--conf``,
+            ``--readscan``, owned flags, and operational plumbing raise
+            ``ValueError`` fail-closed.
         exclude: IP/range to ``--exclude``.  ``None`` (default) = exclude the
             scanner's own host IP automatically.  A non-empty string =
             explicit exclude list (replaces the default).  ``""`` = opt out
             of any exclude.
-        options: Full shlex passthrough escape hatch appended last.  Same
-            denylist applies.  Use sparingly.
+        options: Additional masscan options string (merged with ``flags`` and
+            validated against the same closed allowlist).
     """
     if not target or not str(target).strip():
         return {
@@ -427,18 +551,28 @@ def run_masscan(
             "error": "target is required (IP, range, or CIDR)",
         }
 
+    # Fail-fast input & option validation BEFORE scope gating or launch.
+    target = _validate_masscan_ip_spec(target, label="target")
+    ports = _validate_masscan_ports(ports or "80")
+    parsed_opts = _validate_masscan_options(flags, options)
+
     # Scope gate (operator-armed from the Tool REPL; no-op in lab mode).
     from utils.scope_gate import check_scan, ScopeGateError
     _sc_ok, _sc_reason = check_scan(target)
     if not _sc_ok:
         raise ScopeGateError(f"scope gate: {_sc_reason}")
-
-    # --- ports -----------------------------------------------------------
-    ports = (ports or "80").strip() or "80"
+    _check_masscan_secondary_scope(parsed_opts)
 
     # --- rate ------------------------------------------------------------
     rate_warn: str | None = None
     if rate is not None:
+        if isinstance(rate, bool):
+            return {
+                "job_id": None,
+                "tool": "masscan",
+                "status": "error",
+                "error": f"rate must be an integer > 0, got {rate!r}",
+            }
         try:
             rate = int(rate)
         except (TypeError, ValueError):
@@ -447,6 +581,13 @@ def run_masscan(
                 "tool": "masscan",
                 "status": "error",
                 "error": f"rate must be an integer, got {rate!r}",
+            }
+        if rate <= 0:
+            return {
+                "job_id": None,
+                "tool": "masscan",
+                "status": "error",
+                "error": f"rate must be > 0, got {rate}",
             }
         max_rate = os.getenv("MASSCAN_MAX_RATE")
         if max_rate:
@@ -464,11 +605,17 @@ def run_masscan(
     if exclude is None:
         exclude = _default_self_exclude()  # may be None if detection failed
     exclude = (exclude or "").strip()
+    if exclude:
+        exclude = _validate_masscan_ip_spec(exclude, label="exclude")
 
     # --- adapter pinning -------------------------------------------------
     # See _resolve_adapter: parameter > $MASSCAN_ADAPTER > $PACKET_CRAFT >
     # None (masscan auto-pick).
     adapter_iface = _resolve_adapter(adapter)
+    if adapter_iface:
+        adapter_iface = adapter_iface.strip()
+        if not _IFACE_RE.fullmatch(adapter_iface):
+            raise ValueError(f"invalid adapter interface name: {adapter_iface!r}")
 
     # Resolve --adapter-ip from the SPECIFIED interface when possible, so
     # the source IP matches the pinned NIC.  Fall back to $MASSCAN_ADAPTER_IP,
@@ -506,12 +653,7 @@ def run_masscan(
             "a default gateway — pass adapter='eth0' to pin explicitly"
         )
 
-    # --- assemble free-form flags + options (denylist-filtered) ----------
-    flag_tokens, d1 = _strip_denied(shlex.split(flags) if flags else [])
-    opt_tokens, d2 = _strip_denied(shlex.split(options) if options else [])
-    dropped = list(d1) + list(d2)
-
-    # --- build argv (owned flags first, escape-hatch options last) -------
+    # --- build argv (allowlist-validated options + owned flags last) -----
     command: list[str] = ["masscan", target, "-p", ports]
 
     if rate is not None:
@@ -523,19 +665,15 @@ def run_masscan(
     if adapter_iface:
         command += ["-e", adapter_iface]
 
-    command += flag_tokens
+    command += parsed_opts.argv
 
-    # fixed, non-user-facing output + wait
+    # fixed, non-user-facing output + wait go LAST (belt + suspenders)
     wait = os.getenv("MASSCAN_WAIT", "10")
     out_path = os.path.join(
         os.getenv("BG_JOB_LOG_DIR", "/tmp"),
         f"masscan_out_{uuid.uuid4().hex[:8]}.json",
     )
     command += ["--wait", str(wait), "-oJ", out_path]
-
-    # escape hatch goes last so it can't shadow the fixed output flags
-    # (already denylist-filtered)
-    command += opt_tokens
 
     # --- launch ----------------------------------------------------------
     job = launch_job(
@@ -564,8 +702,6 @@ def run_masscan(
         notes.append(rate_warn)
     if adapter_warn:
         notes.append(adapter_warn)
-    if dropped:
-        notes.append(f"stripped disallowed/owned flags: {dropped}")
     if notes:
         job["notes"] = notes
     return job

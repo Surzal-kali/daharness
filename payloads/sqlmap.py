@@ -41,16 +41,341 @@ import os
 import re
 import shlex
 from typing import Any
+from urllib.parse import urlsplit
 
 from constants import framework_tool
 from utils.background_job import launch_job, poll_job, register_verdict_parser, terminate_job
+from utils.cli_options import FlagSpec, ParsedOptions, parse_allowed_flags
+
+
+# --- strict option allowlist (CWE-20 / redirect & scope-inversion fix) -------
+
+_METHOD_RE = re.compile(r"^[A-Za-z]{3,16}$")
+_PARAM_RE = re.compile(r"^[A-Za-z0-9_.,\[\]\-:$*]{1,256}$")
+_DBMS_RE = re.compile(r"^[A-Za-z0-9 _.-]{1,64}$")
+_TAMPER_RE = re.compile(r"^[A-Za-z0-9_,.-]{1,256}$")
+_TECHNIQUE_RE = re.compile(r"^[BEUSTQbeustq]{1,6}$")
+_UNION_COLS_RE = re.compile(r"^\d+(?:-\d+)?$")
+_UNION_CHAR_RE = re.compile(r"^[A-Za-z0-9'\"_.-]{1,16}$")
+_UNION_FROM_RE = re.compile(r"^[A-Za-z0-9_.\"`\[\]]{1,128}$")
+_IDENT_LIST_RE = re.compile(r"^[A-Za-z0-9_.,$`\[\]\- ]{1,256}$")
+_IGNORE_CODE_RE = re.compile(r"^\d{3}(?:,\d{3})*$")
+_HOST_RE = re.compile(r"^[A-Za-z0-9.\[\]-]+(?::\d{1,5})?$")
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_HTTP_METHODS = frozenset({
+    "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE",
+})
+
+
+def _validate_http_url(url: str, label: str = "target_url") -> str:
+    """Validate an HTTP(S) URL string before scope gating or launching sqlmap."""
+    if not isinstance(url, str):
+        raise ValueError(f"{label} must be a string, got {type(url).__name__}")
+    cleaned = url.strip()
+    if not cleaned:
+        raise ValueError(f"{label} is required (e.g. http://target/page?id=1)")
+    if "\x00" in cleaned or "\r" in cleaned or "\n" in cleaned:
+        raise ValueError(f"{label} must not contain control characters")
+    if cleaned.startswith("-"):
+        raise ValueError(f"{label} must not start with '-': {cleaned!r}")
+    parts = urlsplit(cleaned)
+    if parts.scheme.lower() not in ("http", "https"):
+        raise ValueError(
+            f"{label} scheme must be http or https, got {parts.scheme!r}"
+        )
+    if not parts.hostname:
+        raise ValueError(f"{label} must include a valid host: {cleaned!r}")
+    return cleaned
+
+
+def _validate_tamper_list(value: str) -> str | None:
+    if "/" in value or "\\" in value or ".." in value:
+        return "tamper scripts must be bare built-in names (no paths or '..')"
+    return None
+
+
+def _validate_headers_blob(value: str) -> str | None:
+    """Validate sqlmap ``--headers`` (accepts real newlines or literal ``\\n``)."""
+    lines = re.split(r"\\r\\n|\\n|\r?\n", value)
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+        if ":" not in line:
+            return f"expected 'Name: Value' header line, got {line!r}"
+        hname, _ = line.split(":", 1)
+        hname = hname.strip()
+        if not hname or not _HEADER_NAME_RE.fullmatch(hname):
+            return f"invalid HTTP header name: {hname!r}"
+    return None
+
+
+def _validate_http_url_opt(value: str) -> str | None:
+    try:
+        _validate_http_url(value, label="url")
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+_SQLMAP_ALLOWED_FLAGS: dict[str, FlagSpec] = {
+    # Request shaping
+    "--method": FlagSpec(kind="regex", pattern=_METHOD_RE),
+    "--data": FlagSpec(kind="str", allow_leading_dash=True, allow_newlines=True),
+    "--param-del": FlagSpec(kind="str", allow_leading_dash=True),
+    "--cookie": FlagSpec(kind="str", allow_leading_dash=True),
+    "--cookie-del": FlagSpec(kind="str", allow_leading_dash=True),
+    "--headers": FlagSpec(kind="str", allow_newlines=True, validator=_validate_headers_blob),
+    "-H": FlagSpec(kind="header", repeatable=True, canonical="--header"),
+    "--header": FlagSpec(kind="header", repeatable=True, canonical="--header"),
+    "--user-agent": FlagSpec(kind="str"),
+    "-A": FlagSpec(kind="str", canonical="--user-agent"),
+    "--random-agent": FlagSpec(kind="bool"),
+    "--host": FlagSpec(kind="regex", pattern=_HOST_RE),
+    "--referer": FlagSpec(kind="str", validator=_validate_http_url_opt),
+    "--auth-type": FlagSpec(
+        kind="enum",
+        choices=frozenset({"Basic", "Digest", "NTLM", "PKI", "basic", "digest", "ntlm", "pki"}),
+    ),
+    "--auth-cred": FlagSpec(kind="str"),
+    "--timeout": FlagSpec(kind="float", min_value=1, max_value=300),
+    "--retries": FlagSpec(kind="int", min_value=0, max_value=20),
+    "--delay": FlagSpec(kind="float", min_value=0, max_value=60),
+    "--safe-url": FlagSpec(kind="str", validator=_validate_http_url_opt),
+    "--safe-post": FlagSpec(kind="str", allow_leading_dash=True),
+    "--safe-freq": FlagSpec(kind="int", min_value=1, max_value=100),
+    "--skip-urlencode": FlagSpec(kind="bool"),
+    "--csrf-token": FlagSpec(kind="str"),
+    "--csrf-url": FlagSpec(kind="str", validator=_validate_http_url_opt),
+    "--csrf-method": FlagSpec(kind="regex", pattern=_METHOD_RE),
+    "--csrf-data": FlagSpec(kind="str", allow_leading_dash=True, allow_newlines=True),
+    "--force-ssl": FlagSpec(kind="bool"),
+    "--chunked": FlagSpec(kind="bool"),
+    "--hpp": FlagSpec(kind="bool"),
+    # Optimization & injection tuning
+    "--threads": FlagSpec(kind="int", min_value=1, max_value=10, emit_eq=True),
+    "-p": FlagSpec(kind="regex", pattern=_PARAM_RE),
+    "--skip": FlagSpec(kind="regex", pattern=_PARAM_RE),
+    "--skip-static": FlagSpec(kind="bool"),
+    "--param-exclude": FlagSpec(kind="str", allow_leading_dash=True),
+    "--param-filter": FlagSpec(
+        kind="enum",
+        choices=frozenset({"GET", "POST", "URI", "COOKIE", "HEADER", "get", "post", "uri", "cookie", "header"}),
+    ),
+    "--dbms": FlagSpec(kind="regex", pattern=_DBMS_RE),
+    "--dbms-cred": FlagSpec(kind="str"),
+    "--os": FlagSpec(kind="enum", choices=frozenset({"Linux", "Windows", "linux", "windows"})),
+    "--invalid-bignum": FlagSpec(kind="bool"),
+    "--invalid-logical": FlagSpec(kind="bool"),
+    "--invalid-string": FlagSpec(kind="bool"),
+    "--no-cast": FlagSpec(kind="bool"),
+    "--no-escape": FlagSpec(kind="bool"),
+    "--prefix": FlagSpec(kind="str", allow_leading_dash=True),
+    "--suffix": FlagSpec(kind="str", allow_leading_dash=True),
+    "--tamper": FlagSpec(kind="regex", pattern=_TAMPER_RE, validator=_validate_tamper_list),
+    "--level": FlagSpec(kind="int", min_value=1, max_value=5),
+    "--risk": FlagSpec(kind="int", min_value=1, max_value=3),
+    "--string": FlagSpec(kind="str", allow_leading_dash=True),
+    "--not-string": FlagSpec(kind="str", allow_leading_dash=True),
+    "--regexp": FlagSpec(kind="str", allow_leading_dash=True),
+    "--code": FlagSpec(kind="int", min_value=100, max_value=599),
+    "--ignore-code": FlagSpec(kind="regex", pattern=_IGNORE_CODE_RE),
+    "--smart": FlagSpec(kind="bool"),
+    "--text-only": FlagSpec(kind="bool"),
+    "--titles": FlagSpec(kind="bool"),
+    "--mobile": FlagSpec(kind="bool"),
+    "--parse-errors": FlagSpec(kind="bool"),
+    "--technique": FlagSpec(kind="regex", pattern=_TECHNIQUE_RE),
+    "--time-sec": FlagSpec(kind="int", min_value=1, max_value=60),
+    "--union-cols": FlagSpec(kind="regex", pattern=_UNION_COLS_RE),
+    "--union-char": FlagSpec(kind="regex", pattern=_UNION_CHAR_RE),
+    "--union-from": FlagSpec(kind="regex", pattern=_UNION_FROM_RE),
+    "--second-url": FlagSpec(kind="str", validator=_validate_http_url_opt),
+    # Enumeration (read-only SQLi readout)
+    "-b": FlagSpec(kind="bool", canonical="--banner"),
+    "--banner": FlagSpec(kind="bool", canonical="--banner"),
+    "--current-user": FlagSpec(kind="bool"),
+    "--current-db": FlagSpec(kind="bool"),
+    "--hostname": FlagSpec(kind="bool"),
+    "--is-dba": FlagSpec(kind="bool"),
+    "--users": FlagSpec(kind="bool"),
+    "--passwords": FlagSpec(kind="bool"),
+    "--privileges": FlagSpec(kind="bool"),
+    "--roles": FlagSpec(kind="bool"),
+    "--dbs": FlagSpec(kind="bool"),
+    "--tables": FlagSpec(kind="bool"),
+    "--columns": FlagSpec(kind="bool"),
+    "--schema": FlagSpec(kind="bool"),
+    "--count": FlagSpec(kind="bool"),
+    "--dump": FlagSpec(kind="bool"),
+    "--dump-all": FlagSpec(kind="bool"),
+    "--search": FlagSpec(kind="bool"),
+    "--comments": FlagSpec(kind="bool"),
+    "--statements": FlagSpec(kind="bool"),
+    "-a": FlagSpec(kind="bool", canonical="--all"),
+    "--all": FlagSpec(kind="bool", canonical="--all"),
+    "-D": FlagSpec(kind="regex", pattern=_IDENT_LIST_RE),
+    "-T": FlagSpec(kind="regex", pattern=_IDENT_LIST_RE),
+    "-C": FlagSpec(kind="regex", pattern=_IDENT_LIST_RE),
+    "-X": FlagSpec(kind="regex", pattern=_IDENT_LIST_RE),
+    "-U": FlagSpec(kind="regex", pattern=_IDENT_LIST_RE),
+    "--where": FlagSpec(kind="str", allow_leading_dash=True),
+    "--start": FlagSpec(kind="int", min_value=1, max_value=1_000_000),
+    "--stop": FlagSpec(kind="int", min_value=1, max_value=1_000_000),
+    "--first": FlagSpec(kind="int", min_value=1, max_value=1_000_000),
+    "--last": FlagSpec(kind="int", min_value=1, max_value=1_000_000),
+    "--exclude-sysdbs": FlagSpec(kind="bool"),
+    "--hex": FlagSpec(kind="bool"),
+    "--no-logging": FlagSpec(kind="bool"),
+    # General / non-interactive / redirect safety
+    "--batch": FlagSpec(kind="bool"),
+    "--ignore-redirects": FlagSpec(kind="bool"),
+    "--ignore-timeouts": FlagSpec(kind="bool"),
+    "--flush-session": FlagSpec(kind="bool"),
+    "--fresh-queries": FlagSpec(kind="bool"),
+    "--disable-coloring": FlagSpec(kind="bool"),
+    "--etag": FlagSpec(kind="bool"),
+    "--keep-alive": FlagSpec(kind="bool"),
+    "--null-connection": FlagSpec(kind="bool"),
+    "--predict-output": FlagSpec(kind="bool"),
+    "--offline": FlagSpec(kind="bool"),
+    "-v": FlagSpec(kind="int", min_value=0, max_value=6),
+}
+
+_SQLMAP_REJECTED_REASONS: dict[str, str] = {
+    "--purge": (
+        "it wipes sqlmap's shared data dir and would destroy other concurrent "
+        "units' sessions. Per-unit re-testing uses --flush-session instead."
+    ),
+    # Target override / scope bypass
+    "-u": "target URL is managed via the 'target_url' parameter (scope-gated)",
+    "--url": "target URL is managed via the 'target_url' parameter (scope-gated)",
+    "-r": "raw request files bypass target scope gating",
+    "--requestfile": "raw request files bypass target scope gating",
+    "-m": "bulk target files bypass per-target scope gating",
+    "--bulkfile": "bulk target files bypass per-target scope gating",
+    "-l": "log target files bypass per-target scope gating",
+    "--logfile": "log target files bypass per-target scope gating",
+    "-g": "dork target discovery bypasses scope gating",
+    "--google-dork": "dork target discovery bypasses scope gating",
+    "-c": "config files can override target URL, redirects, proxy, and code-exec flags",
+    "--config": "config files can override target URL, redirects, proxy, and code-exec flags",
+    "-x": "sitemap URLs bypass scope gating",
+    "--sitemap-url": "sitemap URLs bypass scope gating",
+    "--crawl": "crawling can follow links beyond the scoped target",
+    "--crawl-exclude": "crawling is disabled for scope safety",
+    "--forms": "auto-submitting parsed forms can target out-of-scope form actions",
+    "--second-req": "second-order request files bypass scope gating and read arbitrary local files",
+    "--safe-req": "safe request files bypass scope gating and read arbitrary local files",
+    # Redirect / prompt override
+    "--answers": "can override --batch defaults to follow redirects (redirect/follow=Y) or trigger interactive prompts",
+    "--follow-redirects": "redirect following inside sqlmap bypasses the scope gate",
+    "--redirect": "redirect following inside sqlmap bypasses the scope gate",
+    # Proxy / traffic redirection
+    "--proxy": "arbitrary proxy redirection bypasses scope gating",
+    "--proxy-cred": "proxy redirection is disabled",
+    "--proxy-file": "arbitrary proxy files bypass scope gating",
+    "--proxy-freq": "proxy redirection is disabled",
+    "--ignore-proxy": "proxy override flags are disabled",
+    "--tor": "Tor routing bypasses direct network scope controls",
+    "--tor-port": "Tor routing is disabled",
+    "--tor-type": "Tor routing is disabled",
+    "--check-tor": "Tor routing is disabled",
+    # Code execution / OS takeover / arbitrary SQL execution
+    "--eval": "executes arbitrary Python code inside sqlmap",
+    "--os-cmd": "OS command execution is forbidden via options",
+    "--os-shell": "OS shell execution is forbidden via options",
+    "--os-pwn": "OS takeover/shell staging is forbidden via options",
+    "--os-smbrelay": "OS takeover is forbidden via options",
+    "--os-bof": "OS takeover is forbidden via options",
+    "--priv-esc": "OS privilege escalation is forbidden via options",
+    "--msf-path": "local Metasploit path override is forbidden",
+    "--tmp-path": "remote temp path override is forbidden",
+    "--sql-shell": "interactive SQL shell is forbidden",
+    "--sql-query": "arbitrary SQL query execution is forbidden via options",
+    "--sql-file": "arbitrary SQL file read/execution is forbidden",
+    "--udf-inject": "UDF injection / shared library upload is forbidden",
+    "--shared-lib": "arbitrary local shared library read is forbidden",
+    "--reg-read": "registry operations are forbidden",
+    "--reg-add": "registry operations are forbidden",
+    "--reg-del": "registry operations are forbidden",
+    "--reg-key": "registry operations are forbidden",
+    "--reg-value": "registry operations are forbidden",
+    "--reg-data": "registry operations are forbidden",
+    "--reg-type": "registry operations are forbidden",
+    # Arbitrary file read/write / owned flags / exfil
+    "--file-read": "arbitrary remote file read is forbidden via options",
+    "--file-write": "arbitrary local file read/remote write is forbidden via options",
+    "--file-dest": "arbitrary remote file write is forbidden via options",
+    "--output-dir": "output directory is managed internally by the wrapper",
+    "-t": "traffic log path is managed internally by the wrapper",
+    "--traffic-file": "traffic log path is managed internally by the wrapper",
+    "--save": "arbitrary config file write is forbidden",
+    "--har": "arbitrary HAR file write is forbidden",
+    "-s": "arbitrary session file path is forbidden",
+    "--session-file": "arbitrary session file path is forbidden",
+    "--load-cookies": "arbitrary local cookie file read is forbidden",
+    "--headers-file": "arbitrary local header file read is forbidden",
+    "--auth-file": "arbitrary local auth file read is forbidden",
+    "--dns-domain": "OOB DNS exfiltration domain override is forbidden",
+    "--alert": "executes an arbitrary local shell command on vulnerability discovery",
+    "--update": "self-update is forbidden",
+    "--wizard": "interactive wizard is forbidden",
+    "--shell": "interactive shell is forbidden",
+    "--api": "REST API mode is forbidden",
+}
+
+
+def _validate_sqlmap_options(options: str) -> ParsedOptions:
+    """Parse and strictly validate sqlmap ``options`` against the closed allowlist."""
+    return parse_allowed_flags(
+        options,
+        _SQLMAP_ALLOWED_FLAGS,
+        style="gnu",
+        rejected_reasons=_SQLMAP_REJECTED_REASONS,
+        tool_name="sqlmap",
+    )
+
+
+def _check_sqlmap_secondary_scope(parsed: ParsedOptions) -> None:
+    """Scope-gate secondary URL/Host options (``--host``, ``--csrf-url``,
+    ``--second-url``, ``--safe-url``, and static ``Host:`` headers)."""
+    from utils.scope_gate import ScopeGateError, check_scan
+
+    for flag in ("--host", "--csrf-url", "--second-url", "--safe-url"):
+        for val in parsed.get_all(flag):
+            ok, reason = check_scan(val)
+            if not ok:
+                raise ScopeGateError(f"scope gate ({flag}): {reason}")
+
+    header_lines: list[str] = list(parsed.get_all("--header"))
+    for blob in parsed.get_all("--headers"):
+        header_lines.extend(re.split(r"\\r\\n|\\n|\r?\n", blob))
+    for line in header_lines:
+        hname, _, hval = line.partition(":")
+        if hname.strip().lower() != "host":
+            continue
+        host_val = hval.strip()
+        if not host_val:
+            continue
+        ok, reason = check_scan(host_val)
+        if not ok:
+            raise ScopeGateError(f"scope gate (Host header): {reason}")
 
 
 def _inject_batch(extra: list[str]) -> list[str]:
-    """Prepend/append ``--batch`` if the caller didn't already pass it."""
+    """Append ``--batch`` if the caller didn't already pass it."""
     if any(a in ("--batch", "-batch") or a.startswith("--batch=") for a in extra):
         return extra
     return extra + ["--batch"]
+
+
+def _inject_ignore_redirects(extra: list[str]) -> list[str]:
+    """Append ``--ignore-redirects`` so ``--batch`` never auto-follows 30x
+    redirects onto out-of-scope hosts."""
+    if any(a == "--ignore-redirects" or a.startswith("--ignore-redirects=") for a in extra):
+        return extra
+    return extra + ["--ignore-redirects"]
 
 
 def _parse_verdict(log_text: str) -> dict[str, Any]:
@@ -94,7 +419,11 @@ register_verdict_parser("sqlmap", _parse_verdict)
 
 @framework_tool(
     "Launch a sqlmap scan against a target URL in the background; returns a "
-    "job_id you poll with sqlmap_status. Non-interactive (--batch is forced). "
+    "job_id you poll with sqlmap_status. Non-interactive (--batch and "
+    "--ignore-redirects are forced so 30x redirects never leave scope). "
+    "Options are validated against a closed allowlist — target overrides "
+    "(-u/-r/-m/-c/--crawl/--forms), proxies, --answers, --eval/--os-*/"
+    "--file-* and --purge are rejected fail-closed. "
     "Use this for SQL INJECTION testing through a web parameter. If you "
     "already have valid database credentials, do NOT use this - the db_* "
     "tools (db_connect / db_exec_batch / db_schema_farm, net.services) speak "
@@ -115,10 +444,14 @@ def run_sqlmap(target_url: str, options: str = "") -> dict[str, Any]:
     confirm it is running, then hand off to the user. Poll again only when the
     user requests an update.
 
-    ``--batch`` is forced (appended if not already in ``options``) so sqlmap
-    never blocks on an interactive prompt, and stdin is /dev/null as a
-    second defense. Pass ``--dbs``, ``--current-db``, ``--dump``, etc. to
-    enumerate once a scan reports injectable.
+    ``--batch`` and ``--ignore-redirects`` are forced (appended if absent) so
+    sqlmap never blocks on an interactive prompt and never auto-follows 30x
+    redirects onto out-of-scope hosts; stdin is /dev/null as a second defense.
+    ``options`` is validated against a closed allowlist — target/request
+    overrides, proxies, ``--answers``, ``--crawl``, ``--forms``, ``--eval``,
+    ``--os-*``, ``--file-*``, and ``--purge`` are rejected fail-closed. Pass
+    ``--dbs``, ``--current-db``, ``--dump``, etc. to enumerate once a scan
+    reports injectable.
 
     Args:
         target_url: The target URL to test for SQL injection. For POST params,
@@ -129,6 +462,11 @@ def run_sqlmap(target_url: str, options: str = "") -> dict[str, Any]:
             Quoted sub-phrases are preserved by shlex. ``--batch`` is injected
             automatically if absent.
     """
+    # Fail-fast input validation BEFORE scope gating or launch so malformed/
+    # subversive payloads are always rejected immediately.
+    target_url = _validate_http_url(target_url, label="target_url")
+    parsed_opts = _validate_sqlmap_options(options)
+
     # Scope gate (operator-armed from the Tool REPL; no-op when disarmed).
     # Active SQLi payload traffic — this tool must honour the gate like every
     # other traffic-sending module (2026-09-19 gap: was ungated).
@@ -136,11 +474,13 @@ def run_sqlmap(target_url: str, options: str = "") -> dict[str, Any]:
     _sc_ok, _sc_reason = check_scan(target_url)
     if not _sc_ok:
         raise ScopeGateError(f"scope gate: {_sc_reason}")
+    _check_sqlmap_secondary_scope(parsed_opts)
 
     # -u takes the URL as its own argv element; never interpolate it into a
-    # shell string. Policy defaults (threads, per-unit output dir) come from
-    # _build_sqlmap_command; caller options come LAST so explicit flags win.
-    command = _build_sqlmap_command(target_url, options)
+    # shell string. Policy defaults (threads, batch, ignore-redirects,
+    # per-unit output dir) come from _build_sqlmap_command; target/override
+    # flags are rejected by the allowlist so caller options cannot shadow -u.
+    command = _build_sqlmap_command(target_url, options, _parsed=parsed_opts)
 
     # launch_job(target=...) routes through the fleet scheduler: a duplicate
     # (same canonical unit already running) returns the running job's id to
@@ -254,7 +594,7 @@ def _tail(text: str, n: int) -> list[str]:
 
 def _extract_data_body(options: str) -> str:
     """Pull the ``--data=...`` body out of the options string (feeds the
-    fleet unit's canonical-key shape). Returns '' when absent.\"\"\""""
+    fleet unit's canonical-key shape). Returns '' when absent."""
     try:
         parts = shlex.split(options or "")
     except ValueError:
@@ -289,22 +629,29 @@ def _reject_forbidden_flags(extra: list[str]) -> str | None:
 
 
 def _build_sqlmap_command(
-    target_url: str, options: str, *, output_dir: str | None = None
+    target_url: str,
+    options: str,
+    *,
+    output_dir: str | None = None,
+    _parsed: ParsedOptions | None = None,
 ) -> list[str]:
-    """Assemble the launch line (Annex A launch-line shape): forced batch,
-    threads policy, per-unit output dir (session isolation == resume per
-    unit), per-unit traffic.log (the finding-citable artifact). Caller
-    options come LAST so explicit caller flags always win over policy
-    defaults (last-flag-wins ordering convention)."""
-    extra = shlex.split(options) if options else []
-    extra = _inject_batch(extra)
-    forbidden = _reject_forbidden_flags(extra)
-    if forbidden:
-        raise ValueError(forbidden)
+    """Assemble the launch line (Annex A launch-line shape): validated
+    allowlist options, forced ``--batch`` and ``--ignore-redirects``, threads
+    policy, per-unit output dir (session isolation == resume per unit), and
+    per-unit traffic.log (the finding-citable artifact). Target/override,
+    proxy, redirect, file-IO, code-exec, and ``--purge`` flags are rejected
+    fail-closed by the allowlist."""
+    target_url = _validate_http_url(target_url, label="target_url")
+    parsed = _parsed if _parsed is not None else _validate_sqlmap_options(options)
+    extra = list(parsed.argv)
+    if not parsed.has("--batch"):
+        extra = _inject_batch(extra)
+    if not parsed.has("--ignore-redirects"):
+        extra = _inject_ignore_redirects(extra)
     policy: list[str] = []
-    if not any(a.startswith("--threads") for a in extra):
+    if not parsed.has("--threads"):
         policy.append(_classify_threads(options))
-    if output_dir and not any(a.startswith("--output-dir") for a in extra):
+    if output_dir:
         policy.append(f"--output-dir={output_dir}")
         policy.append(f"-t={os.path.join(output_dir, 'traffic.log')}")
     return ["sqlmap", "-u", target_url, *policy, *extra]
@@ -371,8 +718,13 @@ def run_sqlmap_fleet(
     """
     if not targets:
         return {"status": "error", "error": "no targets given"}
+    # Fail fast on invalid/subversive options before touching any target or
+    # creating a fleet batch.
+    parsed_opts = _validate_sqlmap_options(options)
     from utils.fleet_scheduler import canonical_unit_key, get_scheduler
     from utils.scope_gate import check_scan
+
+    _check_sqlmap_secondary_scope(parsed_opts)
 
     units: dict[str, dict[str, Any]] = {}
     seq_rows: list[tuple[int, str, str, str]] = []
@@ -383,6 +735,15 @@ def run_sqlmap_fleet(
         target = (target or "").strip()
         if not target:
             continue
+        try:
+            target = _validate_http_url(target, label="target_url")
+        except ValueError as exc:
+            reason = str(exc)
+            scope_blocks.append(f"{target}: {reason}")
+            unit_key = canonical_unit_key("sqlmap", target)
+            seq_rows.append((seq, unit_key, target, f"blocked|{reason}"))
+            units[str(seq)] = {"target": target, "decision": "blocked", "reason": reason}
+            continue
         ok, reason = check_scan(target)
         if not ok:
             scope_blocks.append(f"{target}: {reason}")
@@ -392,7 +753,7 @@ def run_sqlmap_fleet(
             continue
 
         command = _build_sqlmap_command(
-            target, options, output_dir=_unit_output_dir(target)
+            target, options, output_dir=_unit_output_dir(target), _parsed=parsed_opts
         )
         result = launch_job(
             command,
@@ -571,12 +932,13 @@ def sqlmap_fleet_results(
         if not agg["injectable"]:
             continue
         technique_key = "+".join(agg["techniques"]) or "unknown"
+        target_host = urlsplit(agg["target"]).netloc or agg["target"]
         if dedupe == "host":
-            key = (agg["target"].split("/")[2] if "//" in agg["target"] else agg["target"],)
+            key = (target_host,)
         else:
             param = agg["params"][0] if agg["params"] else "*"
             key = (
-                agg["target"].split("/")[2] if "//" in agg["target"] else agg["target"],
+                target_host,
                 param,
                 technique_key,
             )

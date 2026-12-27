@@ -16,8 +16,11 @@ import subprocess
 import uuid
 from typing import Any
 
+from urllib.parse import urlsplit
+
 from constants import framework_tool, resolve_workspace_root
-from utils.background_job import launch_job, poll_job, terminate_job, register_verdict_parser
+from utils.background_job import launch_job, poll_job, register_verdict_parser, terminate_job
+from utils.cli_options import FlagSpec, ParsedOptions, parse_allowed_flags
 from utils.wordlists import resolve_default_wordlist, resolve_wordlist
 
 logger = logging.getLogger(__name__)
@@ -61,13 +64,15 @@ def _ffuf_supports_noninteractive() -> bool:
     return _noninteractive_supported
 
 
-def _inject_noninteractive(extra: list[str]) -> list[str]:
+def _inject_noninteractive(extra: list[str], seen_flags: frozenset[str] = frozenset()) -> list[str]:
     """Append ``-noninteractive`` when the installed ffuf supports it.
 
     The detached launcher already sets stdin=/dev/null, which keeps ffuf
     non-interactive on versions without the flag (e.g. Trixie's 1.1.0).
     """
-    if any(a in ("-noninteractive", "--noninteractive") for a in extra):
+    if "-noninteractive" in seen_flags or any(
+        a.split("=", 1)[0] in ("-noninteractive", "--noninteractive") for a in extra
+    ):
         return extra
     if _ffuf_supports_noninteractive():
         return extra + ["-noninteractive"]
@@ -76,13 +81,17 @@ def _inject_noninteractive(extra: list[str]) -> list[str]:
 
 def _inject_scan_config(extra: list[str], url: str,
                         scope_handle: str | None,
-                        scope_platform: str | None) -> tuple[list[str], dict[str, Any] | None]:
+                        scope_platform: str | None,
+                        parsed: ParsedOptions | None = None,
+                        ) -> tuple[list[str], dict[str, Any] | None]:
     """Auto-inject mandatory testing requirements from the program manifest.
 
     When ``scope_handle`` / ``scope_platform`` point to an Intigriti program
     whose RoE mandates a custom User-Agent, request header, or req/sec cap,
     those are injected as ``-H`` and ``-rate`` flags — unless the caller
-    already set the same header or ``-rate`` in ``options`` (caller wins).
+    already set the same header name or ``-rate`` flag in ``options``
+    (caller wins).  Uses the parsed flag structure (never raw substring
+    matching) so headers like ``X-Rate-Limit: 1`` cannot suppress ``-rate``.
 
     Returns the (possibly extended) arg list and the resolved scan config
     (or None) so the caller can surface it in the job envelope.
@@ -97,19 +106,32 @@ def _inject_scan_config(extra: list[str], url: str,
     if not cfg:
         return extra, cfg
 
-    # Detect what the caller already set so we don't clobber explicit overrides.
-    caller_lower = " ".join(extra).lower()
-    has_rate = "-rate" in caller_lower
+    if parsed is not None:
+        has_rate = parsed.has("-rate")
+        existing_headers = {
+            h.split(":", 1)[0].strip().lower()
+            for h in parsed.get_all("-H")
+            if ":" in h
+        }
+    else:
+        has_rate = any(a.split("=", 1)[0] in ("-rate", "--rate") for a in extra)
+        existing_headers = set()
+        for idx, tok in enumerate(extra):
+            base = tok.split("=", 1)[0]
+            if base in ("-H", "--H"):
+                hval = tok.split("=", 1)[1] if "=" in tok else (
+                    extra[idx + 1] if idx + 1 < len(extra) else ""
+                )
+                if ":" in hval:
+                    existing_headers.add(hval.split(":", 1)[0].strip().lower())
 
     injected = list(extra)
 
     # Inject headers if any are mandated (rate-only configs have no headers).
     for hname, hval in (cfg.get("headers") or {}).items():
-        header_str = f"{hname}: {hval}"
-        # Skip if the caller already set this exact header name.
-        if hname.lower() in caller_lower:
+        if hname.strip().lower() in existing_headers:
             continue
-        injected += ["-H", header_str]
+        injected += ["-H", f"{hname}: {hval}"]
 
     # Inject rate independently of headers so rate-only programs are enforced.
     rate = cfg.get("max_requests_per_second")
@@ -119,7 +141,7 @@ def _inject_scan_config(extra: list[str], url: str,
     return injected, cfg
 
 
-def _inject_ignore_comments(extra: list[str]) -> list[str]:
+def _inject_ignore_comments(extra: list[str], seen_flags: frozenset[str] = frozenset()) -> list[str]:
     """Append ``-ic`` unless the caller already set it.
 
     141 of 6 042 SecLists wordlists contain ``#``-prefixed comment lines
@@ -128,25 +150,170 @@ def _inject_ignore_comments(extra: list[str]) -> list[str]:
     SecLists Web-Content wordlist uses ``#`` as a legitimate path prefix,
     so this is safe for the URL/FUZZ use case.
     """
-    if any(a in ("-ic", "--ic") for a in extra):
+    if "-ic" in seen_flags or any(
+        a.split("=", 1)[0] in ("-ic", "--ic") for a in extra
+    ):
         return extra
     return extra + ["-ic"]
 
 
-# SCOPE DENYLIST (operator decision 2026-09-19): '-r'/'--follow-redirects'
-# makes ffuf follow 30x hops INSIDE the binary — beyond the launch gate's
-# reach, potentially onto out-of-scope hosts.  Stripped from caller options
-# (fail-visible note on the job).  '-recursion' (same-host fuzz recursion)
-# is NOT a redirect flag and is untouched.
-_FOLLOW_REDIRECT_FLAGS = frozenset(
-    {"-r", "--follow-redirects", "-follow-redirects"}
-)
+# --- strict option allowlist (CWE-20 / scope-inversion fix) ------------------
+#
+# Closed allowlist verified against ``ffuf -h`` (Go ``flag`` syntax: both
+# ``-flag`` and ``--flag`` and ``-flag=value`` are normalized before lookup).
+# Anything outside this map is rejected fail-closed.
+_STATUS_CODES_RE = re.compile(r"^(?:all|\d{3}(?:-\d{3})?(?:,\d{3}(?:-\d{3})?)*)$")
+_FILTER_CODES_RE = re.compile(r"^(?:none|all|\d{3}(?:-\d{3})?(?:,\d{3}(?:-\d{3})?)*)$")
+_NUM_RANGES_RE = re.compile(r"^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$")
+_TIME_RANGES_RE = re.compile(r"^[<>]?\d+(?:-\d+)?(?:,[<>]?\d+(?:-\d+)?)*$")
+_DELAY_RE = re.compile(r"^\d+(?:\.\d+)?(?:-\d+(?:\.\d+)?)?$")
+_EXT_RE = re.compile(r"^\.?[A-Za-z0-9_-]+(?:,\.?[A-Za-z0-9_-]+)*$")
+_ENC_RE = re.compile(r"^[A-Za-z0-9_]+:[A-Za-z0-9_ ]+(?:,[A-Za-z0-9_]+:[A-Za-z0-9_ ]+)*$")
+_KEYWORD_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+_SCRAPERS_RE = re.compile(r"^[A-Za-z0-9_-]+(?:,[A-Za-z0-9_-]+)*$")
+_METHOD_RE = re.compile(r"^[A-Za-z]{3,16}$")
+_SNI_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+
+_FFUF_ALLOWED_FLAGS: dict[str, FlagSpec] = {
+    # HTTP request shaping
+    "-http2": FlagSpec(kind="bool"),
+    "-ignore-body": FlagSpec(kind="bool"),
+    "-raw": FlagSpec(kind="bool"),
+    "-recursion": FlagSpec(kind="bool"),
+    "-recursion-depth": FlagSpec(kind="int", min_value=0, max_value=10),
+    "-recursion-strategy": FlagSpec(kind="enum", choices=frozenset({"default", "greedy"})),
+    "-X": FlagSpec(kind="regex", pattern=_METHOD_RE),
+    "-H": FlagSpec(kind="header", repeatable=True),
+    "-b": FlagSpec(kind="str", allow_leading_dash=True),
+    "-d": FlagSpec(kind="str", allow_leading_dash=True, allow_newlines=True),
+    "-sni": FlagSpec(kind="regex", pattern=_SNI_RE),
+    "-timeout": FlagSpec(kind="int", min_value=1, max_value=300),
+    # General / calibration / pacing
+    "-ac": FlagSpec(kind="bool"),
+    "-ach": FlagSpec(kind="bool"),
+    "-acc": FlagSpec(kind="str", repeatable=True, allow_leading_dash=True),
+    "-ack": FlagSpec(kind="regex", pattern=_KEYWORD_RE),
+    "-acs": FlagSpec(kind="str", repeatable=True, allow_leading_dash=True),
+    "-c": FlagSpec(kind="bool"),
+    "-json": FlagSpec(kind="bool"),
+    "-maxtime": FlagSpec(kind="int", min_value=0, max_value=86400),
+    "-maxtime-job": FlagSpec(kind="int", min_value=0, max_value=86400),
+    "-noninteractive": FlagSpec(kind="bool"),
+    "-or": FlagSpec(kind="bool"),
+    "-p": FlagSpec(kind="regex", pattern=_DELAY_RE),
+    "-rate": FlagSpec(kind="int", min_value=0, max_value=10000),
+    "-s": FlagSpec(kind="bool"),
+    "-sa": FlagSpec(kind="bool"),
+    "-scrapers": FlagSpec(kind="regex", pattern=_SCRAPERS_RE),
+    "-se": FlagSpec(kind="bool"),
+    "-sf": FlagSpec(kind="bool"),
+    "-t": FlagSpec(kind="int", min_value=1, max_value=500),
+    "-v": FlagSpec(kind="bool"),
+    # Matchers
+    "-mc": FlagSpec(kind="regex", pattern=_STATUS_CODES_RE),
+    "-ml": FlagSpec(kind="regex", pattern=_NUM_RANGES_RE),
+    "-mmode": FlagSpec(kind="enum", choices=frozenset({"and", "or"})),
+    "-mr": FlagSpec(kind="str", allow_leading_dash=True),
+    "-ms": FlagSpec(kind="regex", pattern=_NUM_RANGES_RE),
+    "-mt": FlagSpec(kind="regex", pattern=_TIME_RANGES_RE),
+    "-mw": FlagSpec(kind="regex", pattern=_NUM_RANGES_RE),
+    # Filters
+    "-fc": FlagSpec(kind="regex", pattern=_FILTER_CODES_RE),
+    "-fl": FlagSpec(kind="regex", pattern=_NUM_RANGES_RE),
+    "-fmode": FlagSpec(kind="enum", choices=frozenset({"and", "or"})),
+    "-fr": FlagSpec(kind="str", allow_leading_dash=True),
+    "-fs": FlagSpec(kind="regex", pattern=_NUM_RANGES_RE),
+    "-ft": FlagSpec(kind="regex", pattern=_TIME_RANGES_RE),
+    "-fw": FlagSpec(kind="regex", pattern=_NUM_RANGES_RE),
+    # Input shaping
+    "-D": FlagSpec(kind="bool"),
+    "-ic": FlagSpec(kind="bool"),
+    "-e": FlagSpec(kind="regex", pattern=_EXT_RE),
+    "-enc": FlagSpec(kind="regex", pattern=_ENC_RE),
+    "-mode": FlagSpec(kind="enum", choices=frozenset({"clusterbomb", "pitchfork", "sniper"})),
+}
+
+_FFUF_REJECTED_REASONS: dict[str, str] = {
+    "-r": "follow-redirects hops inside ffuf bypass the scope gate (even as -r=true)",
+    "-follow-redirects": "follow-redirects hops inside ffuf bypass the scope gate",
+    "-u": "target URL is managed via the 'url' parameter (scope-gated)",
+    "-request": "raw request files bypass target scope gating",
+    "-request-proto": "raw request mode bypasses target scope gating",
+    "-preflight": "raw preflight request files bypass target scope gating",
+    "-preflight-anyhost": "allows preflight vars to change scheme/host/port (scope bypass)",
+    "-preflight-var": "preflight request scripts are disabled",
+    "-preflight-var-auto": "preflight request scripts are disabled",
+    "-preflight-mode": "preflight request scripts are disabled",
+    "-preflight-error": "preflight request scripts are disabled",
+    "-postflight": "raw postflight request files bypass target scope gating",
+    "-postflight-var": "postflight request scripts are disabled",
+    "-postflight-var-auto": "postflight request scripts are disabled",
+    "-input-cmd": "arbitrary command execution is forbidden",
+    "-input-shell": "arbitrary command execution is forbidden",
+    "-input-num": "only used with forbidden -input-cmd",
+    "-x": "arbitrary proxy redirection bypasses scope gating",
+    "-replay-proxy": "arbitrary proxy redirection bypasses scope gating",
+    "-config": "config files can override url, follow-redirects, input-cmd, and output paths",
+    "-w": "pass the wordlist via the 'wordlist' parameter so resolve_wordlist() validates it",
+    "-cc": "arbitrary client certificate file read is forbidden",
+    "-ck": "arbitrary client key file read is forbidden",
+    "-scraperfile": "custom scraper files are forbidden",
+    "-o": "output file path is managed internally by the wrapper",
+    "-of": "output format is managed internally by the wrapper (json)",
+    "-od": "arbitrary output directory write is forbidden",
+    "-audit-log": "arbitrary audit log file write is forbidden",
+    "-debug-log": "arbitrary debug log file write is forbidden",
+    "-V": "version flag is not a scan option",
+    "-search": "history lookup is not a scan option",
+}
 
 
-def _strip_follow_redirects(extra: list[str]) -> tuple[list[str], bool]:
-    """Drop redirect-following flags; returns (clean_list, stripped_any)."""
-    kept = [a for a in extra if a not in _FOLLOW_REDIRECT_FLAGS]
-    return kept, len(kept) != len(extra)
+def _validate_ffuf_url(url: str) -> str:
+    """Validate ``url`` shape before scope gating or launching ffuf."""
+    if not isinstance(url, str):
+        raise ValueError(f"url must be a string, got {type(url).__name__}")
+    cleaned = url.strip()
+    if not cleaned:
+        raise ValueError("url is required (e.g. http://target/FUZZ)")
+    if "\x00" in cleaned or "\r" in cleaned or "\n" in cleaned:
+        raise ValueError("url must not contain control characters")
+    if cleaned.startswith("-"):
+        raise ValueError(f"url must not start with '-': {cleaned!r}")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError(
+            f"url scheme must be http or https, got {parsed.scheme!r}"
+        )
+    if not parsed.hostname:
+        raise ValueError(f"url must include a valid host: {cleaned!r}")
+    return cleaned
+
+
+def _validate_ffuf_options(options: str) -> ParsedOptions:
+    """Parse and strictly validate ffuf ``options`` against the closed allowlist."""
+    return parse_allowed_flags(
+        options,
+        _FFUF_ALLOWED_FLAGS,
+        style="go",
+        rejected_reasons=_FFUF_REJECTED_REASONS,
+        tool_name="ffuf",
+    )
+
+
+def _check_host_headers_scope(parsed: ParsedOptions) -> None:
+    """Scope-gate static ``Host:`` headers (skipping vhost fuzz templates with FUZZ)."""
+    from utils.scope_gate import ScopeGateError, check_scan
+
+    for header in parsed.get_all("-H"):
+        hname, _, hval = header.partition(":")
+        if hname.strip().lower() != "host":
+            continue
+        host_val = hval.strip()
+        if not host_val or "FUZZ" in host_val:
+            continue
+        ok, reason = check_scan(host_val)
+        if not ok:
+            raise ScopeGateError(f"scope gate (Host header): {reason}")
 
 
 def _path_from_record(rec: dict[str, Any]) -> str:
@@ -337,8 +504,12 @@ register_verdict_parser("ffuf", _parse_ffuf_verdict)
     "(custom User-Agent, X-Intigriti-Username header, req/sec cap) are "
     "auto-injected from the program manifest — you never need to pass them "
     "manually and can't accidentally fire raw traffic that violates the RoE. "
-    "Redirect-following ('-r'/'--follow-redirects') is DENYLISTED and "
-    "stripped — 30x hops inside ffuf are beyond the launch gate's reach.",
+    "Options are validated against a closed allowlist: redirect-following "
+    "('-r'/'--follow-redirects'), target/request overrides ('-u', '-request', "
+    "'-preflight*', '-postflight*'), proxies ('-x', '-replay-proxy'), config/"
+    "file flags ('-config', '-w', '-o', '-od', '-cc', '-ck', '-audit-log', "
+    "'-debug-log'), and command execution ('-input-cmd', '-input-shell') are "
+    "rejected fail-closed. Static Host headers are also scope-gated.",
     next_hints=["ffuf_status"],
     untrusted_target=True,
 )
@@ -366,10 +537,11 @@ def run_ffuf(url: str, wordlist: str = "", options: str = "",
             string falls back to the framework default wordlist.
         options: Additional ffuf command-line options as a single string
             (e.g. ``"-mc 200,301,401 -t 80 -recursion -recursion-depth 2"``).
-            ``-noninteractive`` (if supported) and ``-ic`` are auto-injected
-            unless already present. ``-r``/``--follow-redirects`` are on the
-            scope DENYLIST and are stripped (30x hops inside ffuf are
-            beyond the gate's reach); ``-recursion`` is untouched.
+            Validated against a closed allowlist (Go flag syntax normalized,
+            including ``-flag=value``). ``-noninteractive`` (if supported) and
+            ``-ic`` are auto-injected unless already present. Redirect, proxy,
+            config, target-override, file-write, and ``-input-cmd`` flags are
+            rejected with ``ValueError``; ``-recursion`` is allowed.
         scope_handle: Program handle for auto-injection of mandatory testing
             requirements (Intigriti RoE: custom UA, request header, req/sec
             cap). Pair with ``scope_platform``. When set, the program
@@ -379,13 +551,17 @@ def run_ffuf(url: str, wordlist: str = "", options: str = "",
             paired with ``scope_handle``. Only ``"intigriti"`` has
             structured testing requirements; other platforms are a no-op.
     """
-    import shlex
+    # Fail-fast input validation BEFORE scope gating or fleet peek so
+    # malformed/subversive payloads are always rejected immediately.
+    url = _validate_ffuf_url(url)
+    parsed_opts = _validate_ffuf_options(options)
 
     # Scope gate (operator-armed from the Tool REPL; no-op in lab mode).
     from utils.scope_gate import check_scan, ScopeGateError
     _sc_ok, _sc_reason = check_scan(url)
     if not _sc_ok:
         raise ScopeGateError(f"scope gate: {_sc_reason}")
+    _check_host_headers_scope(parsed_opts)
 
     # Fleet duplicate check BEFORE the wordlist preflight (2026-11-26 CI
     # lesson): a duplicate answer is a no-launch decision that must win
@@ -429,6 +605,13 @@ def run_ffuf(url: str, wordlist: str = "", options: str = "",
     # fail fast before the launch+poll cycle burns time on a path ffuf will
     # reject with "could not read wordlist".
     if not default_used:
+        if "\x00" in wordlist or "\r" in wordlist or "\n" in wordlist or wordlist.startswith("-"):
+            return {
+                "job_id": None,
+                "tool": "ffuf",
+                "status": "error",
+                "error": f"Invalid wordlist path: {wordlist!r}.",
+            }
         resolved = resolve_wordlist(wordlist)
         if not resolved:
             return {
@@ -456,18 +639,17 @@ def run_ffuf(url: str, wordlist: str = "", options: str = "",
         out_dir = os.getenv("BG_JOB_LOG_DIR", "/tmp")
     out_path = os.path.join(out_dir, f"ffuf_out_{uuid.uuid4().hex[:8]}.json")
 
-    opt_list = shlex.split(options) if options else []
-    opt_list, _rr_stripped = _strip_follow_redirects(opt_list)
-    opt_list = _inject_noninteractive(opt_list)
-    opt_list = _inject_ignore_comments(opt_list)
+    opt_list = list(parsed_opts.argv)
+    opt_list = _inject_noninteractive(opt_list, parsed_opts.flags)
+    opt_list = _inject_ignore_comments(opt_list, parsed_opts.flags)
     opt_list, scan_cfg = _inject_scan_config(
-        opt_list, url, scope_handle, scope_platform)
+        opt_list, url, scope_handle, scope_platform, parsed=parsed_opts)
 
-    # ``-u`` and ``-w`` are always explicit so the caller can't accidentally
-    # omit the essentials; extra -w / -u in options are allowed by ffuf.
+    # ``-u``, ``-w``, ``-of json``, and ``-o`` are wrapper-owned and rejected
+    # from ``options``; ``-u``/``-w`` use ``=`` if ever needed (already
+    # guaranteed non-dash-leading above), and ``-of json -o`` stay last.
     # ``-s`` (silent) strips the live progress bar so the job log is just
     # clean result lines — easier to read and lighter on the verdict parser.
-    # ``-of json -o`` goes LAST so it wins over any caller-provided -o.
     command = [
         "ffuf", "-s", "-u", url, "-w", wordlist,
         *opt_list, "-of", "json", "-o", out_path,
@@ -499,13 +681,6 @@ def run_ffuf(url: str, wordlist: str = "", options: str = "",
     # it verbatim instead of decorating launch-side metadata over it.
     if job.get("status") in ("duplicate", "refused"):
         return job
-    if _rr_stripped:
-        job["note"] = (
-            "'-r/--follow-redirects' stripped from options (scope denylist): "
-            "ffuf would follow 30x hops inside the binary, beyond the launch "
-            "gate's reach — potentially onto out-of-scope hosts. Same-host "
-            "fuzz recursion (-recursion) is unaffected."
-        )
     # Surface which wordlist actually ran (and whether it was the fallback
     # default) so the secretary model knows to swap in a targeted list.
     job["wordlist"] = wordlist
