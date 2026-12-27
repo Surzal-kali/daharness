@@ -166,8 +166,16 @@ def test_ffuf_rejects_bad_options_before_fleet_peek(monkeypatch):
 def test_ffuf_accepts_legitimate_options_and_builds_argv(tmp_path, monkeypatch):
     wl = tmp_path / "wl.txt"
     wl.write_text("admin\nlogin\n")
+    monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("FLEET_STORE_DIR", str(tmp_path / "fleet"))
     monkeypatch.setattr(ffuf_mod, "resolve_workspace_root", lambda: tmp_path)
     monkeypatch.setattr("utils.scope_gate.check_scan", lambda t: (True, "ok"))
+
+    class NoDupSched:
+        def peek_unit(self, *a, **k):
+            return None
+
+    monkeypatch.setattr("utils.fleet_scheduler.get_scheduler", lambda: NoDupSched())
     captured = {}
 
     def fake_launch(cmd, **kwargs):
