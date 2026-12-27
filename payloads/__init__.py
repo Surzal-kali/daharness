@@ -1,12 +1,36 @@
+import importlib
 import subprocess
-import sys
-import asyncio
 from pathlib import Path
-from .metasploiting import MetasploitClient
-from .hydra import run_hydra, hydra_status, hydra_cancel
-from .ffuf import run_ffuf, ffuf_status, ffuf_cancel
 
 listener = Path(__file__).parent / "plugins" / "listen.cpp"
+
+# Lazy package exports (PEP 562): keep ``from payloads import ...`` working
+# without eagerly importing optional-dependency lanes (e.g. pymetasploit3 via
+# ``metasploiting``) whenever any unrelated submodule under ``payloads/`` is
+# imported or discovered.
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "MetasploitClient": (".metasploiting", "MetasploitClient"),
+    "run_hydra": (".hydra", "run_hydra"),
+    "hydra_status": (".hydra", "hydra_status"),
+    "hydra_cancel": (".hydra", "hydra_cancel"),
+    "run_ffuf": (".ffuf", "run_ffuf"),
+    "ffuf_status": (".ffuf", "ffuf_status"),
+    "ffuf_cancel": (".ffuf", "ffuf_cancel"),
+}
+
+
+def __getattr__(name: str):
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    value = getattr(importlib.import_module(module_name, __name__), attr_name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
 
 def compile_tcp():
     if not listener.exists():

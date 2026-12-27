@@ -32,12 +32,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-_ENGAGEMENT_SUBCOMMANDS = {
-    "on": "arm engagement cobweb: on <slug> [roe note...]",
-    "off": "disarm engagement cobweb",
-    "status": "show armed engagement slug and metadata",
-    "purge": "purge engagement rows: purge <slug>",
-}
+_WEB_EXCLUDED_COMMANDS = frozenset({"quit", "exit", "ipython"})
 
 
 def _strip_ansi(text: str) -> str:
@@ -88,32 +83,20 @@ def get_completions(text: str, cursor_pos: int | None = None) -> list[dict[str, 
     parts = prefix.split()
     ends_space = prefix.endswith(" ")
 
-    # Lightweight completion for ``engagement`` subcommands (not yet in ToolReplCompleter).
-    if parts and parts[0].lower() == "engagement" and (len(parts) == 1 or (len(parts) == 2 and not ends_space)):
-        word = parts[1].lower() if len(parts) > 1 else ""
-        return [
-            {
-                "text": sub,
-                "display": sub,
-                "meta": desc,
-                "start_position": -len(word),
-            }
-            for sub, desc in sorted(_ENGAGEMENT_SUBCOMMANDS.items())
-            if sub.startswith(word)
-        ]
-
-    # Add engagement to Tier-1 command matches too.
+    # Add web-CLI-only commands to Tier-1 matches (engagement now lives in
+    # ToolReplCompleter directly).
     extra_tier1: list[dict[str, Any]] = []
     if not parts or (len(parts) == 1 and not ends_space):
         word = parts[0] if parts else ""
-        for cmd_name, meta in (
-            ("engagement", "arm/disarm/status/purge engagement cobweb"),
-            ("clear", "clear terminal scrollback"),
-        ):
-            if cmd_name.startswith(word):
-                extra_tier1.append(
-                    {"text": cmd_name, "display": cmd_name, "meta": meta, "start_position": -len(word)}
-                )
+        if "clear".startswith(word):
+            extra_tier1.append(
+                {
+                    "text": "clear",
+                    "display": "clear",
+                    "meta": "clear terminal scrollback",
+                    "start_position": -len(word),
+                }
+            )
 
     from replkit.completer import ToolReplCompleter
 
@@ -140,7 +123,7 @@ def get_completions(text: str, cursor_pos: int | None = None) -> list[dict[str, 
         seen: set[str] = set()
         for c in completer.get_completions(doc, event):
             # Exclude terminal-only commands that don't make sense inside the web CLI tab.
-            if (not parts or (len(parts) == 1 and not ends_space)) and c.text in ("quit", "exit", "ipython", "replkit"):
+            if (not parts or (len(parts) == 1 and not ends_space)) and c.text in _WEB_EXCLUDED_COMMANDS:
                 continue
             display_meta = ""
             if getattr(c, "display_meta", None) is not None:
@@ -164,9 +147,8 @@ def get_completions(text: str, cursor_pos: int | None = None) -> list[dict[str, 
         logger.debug("prompt_toolkit completion unavailable; using basic fallback", exc_info=True)
         word = parts[0] if parts and not ends_space else ""
         base_cmds = [
-            "list", "run", "info", "resolve", "search", "sessions",
-            "reindex", "help", "scope", "engagement", "clear",
-        ]
+            c for c in ToolReplCompleter.COMMANDS if c not in _WEB_EXCLUDED_COMMANDS
+        ] + ["clear"]
         return [
             {"text": c, "display": c, "meta": "", "start_position": -len(word)}
             for c in sorted(base_cmds)

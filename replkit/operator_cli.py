@@ -51,6 +51,13 @@ SCOPE_DISABLE_FLAGS = {
     "--force": "allow disabling terminal-lane families (findings/memory)",
 }
 
+ENGAGEMENT_SUBCOMMANDS = {
+    "on": "arm engagement cobweb: on <slug> [<roe_note>]",
+    "off": "disarm engagement cobweb (rows keep their slug)",
+    "status": "show armed engagement slug and DB status",
+    "purge": "close + erase journal/evidence for <slug> (render_findings first)",
+}
+
 
 def _json_or_none(res) -> str:
     return json.dumps(res, indent=2, default=str)

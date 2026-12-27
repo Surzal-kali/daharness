@@ -4,7 +4,7 @@ Context-aware completion tiers:
   1. First word  → REPL commands (run, list, info, …)
   2. After a tool-accepting command → discovered tool IDs (from manifests)
   3. After a tool_id in ``run`` → ``--flag`` names from the tool's schema
-  4. After ``scope`` → gate subcommands, then their ``--flags``
+  4. After ``scope`` / ``engagement`` → subcommands, then ``scope`` ``--flags``
      (tables mirrored from ``replkit.operator_cli``)
 
 Ghost text (grayed inline suggestion) is shown for single prefix-match
@@ -17,6 +17,7 @@ cleanly either way).
 from daharness.models import ToolManifest
 
 from replkit.operator_cli import (
+    ENGAGEMENT_SUBCOMMANDS,
     SCOPE_DISABLE_FLAGS,
     SCOPE_ON_FLAGS,
     SCOPE_SEARCH_FLAGS,
@@ -40,7 +41,8 @@ class ToolReplCompleter(Completer if _PROMPT_TOOLKIT else object):
 
     COMMANDS = [
         "list", "run", "info", "resolve", "search",
-        "sessions", "reindex", "selftest", "replkit", "help", "quit", "exit", "ipython", "scope",
+        "sessions", "reindex", "selftest", "help", "quit", "exit", "ipython",
+        "scope", "engagement",
     ]
     # Commands whose first argument is a tool_id.
     TOOL_COMMANDS = {"run", "info", "resolve"}
@@ -114,6 +116,18 @@ class ToolReplCompleter(Completer if _PROMPT_TOOLKIT else object):
                     yield Completion(flag, start_position=0,
                                      display_meta=flags[flag])
                 return
+            return
+
+        # ── Tier 2.6: ``engagement`` subcommands ──────────────────────────
+        if cmd == "engagement":
+            if len(parts) == 1 or (len(parts) == 2 and not ends_space):
+                word = parts[1].lower() if len(parts) > 1 else ""
+                for sub in sorted(ENGAGEMENT_SUBCOMMANDS):
+                    if sub.startswith(word):
+                        yield Completion(
+                            sub, start_position=-len(word),
+                            display_meta=ENGAGEMENT_SUBCOMMANDS[sub],
+                        )
             return
 
         # ── Tier 3: --flag names after a tool_id in ``run`` ────────────────
