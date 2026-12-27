@@ -1,0 +1,19 @@
+{
+  "skills": {
+    "code-review-and-quality": {
+      "commit": "702dac3bb2282d8c88c003acb15070e21331cd08",
+      "computedHash": "ccb3124b9ab127198bc486f9eee698633dd5edd3e0e02237f64c69e1766c173b",
+      "skillPath": "skills/code-review-and-quality/SKILL.md",
+      "source": "addyosmani/agent-skills",
+      "sourceType": "github"
+    },
+    "open-code-review-delegate": {
+      "commit": "6678704e617c22fdfd339dddf45b8a8d2fe8e99e",
+      "computedHash": "3b33d818e62d8bcb7910fce51ade01f8858c37375df45a0614fd4bc64d4892e4",
+      "skillPath": "skills/open-code-review-delegate/SKILL.md",
+      "source": "alibaba/open-code-review",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
