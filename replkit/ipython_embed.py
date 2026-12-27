@@ -136,13 +136,22 @@ def run_embedded_ipython(manifests: list) -> None:
     shell = InteractiveShellEmbed(
         user_ns=user_ns, header="", colors=_IPYTHON_COLORS,
     )
-    # Merge toolbar/rprompt style overrides into the shell's Pygments style
-    # so the bottom bar and right prompt get their own colours.
+    # Merge toolbar/rprompt prompt_toolkit styles onto pt_app.style so the
+    # bottom bar and right prompt get their own colours.  Do NOT put string
+    # keys in shell.highlighting_style_overrides — IPython passes that dict
+    # to style_from_pygments_dict(), which requires Pygments Token tuples
+    # and raises TypeError lazily on first render.
     try:
-        existing = dict(shell.highlighting_style_overrides)
-        existing.update(_ipython_toolbar_styles())
-        shell.highlighting_style_overrides = existing
-        shell.refresh_style()
+        if shell.pt_app is not None:
+            from prompt_toolkit.styles import Style, merge_styles
+
+            toolbar_style = Style.from_dict(_ipython_toolbar_styles())
+            base_style = shell.pt_app.style
+            shell.pt_app.style = (
+                merge_styles([base_style, toolbar_style])
+                if base_style is not None
+                else toolbar_style
+            )
     except Exception:
         print("[toolbar] style overrides skipped (IPython version may not support this)")
 

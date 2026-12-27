@@ -547,10 +547,13 @@ def _install_toolbar_and_keybindings(shell) -> None:
 
 
 def _ipython_toolbar_styles() -> dict[str, str]:
-    """Return Pygments style overrides for the toolbar/rprompt classes.
+    """Return prompt_toolkit style rules for the toolbar/rprompt classes.
 
-    Merged into ``shell.highlighting_style_overrides`` so the toolbar's
-    ``class:toolbar.*`` and ``class:rprompt.*`` tokens get colours.
+    Merged onto ``shell.pt_app.style`` via ``Style.from_dict`` and
+    ``merge_styles`` so the toolbar's ``class:toolbar.*`` and
+    ``class:rprompt.*`` fragments get colours (not
+    ``shell.highlighting_style_overrides``, which expects Pygments ``Token``
+    tuples).
     """
     return {
         # Toolbar — dark background, muted text
