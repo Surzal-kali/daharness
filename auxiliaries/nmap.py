@@ -31,10 +31,267 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 from pathlib import Path
 from typing import Any
 from constants import framework_tool
 from utils.background_job import launch_job, poll_job, register_verdict_parser
+from utils.cli_options import FlagSpec, ParsedOptions, parse_allowed_flags
+
+
+# --- strict target, option & NSE allowlist (CWE-20 / scope-inversion fix) ----
+
+_PORT_SPEC_RE = re.compile(
+    r"^(?:-|(?:[TUS]:)?\d{1,5}(?:-\d{1,5})?(?:,(?:[TUS]:)?\d{1,5}(?:-\d{1,5})?)*)$",
+    re.IGNORECASE,
+)
+_TIME_RE = re.compile(r"^\d+(?:\.\d+)?(?:ms|s|m|h)?$", re.IGNORECASE)
+_IFACE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,14}$")
+_HOST_LIST_RE = re.compile(r"^[A-Za-z0-9.,:/\[\]_-]{1,512}$")
+_HEX_RE = re.compile(r"^(?:0x)?[0-9a-fA-F]{1,512}$")
+_SCRIPT_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+\*?$")
+_SCRIPT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_NSE_CATEGORIES = frozenset({
+    "auth", "broadcast", "brute", "default", "discovery", "dos", "exploit",
+    "external", "fuzzer", "intrusive", "malware", "safe", "version", "vuln",
+})
+_NMAP_SCRIPTS_LIMIT_MAX = 200
+_ATTACHED_FLAG_RE = re.compile(r"^(-(?:p|PS|PA|PU|PY|PO|T|g|e))(.+)$")
+
+
+def _validate_port_spec_err(value: str) -> str | None:
+    if value == "-":
+        return None
+    if not _PORT_SPEC_RE.fullmatch(value):
+        return f"invalid port spec: {value!r}"
+    for part in value.split(","):
+        cleaned = re.sub(r"^[TUS]:", "", part, flags=re.IGNORECASE)
+        if "-" in cleaned:
+            lo_s, hi_s = cleaned.split("-", 1)
+            lo, hi = int(lo_s), int(hi_s)
+        else:
+            lo = hi = int(cleaned)
+        if lo < 0 or hi > 65535 or lo > hi:
+            return f"port out of bounds (0-65535): {part!r}"
+    return None
+
+
+def _validate_script_spec_err(value: str) -> str | None:
+    if "/" in value or "\\" in value or ".." in value:
+        return "local script paths/directories are forbidden; use installed names from nmap_scripts"
+    parts = [p.strip() for p in value.split(",") if p.strip()]
+    if not parts:
+        return "expected at least one script name or NSE category"
+    scripts_dir = _find_scripts_dir()
+    for part in parts:
+        if part == "*":
+            continue
+        if not _SCRIPT_TOKEN_RE.fullmatch(part):
+            return f"invalid NSE script token: {part!r}"
+        if part.endswith("*"):
+            continue
+        if part.lower() in _NSE_CATEGORIES:
+            continue
+        if scripts_dir is not None and not (scripts_dir / f"{part}.nse").is_file():
+            return f"NSE script not installed: {part!r} (check nmap_scripts)"
+    return None
+
+
+def _validate_script_args_err(value: str) -> str | None:
+    if "\x00" in value or "\r" in value or "\n" in value:
+        return "script args must not contain control characters"
+    return None
+
+
+def _validate_dns_servers_err(value: str) -> str | None:
+    import ipaddress
+
+    parts = [p.strip() for p in value.split(",") if p.strip()]
+    if not parts:
+        return "expected at least one DNS server IP"
+    for p in parts:
+        try:
+            ipaddress.ip_address(p)
+        except ValueError:
+            return f"invalid DNS server IP: {p!r}"
+    return None
+
+
+def _normalize_nmap_options(options: str) -> str:
+    """Split common attached nmap short flags (``-p445``, ``-T4``, ``-vv``,
+    ``-PS80,443``) into separate tokens before strict allowlist parsing."""
+    if not options or not options.strip():
+        return ""
+    if "\x00" in options:
+        raise ValueError("nmap options must not contain NUL bytes")
+    try:
+        tokens = shlex.split(options)
+    except ValueError as exc:
+        raise ValueError(f"malformed nmap options string: {exc}") from exc
+
+    out: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "-p" and i + 1 < len(tokens) and tokens[i + 1] == "-":
+            out.extend(["-p", "1-65535"])
+            i += 2
+            continue
+        if tok == "--":
+            out.append(tok)
+            i += 1
+            continue
+        if tok == "-p-":
+            out.extend(["-p", "1-65535"])
+            i += 1
+            continue
+        if re.fullmatch(r"-v+", tok):
+            out.extend(["-v"] * len(tok[1:]))
+            i += 1
+            continue
+        if re.fullmatch(r"-d+", tok):
+            out.extend(["-d"] * len(tok[1:]))
+            i += 1
+            continue
+        m = _ATTACHED_FLAG_RE.fullmatch(tok)
+        if m and not tok.startswith("--") and not tok.startswith(("-Pn", "-PE", "-PP", "-PM")):
+            out.append(m.group(1))
+            out.append(m.group(2))
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return shlex.join(out)
+
+
+_NMAP_ALLOWED_FLAGS: dict[str, FlagSpec] = {
+    # Host discovery
+    "-Pn": FlagSpec(kind="bool"),
+    "-sn": FlagSpec(kind="bool"),
+    "-sL": FlagSpec(kind="bool"),
+    "-PE": FlagSpec(kind="bool"),
+    "-PP": FlagSpec(kind="bool"),
+    "-PM": FlagSpec(kind="bool"),
+    "-PS": FlagSpec(kind="str", validator=_validate_port_spec_err),
+    "-PA": FlagSpec(kind="str", validator=_validate_port_spec_err),
+    "-PU": FlagSpec(kind="str", validator=_validate_port_spec_err),
+    "-PY": FlagSpec(kind="str", validator=_validate_port_spec_err),
+    "-PO": FlagSpec(kind="regex", pattern=re.compile(r"^\d{1,3}(?:,\d{1,3})*$")),
+    "-n": FlagSpec(kind="bool"),
+    "-R": FlagSpec(kind="bool"),
+    "--dns-servers": FlagSpec(kind="str", validator=_validate_dns_servers_err),
+    "--system-dns": FlagSpec(kind="bool"),
+    "--traceroute": FlagSpec(kind="bool"),
+    "--exclude": FlagSpec(kind="regex", pattern=_HOST_LIST_RE),
+    # Scan techniques (no -sI idle zombie or -b FTP bounce)
+    "-sS": FlagSpec(kind="bool"),
+    "-sT": FlagSpec(kind="bool"),
+    "-sA": FlagSpec(kind="bool"),
+    "-sW": FlagSpec(kind="bool"),
+    "-sM": FlagSpec(kind="bool"),
+    "-sU": FlagSpec(kind="bool"),
+    "-sN": FlagSpec(kind="bool"),
+    "-sF": FlagSpec(kind="bool"),
+    "-sX": FlagSpec(kind="bool"),
+    "-sY": FlagSpec(kind="bool"),
+    "-sZ": FlagSpec(kind="bool"),
+    "-sO": FlagSpec(kind="bool"),
+    "--scanflags": FlagSpec(kind="regex", pattern=re.compile(r"^[A-Za-z0-9]{1,32}$")),
+    # Ports
+    "-p": FlagSpec(kind="str", allow_leading_dash=True, validator=_validate_port_spec_err),
+    "--exclude-ports": FlagSpec(kind="str", validator=_validate_port_spec_err),
+    "-F": FlagSpec(kind="bool"),
+    "-r": FlagSpec(kind="bool"),
+    "--top-ports": FlagSpec(kind="int", min_value=1, max_value=65535),
+    "--port-ratio": FlagSpec(kind="float", min_value=0.0, max_value=1.0),
+    # Service / OS / version
+    "-sV": FlagSpec(kind="bool"),
+    "--version-intensity": FlagSpec(kind="int", min_value=0, max_value=9),
+    "--version-light": FlagSpec(kind="bool"),
+    "--version-all": FlagSpec(kind="bool"),
+    "--version-trace": FlagSpec(kind="bool"),
+    "-O": FlagSpec(kind="bool"),
+    "--osscan-limit": FlagSpec(kind="bool"),
+    "--osscan-guess": FlagSpec(kind="bool"),
+    "-A": FlagSpec(kind="bool"),
+    "-6": FlagSpec(kind="bool"),
+    # NSE scripts (validated against installed scripts & NSE categories)
+    "-sC": FlagSpec(kind="bool"),
+    "--script": FlagSpec(kind="str", validator=_validate_script_spec_err),
+    "--script-args": FlagSpec(kind="str", allow_leading_dash=True, validator=_validate_script_args_err),
+    "--script-trace": FlagSpec(kind="bool"),
+    # Timing & performance
+    "-T": FlagSpec(kind="int", min_value=0, max_value=5),
+    "--min-hostgroup": FlagSpec(kind="int", min_value=1, max_value=65535),
+    "--max-hostgroup": FlagSpec(kind="int", min_value=1, max_value=65535),
+    "--min-parallelism": FlagSpec(kind="int", min_value=1, max_value=65535),
+    "--max-parallelism": FlagSpec(kind="int", min_value=1, max_value=65535),
+    "--min-rtt-timeout": FlagSpec(kind="regex", pattern=_TIME_RE),
+    "--max-rtt-timeout": FlagSpec(kind="regex", pattern=_TIME_RE),
+    "--initial-rtt-timeout": FlagSpec(kind="regex", pattern=_TIME_RE),
+    "--max-retries": FlagSpec(kind="int", min_value=0, max_value=20),
+    "--host-timeout": FlagSpec(kind="regex", pattern=_TIME_RE),
+    "--scan-delay": FlagSpec(kind="regex", pattern=_TIME_RE),
+    "--max-scan-delay": FlagSpec(kind="regex", pattern=_TIME_RE),
+    "--min-rate": FlagSpec(kind="float", min_value=0.1, max_value=1_000_000),
+    "--max-rate": FlagSpec(kind="float", min_value=0.1, max_value=1_000_000),
+    # Safe interface / packet tuning (no -D decoys, -S spoof, --proxies)
+    "-f": FlagSpec(kind="bool"),
+    "--mtu": FlagSpec(kind="int", min_value=8, max_value=65528),
+    "-e": FlagSpec(kind="regex", pattern=_IFACE_RE),
+    "-g": FlagSpec(kind="int", min_value=1, max_value=65535),
+    "--source-port": FlagSpec(kind="int", min_value=1, max_value=65535),
+    "--data": FlagSpec(kind="regex", pattern=_HEX_RE),
+    "--data-string": FlagSpec(kind="str"),
+    "--data-length": FlagSpec(kind="int", min_value=0, max_value=65500),
+    "--ttl": FlagSpec(kind="int", min_value=1, max_value=255),
+    "--badsum": FlagSpec(kind="bool"),
+    # Output verbosity & safe misc
+    "-v": FlagSpec(kind="bool", repeatable=True),
+    "-d": FlagSpec(kind="bool", repeatable=True),
+    "--reason": FlagSpec(kind="bool"),
+    "--open": FlagSpec(kind="bool"),
+    "--packet-trace": FlagSpec(kind="bool"),
+    "--noninteractive": FlagSpec(kind="bool"),
+    "--send-eth": FlagSpec(kind="bool"),
+    "--send-ip": FlagSpec(kind="bool"),
+    "--privileged": FlagSpec(kind="bool"),
+    "--unprivileged": FlagSpec(kind="bool"),
+}
+
+_NMAP_REJECTED_REASONS: dict[str, str] = {
+    "-iL": "target input files bypass scope gating",
+    "-iR": "random internet target selection bypasses scope gating",
+    "--excludefile": "arbitrary local file read is forbidden; use --exclude",
+    "-sI": "idle zombie scan routes probes through a third-party host",
+    "-b": "FTP bounce scan relays traffic through a third-party host",
+    "-D": "decoy scanning spoofs third-party source addresses",
+    "-S": "source IP spoofing is forbidden via options",
+    "--proxies": "proxy relay bypasses direct network scope controls",
+    "--script-args-file": "arbitrary local file read is forbidden; use --script-args",
+    "--script-updatedb": "mutating the system NSE database is forbidden",
+    "-oN": "arbitrary output file write is forbidden",
+    "-oX": "arbitrary output file write is forbidden",
+    "-oS": "arbitrary output file write is forbidden",
+    "-oG": "arbitrary output file write is forbidden",
+    "-oA": "arbitrary output file write is forbidden",
+    "--append-output": "arbitrary output file write is forbidden",
+    "--resume": "arbitrary file read is forbidden",
+    "--stylesheet": "arbitrary stylesheet path/URL is forbidden",
+    "--datadir": "arbitrary data directory override is forbidden",
+}
+
+
+def _validate_nmap_options(options: str) -> ParsedOptions:
+    """Normalize common attached nmap short flags and validate strictly."""
+    normalized = _normalize_nmap_options(options or "")
+    return parse_allowed_flags(
+        normalized,
+        _NMAP_ALLOWED_FLAGS,
+        style="gnu",
+        rejected_reasons=_NMAP_REJECTED_REASONS,
+        tool_name="nmap",
+    )
 
 
 def _parse_nmap_verdict(log_text: str) -> dict[str, Any]:
@@ -83,8 +340,21 @@ def _nmap_target_argv(target: str) -> list[str]:
     """
     import shlex
 
+    if not isinstance(target, str):
+        raise ValueError(f"target must be a string, got {type(target).__name__}")
+    if "\x00" in target or "\r" in target or "\n" in target:
+        raise ValueError("target must not contain control characters")
+    try:
+        chunks = shlex.split(target)
+    except ValueError as exc:
+        raise ValueError(f"malformed target string: {exc}") from exc
+    if not chunks:
+        raise ValueError("target is required (host, IP, range, or CIDR)")
+
     argv: list[str] = []
-    for chunk in shlex.split(target):
+    for chunk in chunks:
+        if chunk.startswith("-"):
+            raise ValueError(f"target token must not start with '-': {chunk!r}")
         parts = chunk.split(",")
         if len(parts) > 1 and all(
             re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", p) for p in parts
@@ -131,14 +401,17 @@ def run_nmap(
     Args:
         target: The target host or IP address (or CIDR range).
         options: Additional nmap command-line options as a single string
-            (e.g. ``"-p- -sV"``).  Quoted sub-phrases are preserved by
-            shlex.  ``-Pn`` is included by default.  NSE scripts run via
-            ``--script`` (e.g. ``"-p445 --script smb-enum-shares"``,
-            ``"--script ldap-search --script-args searchFilter='...'"``);
-            verify the installed script name with ``nmap_scripts`` first
-            so nmap never refuses an unloadable name.
+            (e.g. ``"-p- -sV"``).  Validated against a closed allowlist; target
+            indirection (``-iL``, ``-iR``), output/file-IO flags (``-o*``,
+            ``--resume``, ``--datadir``, ``--script-args-file``), relays/spoofs
+            (``-sI``, ``-b``, ``-D``, ``-S``, ``--proxies``), and local script
+            paths are rejected fail-closed.  ``-Pn`` is included by default.
+            NSE scripts run via ``--script`` (validated against installed
+            scripts and NSE categories); check ``nmap_scripts`` first.
     """
-    import shlex
+    # Fail-fast target + option validation BEFORE scope gating or launch.
+    target_argv = _nmap_target_argv(target)
+    parsed_opts = _validate_nmap_options(options)
 
     # Scope gate (operator-armed from the Tool REPL; no-op in lab mode).
     from utils.scope_gate import check_scan, ScopeGateError
@@ -148,11 +421,11 @@ def run_nmap(
 
     # -Pn by default: hosts that drop ping probes would otherwise report
     # "Host seems down" even when their ports are reachable.
-    opt_list = shlex.split(options) if options else []
-    if "-Pn" not in opt_list and "-Pn" not in options:
+    opt_list = list(parsed_opts.argv)
+    if not parsed_opts.has("-Pn"):
         opt_list = ["-Pn", *opt_list]
 
-    command = ["nmap", *opt_list, *_nmap_target_argv(target)]
+    command = ["nmap", *opt_list, *target_argv]
 
     # launch_job(target=...) routes through the fleet scheduler: a duplicate
     # (same canonical unit already running) returns the running job's id to
@@ -437,6 +710,10 @@ def nmap_scripts(
     for p in sorted(scripts_dir.glob("*.nse")):
         installed.append(_load_script(p))
 
+    if any(ch in query for ch in ("\x00", "\r", "\n")) or any(
+        ch in category for ch in ("\x00", "\r", "\n")
+    ):
+        raise ValueError("query and category must not contain control characters")
     ql = query.strip().lower()
     cl = category.strip().lower()
     matched = installed
@@ -453,7 +730,7 @@ def nmap_scripts(
                 continue
             matched.append(s)
 
-    matched = matched[: max(1, int(limit))]
+    matched = matched[: max(1, min(int(limit), _NMAP_SCRIPTS_LIMIT_MAX))]
 
     # Optional: pull real descriptions from nmap itself (one subprocess per
     # batch, not per script — nmap --script-help takes a comma list).

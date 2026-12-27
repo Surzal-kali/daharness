@@ -43,9 +43,10 @@ amass v5 output model (v5.1+):
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
-import shlex
+import re
 import socket
 import subprocess
 import threading
@@ -56,6 +57,8 @@ from typing import Any
 
 from constants import framework_tool, resolve_workspace_root
 from utils.background_job import launch_job, poll_job
+from utils.cli_options import FlagSpec, ParsedOptions, parse_allowed_flags
+from utils.wordlists import resolve_wordlist
 
 # --- bounded DNS resolver for the alive-check sweep -------------------------
 #
@@ -76,54 +79,110 @@ try:
 except Exception:  # pragma: no cover - dnspython is a declared dep, defensive
     _DNS_AVAILABLE = False
 
-# --- flag allowlist ----------------------------------------------------------
+# --- strict input & flag allowlist (CWE-20 / scope-inversion fix) -----------
 
-# Boolean flags (no value consumed).  These are safe to let the model toggle.
-_BOOL_FLAGS = {
-    "-active",       # zone transfers + certificate name grabs
-    "-brute",        # DNS brute forcing
-    "-alts",         # alteration/permutation generation
-    "-norecursive",  # disable recursive brute forcing
-    "-rigid",        # disable scope expansion
-    "-nocolor",      # disable ANSI codes (always added by wrapper)
-    "-demo",         # censor output for demos
-    "-passive",      # deprecated in v5 (passive is default) but harmless
-    "-silent",       # disable all output during execution
-    "-v",            # verbose status / debug / troubleshooting info
+_DOMAIN_RE = re.compile(
+    r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$"
+)
+_SCOPE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_SOURCE_LIST_RE = re.compile(r"^[A-Za-z0-9_,-]{1,256}$")
+_BL_RE = re.compile(r"^[A-Za-z0-9.,*-]{1,512}$")
+_MASK_RE = re.compile(r"^[?a-zA-Z0-9._-]{1,128}$")
+_IFACE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,14}$")
+_PORT_RANGE_RE = re.compile(r"^(\d{1,5})(?:-(\d{1,5}))?$")
+
+
+def _validate_resolver_ips(value: str) -> str | None:
+    parts = [p.strip() for p in value.split(",") if p.strip()]
+    if not parts:
+        return "expected at least one resolver IP"
+    for p in parts:
+        try:
+            ipaddress.ip_address(p)
+        except ValueError:
+            return f"invalid resolver IP: {p!r}"
+    return None
+
+
+def _validate_ports(value: str) -> str | None:
+    parts = [p.strip() for p in value.split(",") if p.strip()]
+    if not parts:
+        return "expected at least one port"
+    for p in parts:
+        m = _PORT_RANGE_RE.fullmatch(p)
+        if not m:
+            return f"invalid port token: {p!r}"
+        lo = int(m.group(1))
+        hi = int(m.group(2)) if m.group(2) is not None else lo
+        if lo < 1 or hi > 65535 or lo > hi:
+            return f"port out of bounds (1-65535): {p!r}"
+    return None
+
+
+def _validate_wordlist_opt(value: str) -> str | None:
+    resolved = resolve_wordlist(value)
+    if not resolved:
+        return f"wordlist path does not exist: {value!r}"
+    return None
+
+
+def _validate_scope_id(value: str | None, label: str) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    if not _SCOPE_ID_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"invalid {label}: {value!r} (expected alphanumeric, '_', or '-')"
+        )
+    return cleaned
+
+
+_AMASS_ALLOWED_FLAGS: dict[str, FlagSpec] = {
+    # Boolean flags
+    "-active": FlagSpec(kind="bool"),
+    "-brute": FlagSpec(kind="bool"),
+    "-alts": FlagSpec(kind="bool"),
+    "-norecursive": FlagSpec(kind="bool"),
+    "-rigid": FlagSpec(kind="bool"),
+    "-nocolor": FlagSpec(kind="bool"),
+    "-demo": FlagSpec(kind="bool"),
+    "-passive": FlagSpec(kind="bool"),
+    "-silent": FlagSpec(kind="bool"),
+    "-v": FlagSpec(kind="bool"),
+    # Value flags (safe subset; no config/log/output/domain-file overrides)
+    "-w": FlagSpec(kind="str", validator=_validate_wordlist_opt),
+    "-aw": FlagSpec(kind="str", validator=_validate_wordlist_opt),
+    "-r": FlagSpec(kind="str", repeatable=True, validator=_validate_resolver_ips),
+    "-tr": FlagSpec(kind="str", repeatable=True, validator=_validate_resolver_ips),
+    "-timeout": FlagSpec(kind="int", min_value=1, max_value=1440),
+    "-max-depth": FlagSpec(kind="int", min_value=0, max_value=10),
+    "-min-for-recursive": FlagSpec(kind="int", min_value=1, max_value=10),
+    "-include": FlagSpec(kind="regex", pattern=_SOURCE_LIST_RE),
+    "-exclude": FlagSpec(kind="regex", pattern=_SOURCE_LIST_RE),
+    "-p": FlagSpec(kind="str", validator=_validate_ports),
+    "-bl": FlagSpec(kind="regex", pattern=_BL_RE),
+    "-awm": FlagSpec(kind="regex", pattern=_MASK_RE),
+    "-wm": FlagSpec(kind="regex", pattern=_MASK_RE),
+    "-iface": FlagSpec(kind="regex", pattern=_IFACE_RE),
 }
 
-# Flags that consume the next argv element as a value.
-_VALUE_FLAGS = {
-    "-w",                # wordlist path for brute forcing
-    "-aw",               # wordlist path for alterations
-    "-r",                # DNS resolver IPs
-    "-rf",               # DNS resolver file
-    "-timeout",          # minutes (amass uses minutes, not seconds)
-    "-max-depth",        # max subdomain label depth for brute forcing
-    "-min-for-recursive",  # labels before recursive brute forcing
-    "-include",          # data source names to include
-    "-exclude",          # data source names to exclude
-    "-p",                # ports (comma-separated)
-    "-bl",               # blacklisted subdomain names
-    "-blf",              # blacklisted subdomains file
-    "-nf",               # already-known subdomains file
-    "-awm",              # hashcat-style wordlist masks for alterations
-    "-wm",               # hashcat-style wordlist masks for brute forcing
-    "-iface",            # network interface
-    # --- v5-only value flags ---
-    "-config",           # path to YAML configuration file
-    "-oA",               # path prefix for naming all output files
-    "-log",              # path to log file for errors
-    "-df",               # path to file providing root domain names
-    "-d",                # domain names (comma-separated, repeatable)
-    "-tr",               # trusted DNS resolver IPs
-    # NOTE: -dir is managed internally by the wrapper (temp dir for v5
-    # output retrieval).  Not exposed to the model to avoid clobbering.
+_AMASS_REJECTED_REASONS: dict[str, str] = {
+    "-df": "bypasses target scope gating; pass the domain via 'target' instead",
+    "-d": "target domain is managed via the 'target' parameter (scope-gated)",
+    "-dir": "managed internally by the wrapper (default home DB)",
+    "-oA": "output file prefix is managed internally by the wrapper",
+    "-log": "arbitrary log file write is forbidden via options",
+    "-config": "config files can override domains, resolvers, data sources, and output paths",
+    "-rf": "arbitrary resolver file read is forbidden; pass IPs via -r/-tr",
+    "-blf": "arbitrary blacklist file read is forbidden; pass names via -bl",
+    "-nf": "arbitrary known-subdomains file read is forbidden",
 }
 
 
 def _check_amass_scope(target: str) -> str:
-    """Validate ``target`` against the operator-armed scope gate (fail-closed)."""
+    """Validate ``target`` shape and check against the operator-armed scope gate."""
     from utils.scope_gate import ScopeGateError, check_scan
 
     cleaned = (target or "").strip()
@@ -131,40 +190,65 @@ def _check_amass_scope(target: str) -> str:
         raise ScopeGateError(
             "scope gate: empty target; pass an explicit in-scope domain."
         )
+    if "\x00" in cleaned or "\r" in cleaned or "\n" in cleaned or cleaned.startswith("-"):
+        raise ValueError(f"invalid amass target domain: {target!r}")
+    domain_check = cleaned.rstrip(".")
+    if not _DOMAIN_RE.fullmatch(domain_check):
+        raise ValueError(
+            f"invalid amass target domain: {target!r} (expected bare FQDN like example.com)"
+        )
     ok, reason = check_scan(cleaned)
     if not ok:
         raise ScopeGateError(f"scope gate: {reason}")
     return cleaned
 
 
-def _validate_options(options: str) -> list[str]:
-    """Parse and validate an options string against the flag allowlist.
+def _validate_options(options: str) -> ParsedOptions:
+    """Parse and validate an options string against the closed flag allowlist.
 
-    Returns a clean argv list.  Raises ValueError on disallowed flags.
+    Returns a :class:`ParsedOptions`.  Raises ``ValueError`` on disallowed or
+    malformed flags (Go flag syntax normalized, including ``-flag=value``).
     """
-    if not options or not options.strip():
-        return []
-    tokens = shlex.split(options)
-    clean: list[str] = []
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok in _BOOL_FLAGS:
-            clean.append(tok)
-            i += 1
-        elif tok in _VALUE_FLAGS:
-            clean.append(tok)
-            if i + 1 < len(tokens):
-                clean.append(tokens[i + 1])
-                i += 2
-            else:
-                raise ValueError(f"flag {tok} requires a value")
+    return parse_allowed_flags(
+        options,
+        _AMASS_ALLOWED_FLAGS,
+        style="go",
+        rejected_reasons=_AMASS_REJECTED_REASONS,
+        tool_name="amass",
+    )
+
+
+def _assemble_amass_command(target: str, parsed: ParsedOptions) -> list[str]:
+    """Assemble ``amass enum`` argv from validated ``target`` and ``parsed`` options."""
+    user_flags = list(parsed.argv)
+
+    # -rigid prevents scope expansion into third-party infrastructure
+    # (sendgrid, AWS EC2, etc.) that wastes the enum's time budget on noise.
+    if not parsed.has("-rigid"):
+        user_flags.append("-rigid")
+
+    # Inject trusted DNS resolvers (-tr, 15 QPS each) to raise the
+    # MaxDNSQueries cap unless the caller already passed -tr.
+    _DEFAULT_TRUSTED_RESOLVERS = [
+        "8.8.8.8", "8.8.4.4",          # Google
+        "1.1.1.1", "1.0.0.1",          # Cloudflare
+        "9.9.9.9", "149.112.112.112",  # Quad9
+        "208.67.222.222", "208.67.220.220",  # Cisco OpenDNS
+        "84.200.69.80", "84.200.70.40",      # DNS.WATCH
+        "64.6.64.6", "64.6.65.6",            # Neustar
+        "94.140.14.14", "94.140.15.15",      # AdGuard
+        "76.76.19.19", "76.76.2.0",          # ControlD / Alternate DNS
+    ]
+    if not parsed.has("-tr"):
+        env_resolvers = os.getenv("AMASS_TRUSTED_RESOLVERS", "")
+        if env_resolvers:
+            resolver_list = [r.strip() for r in env_resolvers.split(",") if r.strip()]
         else:
-            raise ValueError(
-                f"disallowed amass flag: {tok!r}. "
-                f"Allowed: {sorted(_BOOL_FLAGS | _VALUE_FLAGS)}"
-            )
-    return clean
+            resolver_list = _DEFAULT_TRUSTED_RESOLVERS
+        for ip in resolver_list:
+            user_flags.extend(["-tr", ip])
+
+    return ["amass", "enum", "-d", target, "-nocolor", *user_flags]
 
 
 # --- amass v5 helpers --------------------------------------------------------
@@ -229,7 +313,7 @@ def _crtsh_fallback(domain: str) -> list[str]:
     sorted list of unique subdomain names (wildcard certs stripped).
     """
     domain = domain.lower().rstrip(".")
-    url = f"https://crt.sh/?q=%25.{domain}&output=json"
+    url = f"https://crt.sh/?q=%25.{urllib.parse.quote(domain, safe='')}&output=json"
     for attempt in range(2):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "amass-wrapper/1.0"})
@@ -406,66 +490,11 @@ def run_amass(target, options="", scope_platform=None, scope_handle=None):
         options: Extra amass flags (validated against an allowlist).
                  Passive by default; add '-active', '-brute', '-alts' as needed.
     """
+    scope_platform = _validate_scope_id(scope_platform, "scope_platform")
+    scope_handle = _validate_scope_id(scope_handle, "scope_handle")
     target = _check_amass_scope(target)
-    validated = _validate_options(options)
-    if "-df" in validated:
-        raise ValueError(
-            "disallowed amass flag: '-df' bypasses target scope gating; "
-            "pass the target domain via the 'target' argument instead."
-        )
-
-    # Filter out -dir/-d/-oA from user options — -d and -oA are managed
-    # internally; -dir is intentionally NOT used (we rely on amass's default
-    # home DB so results persist across runs and survive process kills).
-    user_flags = []
-    skip_next = False
-    for tok in validated:
-        if skip_next:
-            skip_next = False
-            continue
-        if tok in ("-dir", "-d", "-oA"):
-            skip_next = True
-            continue
-        user_flags.append(tok)
-
-    # -rigid prevents scope expansion into third-party infrastructure
-    # (sendgrid, AWS EC2, etc.) that wastes the enum's time budget on noise.
-    if "-rigid" not in user_flags:
-        user_flags.append("-rigid")
-
-    # Inject trusted DNS resolvers (-tr, 15 QPS each) to raise the
-    # MaxDNSQueries cap.  amass's default 17 baseline resolvers give ~255
-    # QPS; adding more trusted resolvers multiplies throughput linearly.
-    # Skip injection if the caller already passed -tr or -rf (don't clobber
-    # their explicit choice).  Override the list via AMASS_TRUSTED_RESOLVERS
-    # env var (comma-separated IPs); set to empty string to disable injection.
-    _DEFAULT_TRUSTED_RESOLVERS = [
-        "8.8.8.8", "8.8.4.4",          # Google
-        "1.1.1.1", "1.0.0.1",          # Cloudflare
-        "9.9.9.9", "149.112.112.112",  # Quad9
-        "208.67.222.222", "208.67.220.220",  # Cisco OpenDNS
-        "84.200.69.80", "84.200.70.40",      # DNS.WATCH
-        "64.6.64.6", "64.6.65.6",            # Neustar
-        "94.140.14.14", "94.140.15.15",      # AdGuard
-        "76.76.19.19", "76.76.2.0",          # ControlD / Alternate DNS
-    ]
-    has_tr = any(tok == "-tr" for tok in user_flags)
-    has_rf = any(tok == "-rf" for tok in user_flags)
-    env_resolvers = os.getenv("AMASS_TRUSTED_RESOLVERS", "")
-    if not has_tr and not has_rf:
-        if env_resolvers:
-            resolver_list = [r.strip() for r in env_resolvers.split(",") if r.strip()]
-        else:
-            resolver_list = _DEFAULT_TRUSTED_RESOLVERS
-        for ip in resolver_list:
-            user_flags.extend(["-tr", ip])
-
-    command = [
-        "amass", "enum",
-        "-d", target,
-        "-nocolor",
-        *user_flags,
-    ]
+    parsed_opts = _validate_options(options)
+    command = _assemble_amass_command(target, parsed_opts)
 
     # Use the full dispatch timeout (minus headroom) by default.  The old
     # min(600, ...) cap killed every enum at 10 minutes — before amass v5
@@ -627,11 +656,15 @@ def _load_scope(platform: str | None = None, handle: str | None = None) -> tuple
     out-of-scope assets written by program_scope._write_scope_file).
     Lines starting with # are comments.
     """
+    root = resolve_workspace_root().resolve()
     if platform and handle:
-        scope_file = (resolve_workspace_root()
-                      / f"{platform}_{handle}.scope")
+        platform = _validate_scope_id(platform, "scope_platform")
+        handle = _validate_scope_id(handle, "scope_handle")
+        scope_file = (root / f"{platform}_{handle}.scope").resolve()
+        if not scope_file.is_relative_to(root):
+            raise ValueError("scope file path escapes workspace root")
     else:
-        scope_file = resolve_workspace_root() / ".scope"
+        scope_file = root / ".scope"
     if not scope_file.is_file():
         return None
     in_patterns: list[str] = []
@@ -838,66 +871,11 @@ def subdomain_enum(target, options="", scope_platform=None, scope_handle=None):
             to run unfiltered (results flagged with a warning); a scan
             never silently inherits another company's scope.
     """
+    scope_platform = _validate_scope_id(scope_platform, "scope_platform")
+    scope_handle = _validate_scope_id(scope_handle, "scope_handle")
     target = _check_amass_scope(target)
-    validated = _validate_options(options)
-    if "-df" in validated:
-        raise ValueError(
-            "disallowed amass flag: '-df' bypasses target scope gating; "
-            "pass the target domain via the 'target' argument instead."
-        )
-
-    # Filter out -dir/-d/-oA from user options — -d and -oA are managed
-    # internally; -dir is intentionally NOT used (we rely on amass's default
-    # home DB so results persist across runs and survive process kills).
-    user_flags = []
-    skip_next = False
-    for tok in validated:
-        if skip_next:
-            skip_next = False
-            continue
-        if tok in ("-dir", "-d", "-oA"):
-            skip_next = True
-            continue
-        user_flags.append(tok)
-
-    # -rigid prevents scope expansion into third-party infrastructure
-    # (sendgrid, AWS EC2, etc.) that wastes the enum's time budget on noise.
-    if "-rigid" not in user_flags:
-        user_flags.append("-rigid")
-
-    # Inject trusted DNS resolvers (-tr, 15 QPS each) to raise the
-    # MaxDNSQueries cap.  amass's default 17 baseline resolvers give ~255
-    # QPS; adding more trusted resolvers multiplies throughput linearly.
-    # Skip injection if the caller already passed -tr or -rf (don't clobber
-    # their explicit choice).  Override the list via AMASS_TRUSTED_RESOLVERS
-    # env var (comma-separated IPs); set to empty string to disable injection.
-    _DEFAULT_TRUSTED_RESOLVERS = [
-        "8.8.8.8", "8.8.4.4",          # Google
-        "1.1.1.1", "1.0.0.1",          # Cloudflare
-        "9.9.9.9", "149.112.112.112",  # Quad9
-        "208.67.222.222", "208.67.220.220",  # Cisco OpenDNS
-        "84.200.69.80", "84.200.70.40",      # DNS.WATCH
-        "64.6.64.6", "64.6.65.6",            # Neustar
-        "94.140.14.14", "94.140.15.15",      # AdGuard
-        "76.76.19.19", "76.76.2.0",          # ControlD / Alternate DNS
-    ]
-    has_tr = any(tok == "-tr" for tok in user_flags)
-    has_rf = any(tok == "-rf" for tok in user_flags)
-    env_resolvers = os.getenv("AMASS_TRUSTED_RESOLVERS", "")
-    if not has_tr and not has_rf:
-        if env_resolvers:
-            resolver_list = [r.strip() for r in env_resolvers.split(",") if r.strip()]
-        else:
-            resolver_list = _DEFAULT_TRUSTED_RESOLVERS
-        for ip in resolver_list:
-            user_flags.extend(["-tr", ip])
-
-    command = [
-        "amass", "enum",
-        "-d", target,
-        "-nocolor",
-        *user_flags,
-    ]
+    parsed_opts = _validate_options(options)
+    command = _assemble_amass_command(target, parsed_opts)
 
     # Use the full dispatch timeout (minus headroom) by default.  The old
     # min(600, ...) cap killed every enum at 10 minutes — before amass v5
