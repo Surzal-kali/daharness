@@ -46,7 +46,7 @@ from replkit.core import (
     run_tool,
 )
 from replkit.envelope import find, grep, keys, pluck, scratch
-from replkit.wrappers import build_tool_aliases, _make_tool_wrapper
+from replkit.wrappers import build_tool_aliases, _make_tool_wrapper, run_sync
 
 # ── Stdlib convenience overlay for the IPython namespace ─────────────────────
 #
@@ -237,26 +237,8 @@ def build_ipython_namespace(
 
     def _sessions():
         """Show Brain-held (shared) vs REPL-local sessions — same as the ``sessions`` REPL command."""
-        # _sessions_command is async; run it in the current loop via ensure_future
-        import asyncio as _a
-        try:
-            loop = _a.get_event_loop()
-        except RuntimeError:
-            loop = _a.new_event_loop()
-            _a.set_event_loop(loop)
-        # If we're inside IPython's autoawait loop, create_task works; otherwise
-        # run_until_complete in a fresh loop.  Using a coroutine wrapper keeps
-        # it simple — the operator types ``sessions()`` (no await).
         from replkit.brain_lane import _sessions_command
-        coro = _sessions_command()
-        if loop.is_running():
-            # IPython's autoawait would normally handle this, but since this is
-            # a sync wrapper, we use run_until_complete on a nested loop.
-            import concurrent.futures
-            with concurrent.futures.ThreadPoolExecutor() as pool:
-                pool.submit(_a.run, coro).result()
-        else:
-            loop.run_until_complete(coro)
+        run_sync(_sessions_command())
     ns["sessions"] = _sessions
 
     def _scope_on(handle: str, platform: str = "h1", strict: bool = True,

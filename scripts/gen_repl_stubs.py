@@ -245,7 +245,7 @@ def generate_pyi(alias_map: dict[str, Any]) -> str:
     for alias in sorted(alias_map):
         m = alias_map[alias]
         sig = _render_signature(m)
-        body.append(f"async def {alias}({sig}) -> Any:")
+        body.append(f"def {alias}({sig}) -> Any:")
         body.append("    \"\"\"")
         for ln in tool_repl._build_docstring(m).splitlines():
             body.append(f"    {ln}" if ln.strip() else "")

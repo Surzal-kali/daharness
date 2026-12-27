@@ -91,20 +91,31 @@ def discover_tools() -> list[ToolManifest]:
 
 # ── Run a tool ───────────────────────────────────────────────────────────────
 
+def _repl_verbose_default() -> bool:
+    return os.getenv("REPL_VERBOSE", "0").lower() in ("1", "true", "yes", "on")
+
+
 async def run_tool(tool_id: str, arguments: dict[str, Any],
                    manifests: list[ToolManifest],
-                   session_id: str | None = None) -> dict[str, Any]:
-    """Run a single tool by ID and return the result dict."""
+                   session_id: str | None = None,
+                   verbose: bool | None = None) -> dict[str, Any]:
+    """Run a single tool by ID and return the result dict.
+
+    The 4-line ``[repl]`` dispatch preamble is off by default for cleaner
+    interactive output; pass ``verbose=True`` or set ``REPL_VERBOSE=1`` to
+    re-enable it when debugging a dispatch.
+    """
     manifest = next((m for m in manifests if m.module_id == tool_id), None)
     if manifest is None:
         return {"error": f"Unknown tool_id: {tool_id}", "status": "Failed"}
 
     executor = _make_executor()
 
-    print(f"  [repl] Running {tool_id}")
-    print(f"  [repl] Transport: {manifest.transport.value}")
-    print(f"  [repl] Args: {json.dumps(arguments, default=str)[:500]}")
-    print(f"  [repl] Implementation: {manifest.implementation_path}")
+    if _repl_verbose_default() if verbose is None else verbose:
+        print(f"  [repl] Running {tool_id}")
+        print(f"  [repl] Transport: {manifest.transport.value}")
+        print(f"  [repl] Args: {json.dumps(arguments, default=str)[:500]}")
+        print(f"  [repl] Implementation: {manifest.implementation_path}")
 
     start = time.monotonic()
     try:

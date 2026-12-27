@@ -105,9 +105,10 @@ Tool REPL commands:
                          selftest -k fleet             → passthrough of pytest args
                          (for live tool capability: run framework_doctor)
   reindex                Re-discover tools
-  ipython                Drop into IPython with tools as named async callables
+  ipython                Drop into IPython with tools as named sync callables
                          (Tab-completion on tool names + params, tool? introspection,
-                         cell-based chaining).  await nmap(target=...), await ffuf(...), etc.
+                         cell-based chaining).  nmap(target=...), ffuf(...), etc.
+                         (Async escape hatch: await tool.aio(...))
                          Stdlib modules pre-imported: json, os, socket, hashlib, base64,
                          re, subprocess, datetime, ipaddress, etc.  sleep(30), b64decode(),
                          sha256(), pp() available as bare names.

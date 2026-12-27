@@ -176,6 +176,7 @@ from replkit.wrappers import (  # noqa: F401
     _build_signature,
     _make_tool_wrapper,
     _schema_type_to_py,
+    run_sync,
 )
 from replkit.ipython_ui import (  # noqa: F401
     _bottom_toolbar,

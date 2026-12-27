@@ -1,10 +1,10 @@
-"""Per-tool ``async def`` wrappers (signature + docstring) for the IPython lane.
+"""Per-tool sync wrappers (with ``.aio`` async escape hatch) for the IPython lane.
 
 The plain ``ipython`` command used to inject a flat ``List[ToolManifest]``
 and a single ``quick_run("dotted.tool.id", **kw)`` helper.  Jedi completions
 never fired because tool ids are *quoted strings*, not Python symbols — the
-completer has nothing to index.  This module builds, per discovered tool, an
-``async def`` wrapper that:
+completer has nothing to index.  This module builds, per discovered tool, a
+callable wrapper that:
 
   • lives in the IPython namespace under a short, ergonomic alias
     (alias derivation lives in :mod:`replkit.aliases` — single source;
@@ -19,9 +19,11 @@ completer has nothing to index.  This module builds, per discovered tool, an
     the safety invariants that the REPL's ``run`` command enforces are
     identical inside IPython.
 
-The wrappers are plain ``async def`` closures; IPython's ``%autoawait
-asyncio`` (the default) lets the operator write ``await nmap(target=...)``
-at the top level, same as the old ``quick_run``.
+Wrappers are **synchronous** and execute on a single process-wide persistent
+daemon asyncio event loop (:func:`run_sync`), so operators call ``nmap(...)``
+directly with no ``await`` while stateful async tools keep all tasks/locks
+pinned to one loop.  For parallel ``asyncio.gather`` chains, each wrapper
+exposes the raw coroutine entrypoint at ``tool.aio(...)``.
 
 ``scripts/gen_repl_stubs.py`` consumes ``_build_signature`` /
 ``_build_docstring`` / ``build_tool_aliases`` from here (via the top-level
@@ -29,7 +31,9 @@ shim) verbatim — "reimplementing signature logic there would guarantee
 drift".
 """
 
+import asyncio
 import inspect
+import threading
 
 from daharness.models import ToolManifest
 
@@ -126,9 +130,74 @@ def _build_docstring(manifest: ToolManifest) -> str:
     return "\n".join(lines)
 
 
+_BG_LOOP: asyncio.AbstractEventLoop | None = None
+_BG_THREAD: threading.Thread | None = None
+_BG_LOCK = threading.Lock()
+
+
+def _get_bg_loop() -> asyncio.AbstractEventLoop:
+    """Return the process-wide persistent background asyncio event loop.
+
+    A single daemon thread hosts one loop for the lifetime of the process so:
+      • sync wrappers never collide with IPython/Jupyter's already-running loop;
+      • async ``@framework_tool`` state (locks, sockets, listener/collaborator
+        tasks) stays pinned to ONE loop across calls instead of dying when a
+        per-call temporary loop closes;
+      • ``KeyboardInterrupt`` cancels cleanly during sync cell execution.
+    """
+    global _BG_LOOP, _BG_THREAD
+    with _BG_LOCK:
+        if (
+            _BG_LOOP is not None
+            and not _BG_LOOP.is_closed()
+            and _BG_THREAD is not None
+            and _BG_THREAD.is_alive()
+        ):
+            return _BG_LOOP
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        def _runner() -> None:
+            asyncio.set_event_loop(loop)
+            loop.call_soon(ready.set)
+            loop.run_forever()
+
+        thread = threading.Thread(
+            target=_runner,
+            name="daharness-repl-loop",
+            daemon=True,
+        )
+        thread.start()
+        ready.wait()
+        _BG_LOOP = loop
+        _BG_THREAD = thread
+        return loop
+
+
+def run_sync(coro):
+    """Run ``coro`` on the persistent background loop and wait for its result.
+
+    Cancels the scheduled future on ``KeyboardInterrupt`` so aborted calls
+    don't keep running silently on the background loop.
+    """
+    loop = _get_bg_loop()
+    if threading.current_thread() is _BG_THREAD:
+        coro.close()
+        raise RuntimeError(
+            "run_sync() cannot be called from the background event loop thread; "
+            "await tool.aio(...) instead."
+        )
+    fut = asyncio.run_coroutine_threadsafe(coro, loop)
+    try:
+        return fut.result()
+    except KeyboardInterrupt:
+        fut.cancel()
+        raise
+
+
 def _make_tool_wrapper(manifest: ToolManifest, manifests_list: list[ToolManifest]):
-    """Create an ``async def`` closure that dispatches a single tool through
-    ``run_tool`` with a real ``Signature`` and ``__doc__``.
+    """Create a sync wrapper (plus ``.aio`` async escape hatch) that dispatches
+    a single tool through ``run_tool`` with a real ``Signature`` and ``__doc__``.
 
     The wrapper accepts ``**kwargs`` at the Python level but advertises its
     signature via ``__signature__`` so IPython/Jedi complete the named
@@ -143,14 +212,20 @@ def _make_tool_wrapper(manifest: ToolManifest, manifests_list: list[ToolManifest
     doc = _build_docstring(manifest)
     alias = curated_alias_name(tool_id)
 
-    async def _wrapper(**kwargs):
+    async def _aio_wrapper(**kwargs):
         return await run_tool(tool_id, kwargs, manifests_list)
 
+    def _wrapper(**kwargs):
+        return run_sync(run_tool(tool_id, kwargs, manifests_list))
+
     # Attach the metadata that makes IPython completions + introspection work
-    _wrapper.__name__ = alias
-    _wrapper.__qualname__ = _wrapper.__name__
-    _wrapper.__doc__ = doc
-    _wrapper.__signature__ = sig
-    # Stash the manifest for tools that want to introspect the wrapper
-    _wrapper.__manifest__ = manifest  # type: ignore[attr-defined]
+    for fn in (_wrapper, _aio_wrapper):
+        fn.__name__ = alias
+        fn.__qualname__ = alias
+        fn.__doc__ = doc
+        fn.__signature__ = sig
+        fn.__manifest__ = manifest  # type: ignore[attr-defined]
+    _aio_wrapper.__name__ = f"{alias}.aio"
+    _aio_wrapper.__qualname__ = f"{alias}.aio"
+    _wrapper.aio = _aio_wrapper  # type: ignore[attr-defined]
     return _wrapper
