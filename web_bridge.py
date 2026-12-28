@@ -1211,6 +1211,47 @@ def create_bridge_router(
             raise HTTPException(status_code=400, detail=result.get("error", "Failed to enable tools."))
         return result
 
+    # ── Operator engagement status & history (read-only) ──────────────────────
+
+    @protected.get("/operator/engagement")
+    async def operator_engagement_status(
+        request: Request,
+        slug: str | None = Query(default=None),
+        all: bool = Query(default=False),
+        limit: int = Query(default=50, ge=1, le=500),
+    ):
+        _require_operator(request)
+        from utils import engagement, journal
+
+        def _snapshot() -> dict[str, Any]:
+            current_state = engagement.current()
+            armed_slug = (
+                str(current_state.get("slug") or "").strip() or None
+                if isinstance(current_state, dict)
+                else None
+            )
+            db = engagement.db_status()
+            requested_slug = slug.strip() if isinstance(slug, str) and slug.strip() else None
+            filter_slug = requested_slug if requested_slug is not None else (None if all else armed_slug)
+            if not db.get("connected"):
+                history: list[dict[str, Any]] = []
+                history_error: str | None = db.get("reason") or "Postgres unavailable."
+            else:
+                history, history_error = journal.recent_entries(
+                    engagement_slug=filter_slug,
+                    limit=limit,
+                )
+            return {
+                "armed": current_state is not None,
+                "current": current_state,
+                "db": db,
+                "filter_slug": filter_slug,
+                "history": history,
+                "history_error": history_error,
+            }
+
+        return await asyncio.to_thread(_snapshot)
+
     # ── Operator console lane: allowlisted CLI verbs + IPython kernel ─────────
 
     def _kernel_mgr():

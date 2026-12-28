@@ -298,3 +298,79 @@ def what_touched(
     header += "y" if len(rows) == 1 else "ies"
     header += f" mentioning {target!r}:" if len(rows) != 1 else f" mentioning {target!r}:"
     return header + "\n" + "\n".join(lines)
+
+
+def recent_entries(
+    engagement_slug: str | None = None,
+    limit: int = 50,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Read-only summary listing of recent ``journal.entries`` rows.
+
+    Omits raw ``args`` so operator history panes stay lean and do not dump
+    full request payloads; ``result_digest`` and ``scratch_ref`` point to the
+    underlying detail. Never raises — returns ``([], reason)`` when Postgres
+    is unavailable or a query fails.
+    """
+    conn = engagement.connect()
+    if conn is None:
+        return [], (
+            engagement._DB.get("last_error")
+            or "Journal lane unavailable (Postgres down)."
+        )
+    capped = max(1, min(int(limit), 500))
+    sql = (
+        "SELECT entry_id, ts, engagement, lane, tool_id, status, "
+        "       duration_s, scratch_ref, result_digest, agent_id, "
+        "       scope_verdict "
+        "FROM journal.entries"
+    )
+    params: list[Any] = []
+    if engagement_slug:
+        sql += " WHERE engagement = %s"
+        params.append(engagement_slug)
+    sql += " ORDER BY ts DESC LIMIT %s"
+    params.append(capped)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+    except Exception as exc:
+        logger.debug("[journal] recent_entries failed: %s", exc)
+        try:
+            conn.rollback()
+        except Exception:
+            logging.getLogger(__name__).debug(
+                "swallowed exception in recent_entries", exc_info=True
+            )
+        return [], f"Journal query failed: {exc}"
+
+    entries: list[dict[str, Any]] = []
+    for (
+        entry_id,
+        ts,
+        eng,
+        lane,
+        tool_id,
+        status,
+        duration_s,
+        scratch_ref,
+        digest,
+        agent_id,
+        scope_verdict,
+    ) in rows:
+        entries.append(
+            {
+                "entry_id": int(entry_id),
+                "ts": ts.isoformat() if ts is not None and hasattr(ts, "isoformat") else (str(ts) if ts else None),
+                "engagement": eng,
+                "lane": lane,
+                "tool_id": tool_id,
+                "status": status,
+                "duration_s": float(duration_s) if duration_s is not None else None,
+                "scratch_ref": scratch_ref,
+                "result_digest": digest,
+                "agent_id": agent_id,
+                "scope_verdict": scope_verdict,
+            }
+        )
+    return entries, None

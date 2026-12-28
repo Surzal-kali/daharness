@@ -637,3 +637,119 @@ async def test_web_bridge_login_gate_and_operator_cookie_flow(tmp_path, monkeypa
         auth_store.close()
         chat_store.close()
 
+
+async def test_operator_engagement_read_only_endpoint(tmp_path, monkeypatch):
+    from utils import engagement, journal
+
+    chat_store = ChatSessionStore(tmp_path / "chat_sessions.db")
+    memory = MemoryService(str(tmp_path / "vectors.db"))
+    MemoryService.reset_forget_strikes()
+
+    app = FastAPI()
+    app.include_router(
+        create_bridge_router(
+            lambda: memory,
+            lambda: chat_store,
+            embed_fn=_fake_embed,
+            operator_api_key="op-secret",
+        )
+    )
+
+    sample_state = {"slug": "blue.htb", "roe_note": "lab only", "armed_at": 1700000000.0}
+    seen_calls: list[tuple[str | None, int]] = []
+
+    monkeypatch.setattr(engagement, "current", lambda: sample_state)
+    monkeypatch.setattr(
+        engagement,
+        "db_status",
+        lambda: {
+            "connected": True,
+            "role": "gateway_lane",
+            "server": "PostgreSQL 16",
+            "backoff_window_s": 300.0,
+            "spooled_rows": 0,
+            "armed_engagement": "blue.htb",
+            "reason": None,
+        },
+    )
+
+    def _fake_recent(engagement_slug: str | None = None, limit: int = 50):
+        seen_calls.append((engagement_slug, limit))
+        return (
+            [
+                {
+                    "entry_id": 7,
+                    "ts": "2026-12-27T22:00:00+00:00",
+                    "engagement": engagement_slug or "blue.htb",
+                    "lane": "gateway_lane",
+                    "tool_id": "auxiliaries.framework_status.framework_doctor",
+                    "status": "ok",
+                    "duration_s": 0.4,
+                    "scratch_ref": None,
+                    "result_digest": "ok",
+                    "agent_id": "pi",
+                    "scope_verdict": "unarmed",
+                }
+            ],
+            None,
+        )
+
+    monkeypatch.setattr(journal, "recent_entries", _fake_recent)
+
+    op_hdr = {"X-Operator-Key": "op-secret"}
+    try:
+        # Missing operator key -> 403.
+        r_unauth = await _req(app, "GET", "/operator/engagement")
+        assert r_unauth.status_code == 403
+
+        # Default filters to the armed engagement slug.
+        r_default = await _req(app, "GET", "/operator/engagement", headers=op_hdr)
+        assert r_default.status_code == 200
+        body = r_default.json()
+        assert body["armed"] is True
+        assert body["current"] == sample_state
+        assert body["filter_slug"] == "blue.htb"
+        assert body["history_error"] is None
+        assert len(body["history"]) == 1
+        assert body["history"][0]["entry_id"] == 7
+        assert "args" not in body["history"][0]
+
+        # Explicit slug override and all=true.
+        r_slug = await _req(
+            app, "GET", "/operator/engagement?slug=other.htb&limit=10", headers=op_hdr
+        )
+        assert r_slug.status_code == 200
+        assert r_slug.json()["filter_slug"] == "other.htb"
+
+        r_all = await _req(
+            app, "GET", "/operator/engagement?all=true&limit=25", headers=op_hdr
+        )
+        assert r_all.status_code == 200
+        assert r_all.json()["filter_slug"] is None
+        assert seen_calls == [("blue.htb", 50), ("other.htb", 10), (None, 25)]
+
+        # Degrades honestly when Postgres is down (HTTP 200, empty history + reason).
+        monkeypatch.setattr(
+            engagement,
+            "db_status",
+            lambda: {
+                "connected": False,
+                "role": "gateway_lane",
+                "server": None,
+                "backoff_window_s": 300.0,
+                "spooled_rows": 3,
+                "armed_engagement": "blue.htb",
+                "reason": "connection refused",
+            },
+        )
+        r_down = await _req(app, "GET", "/operator/engagement", headers=op_hdr)
+        assert r_down.status_code == 200
+        down_body = r_down.json()
+        assert down_body["history"] == []
+        assert down_body["history_error"] == "connection refused"
+        assert len(seen_calls) == 3  # skipped recent_entries when disconnected
+    finally:
+        MemoryService.reset_forget_strikes()
+        chat_store.close()
+
+
