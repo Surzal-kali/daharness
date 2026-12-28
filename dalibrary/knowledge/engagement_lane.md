@@ -5,10 +5,12 @@ row — journal dispatches, evidence entries, validation attempts — to one
 engagement. One slug enables one **purge** that erases an engagement in a
 single transaction while the rest of the audit trail stays append-only.
 
-The agent should know these tools exist (they're `infra`-tagged and
-callable past the tool budget) — but arming/disarming/purging is
-**operator-only** via the REPL/CLI, mirroring the scope-gate authority
-model.
+The agent should know these tools exist (they're `infra`-tagged — note that
+under `DEFAULT_TERMINAL_ALLOWLIST` only `utils.memory_tools.` and
+`utils.findings.` stay callable past the per-turn tool budget unless the
+operator overrides `TOOL_BUDGET_TERMINAL_ALLOWLIST`) — and
+arming/disarming/purging is **operator-only** via the REPL/CLI, mirroring
+the scope-gate authority model.
 
 ## journal — what happened
 
@@ -72,10 +74,10 @@ file); the arming verbs are deliberately NOT exposed as framework tools.
 2. **The reuse sweep worklist**: `list_open_evidence()` — a credential
    entry with zero attempts is the standing next action (the
    `next_hints` on `report_finding` nudges this).
-3. **Journal answers on request**: ask the operator to run
-   `what_touched`-style queries — "have we ever dispatched against
-   `10.10.10.50`?" is one SELECT on the journal, and the operator can
-   paste the result into the conversation.
+3. **Journal answers directly**: call `utils.journal.what_touched(target,
+   since_hours?, limit?)` via `tools_execute` (discover with `tools_search`
+   first) — "have we ever dispatched against `10.10.10.50`?" is one indexed
+   lookup on the journal before re-running noisy scans or logins.
 
 ## what the agent CANNOT do (by DB design, verified live)
 

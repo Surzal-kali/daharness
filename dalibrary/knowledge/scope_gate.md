@@ -10,24 +10,17 @@ manifest; source checkouts with no state file remain disarmed by default.
 Arming and disarming are deliberately NOT exposed as an `@framework_tool`
 so no model lane can ever toggle the gate.
 
-## kernel wrappers (execute_code / REPL)
+## MCP & REPL scope inspection (read-only)
 
-The Jupyter kernel namespace (same as the REPL) exposes scope wrappers.
-`scope_on` and `scope_off` are deliberately NOT in the namespace —
-they raise `PermissionError` if called. Arming/disarming is
-operator-only via the CLI:
+Agents inspect scope and program manifests through `tools_execute` (discover
+via `tools_search` first — e.g., `auxiliaries.program_scope.check_scope`,
+`search_programs`, `load_program_scope`, `check_reportable`). Arming and
+disarming are operator-only via the CLI/REPL (`daharness-repl` or
+`python tool_repl.py`):
 
+    python tool_repl.py scope status
     python tool_repl.py scope on <handle> [--platform h1]
     python tool_repl.py scope off
-
-- `scope_status()` — check armed state, loaded program/handle, asset
-  counts, manifest age. Agent-callable — use this to verify the gate is
-  armed before running offensive tools.
-- `scope_search(query, platform="all", assets=False, ...)` — query
-  bug-bounty boards for matching programs. Agent-callable for recon.
-
-The wrappers are sync (not `await`ed) — they return printed output, not
-transport envelopes.
 
 ## how it works
 
@@ -56,16 +49,10 @@ for, in plain `handle`/`platform` terms).
 
 ## where it enforces
 
-- **Bridge lane** (OWUI `framework_run_tool` / gateway `/tools/execute`):
-  every tool dispatch goes through the gate.
-- **execute_code lane** (Jupyter kernel): the gate fires on every
-  traffic-sending call inside the kernel — identically to the bridge. The
-  kernel does not bypass the scope gate. `scope_status()` and
-  `scope_search()` are bare callables; `scope_on()`/`scope_off()` are
-  NOT in the namespace (they raise `PermissionError`). Arming/disarming
-  is operator-only via the CLI (`python tool_repl.py scope on|off`).
-- **REPL lane** (`tool_repl.py`): same enforcement — the REPL calls the
-  same tool functions.
+- **MCP / gateway lane** (`POST /mcp` `tools_execute` / REST
+  `/tools/execute`): every tool dispatch goes through the gate.
+- **REPL / CLI lane** (`tool_repl.py` / `daharness-repl`): same enforcement
+  — the REPL calls the same tool functions.
 - **In-process fallback** (`daharness/executor.py`): when the Brain socket
   is down, tools run in-process with the same scope gate check.
 
@@ -108,16 +95,16 @@ CLI (operator-only, mirrors the existing scope verbs):
     scope enable <prefix> [<prefix>...]
     scope disabled
 
-`scope status` surfaces the disabled list so `scope_status()` (agent-callable)
-lets the model SEE the posture it's operating under without being able to
-change it.
+`scope status` surfaces the disabled list so operators can inspect the active
+posture without changing it.
 
 Enforcement: two points, both verified in tree. (1) `daharness/executor.py`
-preflight block — after manifest validation, before any dispatch; covers the
-bridge lane, REPL, and kernel for both transports. (2) `listeners/thebrain.py`
-CALL_TOOL handler — defense-in-depth for direct-socket callers that skip the
-registry path. Both use the same mtime-cached `_load_state()`, so a REPL-side
-`scope disable` is visible to a running Brain on the very next call.
+preflight block — after manifest validation, before any dispatch; covers
+MCP/REST, REPL, and in-process fallback for both transports. (2)
+`listeners/thebrain.py` CALL_TOOL handler — defense-in-depth for
+direct-socket callers that skip the registry path. Both use the same
+mtime-cached `_load_state()`, so a REPL-side `scope disable` is visible to a
+running Brain on the very next call.
 
 What it is NOT: not hash-provenance enforcement (the list can't tell whether
 a hash came from an in-scope dump), and not a cost limiter (one

@@ -52,10 +52,11 @@ Every recovered credential — dumped (secretsdump), cracked (hashcat/john),
 decoded (GPP cpassword, Base64 config blobs) — gets ONE validation attempt
 against each other reachable service before deeper work continues. This is a
 standing step: SSH, web login forms, HTTP Basic, MySQL, PostgreSQL, SMB,
-FTP. A single failure means "not reused here" — do not brute-force. Log
-each validation via `report_finding` so the chain is auditable. The
-`report_finding` tool carries a `next_hints` entry that nudges the
-driving model to do this sweep automatically.
+FTP. A single failure means "not reused here" — do not brute-force. Track
+each attempt via `add_validation_attempt` in the evidence ledger below (and
+promote hits via `report_finding` + `resolve_evidence(status="promoted",
+resolved_by="F-xxxx")`). The `report_finding` tool carries a `next_hints`
+entry that nudges the driving model to do this sweep automatically.
 
 ## unknown ledger (open questions)
 
@@ -97,8 +98,12 @@ being retired). The evidence store (2026-10-19 design,
 `evidence/evidence.db`) gives open items *typed kinds*, *TTLs*, and — the
 headline — a **database-enforced credential-reuse sweep**.
 
-Tools (all agent-callable, `infra` terminal lane, engagement-stamped
-automatically when the operator has armed an engagement):
+Tools (all agent-callable via `tools_execute`, `infra`-tagged,
+engagement-stamped automatically when the operator has armed an engagement.
+Note: `utils.evidence.` is **not** in `DEFAULT_TERMINAL_ALLOWLIST` in
+`utils/tool_budget.py` — only `utils.memory_tools.` and `utils.findings.`
+stay callable past the per-turn tool budget unless the operator overrides
+`TOOL_BUDGET_TERMINAL_ALLOWLIST`):
 
 - `record_evidence(kind, summary, asset, content_json, source, scratch_ref,
   ttl_hours)` — mint an open item: `credential` (recovered cred awaiting the

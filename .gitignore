@@ -92,3 +92,11 @@ arch/pkg
 *.zip
 *.tar.bz2
 *.tar.xz
+
+### dalibrary repos
+
+dalibrary/Anthropic-Cybersecurity-Skills
+dalibrary/hacktricks
+dalibrary/PayloadsAllTheThings
+dalibrary/The-Hacker-Recipes
+dahelp.db
