@@ -262,16 +262,30 @@ def open_db(path: Path) -> sqlite3.Connection:
     return con
 
 
-def cmd_index(args: argparse.Namespace) -> None:
-    con = open_db(args.db)
-    con.execute("DELETE FROM docs")
-    con.execute("DELETE FROM chunks")
+VALID_KINDS = {"skills", "patt", "wiki", "runbook"}
 
+
+def cmd_index(args: argparse.Namespace) -> None:
     sources: list[tuple[str, str, Path]] = []
     for spec in args.source:
         # Format: kind:name:path   e.g. skills:acs:/path/to/repo
-        s_kind, s_name, s_path = spec.split(":", 2)
-        sources.append((s_kind, s_name, Path(s_path).expanduser().resolve()))
+        try:
+            s_kind, s_name, s_path = spec.split(":", 2)
+        except ValueError:
+            raise SystemExit(f"Invalid source spec {spec!r} (expected kind:name:path)")
+        if s_kind not in VALID_KINDS:
+            raise SystemExit(f"Unknown source kind {s_kind!r} (expected one of: {', '.join(sorted(VALID_KINDS))})")
+        resolved = Path(s_path).expanduser().resolve()
+        if not resolved.is_dir():
+            raise SystemExit(f"Source directory not found: {resolved}")
+        if s_kind == "skills" and not (resolved / "index.json").is_file():
+            raise SystemExit(f"skills source missing index.json at repo root: {resolved}")
+        sources.append((s_kind, s_name, resolved))
+
+    con = open_db(args.db)
+    for s_name in dict.fromkeys(name for _, name, _ in sources):
+        con.execute("DELETE FROM docs WHERE source = ?", (s_name,))
+        con.execute("DELETE FROM chunks WHERE source = ?", (s_name,))
 
     doc_count = chunk_count = 0
     for s_kind, s_name, s_path in sources:
@@ -298,8 +312,28 @@ def cmd_index(args: argparse.Namespace) -> None:
                 )
                 chunk_count += 1
 
+    con.execute("INSERT INTO chunks(chunks) VALUES('optimize')")
     con.commit()
     print(f"Indexed {doc_count} docs / {chunk_count} chunks -> {args.db}")
+
+
+def cmd_wipe(args: argparse.Namespace) -> None:
+    con = open_db(args.db)
+    if args.source:
+        docs_removed = chunks_removed = 0
+        for s_name in dict.fromkeys(args.source):
+            docs_removed += con.execute("DELETE FROM docs WHERE source = ?", (s_name,)).rowcount
+            chunks_removed += con.execute("DELETE FROM chunks WHERE source = ?", (s_name,)).rowcount
+        scope = ", ".join(dict.fromkeys(args.source))
+    else:
+        docs_removed = con.execute("DELETE FROM docs").rowcount
+        chunks_removed = con.execute("DELETE FROM chunks").rowcount
+        scope = "all sources"
+
+    con.execute("INSERT INTO chunks(chunks) VALUES('optimize')")
+    con.commit()
+    con.execute("VACUUM")
+    print(f"Wiped {scope} ({docs_removed} docs / {chunks_removed} chunks removed, curation kept) -> {args.db}")
 
 
 def cmd_search(args: argparse.Namespace) -> None:
@@ -430,6 +464,10 @@ def main() -> None:
     p_idx = sub.add_parser("index", parents=[common], help="Index one or more repos (kind:name:path)")
     p_idx.add_argument("source", nargs="+", help="skills|patt|wiki|runbook:<name>:<path>")
     p_idx.set_defaults(func=cmd_index)
+
+    p_w = sub.add_parser("wipe", parents=[common], help="Remove all or named sources from index (keeps curation)")
+    p_w.add_argument("source", nargs="*", help="Source name(s) to remove; omit to wipe everything")
+    p_w.set_defaults(func=cmd_wipe)
 
     p_s = sub.add_parser("search", parents=[common], help="Search indexed security docs")
     p_s.add_argument("query", nargs="+")
