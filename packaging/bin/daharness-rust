@@ -8,7 +8,7 @@
 # paste-bomb:
 #
 #   daharness-rust status            offline: what is provisioned, what is missing
-#   sudo daharness-rust toolchain    apt rustc cargo gcc pkg-config libpcap-dev  (network)
+#   sudo daharness-rust toolchain    install rustc/cargo/gcc/pkg-config/libpcap via apt/pacman (network)
 #   sudo daharness-rust build        cargo build --release --locked     (network, first run)
 #   sudo daharness-rust smoke        cargo test --release --locked      (network, first run)
 #   sudo daharness-rust all          toolchain && build && smoke
@@ -162,26 +162,42 @@ cmd_status() {
 
 # ─── toolchain ──────────────────────────────────────────────────────── #
 cmd_toolchain() {
-    if [ "$(id -u)" != "0" ]; then err "toolchain needs root (apt-get install) — re-run with sudo"; exit 1; fi
-    if ! command -v apt-get >/dev/null 2>&1; then
-        err "no apt-get on this box; install rustc+cargo+gcc+pkg-config+libpcap-dev with your package manager, then re-run: daharness-rust build"
+    if [ "$(id -u)" != "0" ]; then err "toolchain needs root (package install) — re-run with sudo"; exit 1; fi
+    if command -v apt-get >/dev/null 2>&1; then
+        _pkgs=
+        # Idempotent: only install what is actually missing (safe to re-run).
+        command -v rustc >/dev/null 2>&1 || _pkgs="$_pkgs rustc"
+        command -v cargo >/dev/null 2>&1 || _pkgs="$_pkgs cargo"
+        command -v gcc  >/dev/null 2>&1 || _pkgs="$_pkgs gcc"
+        command -v pkg-config >/dev/null 2>&1 || _pkgs="$_pkgs pkg-config"
+        pkg-config --exists libpcap 2>/dev/null || _pkgs="$_pkgs libpcap-dev"
+        if [ -z "$_pkgs" ]; then
+            say "toolchain already complete: rustc $(rustc --version | sed 's/^rustc //'), cargo $(cargo --version | cut -d' ' -f2) — nothing to install"
+            return 0
+        fi
+        say "installing apt packages:$_pkgs (network step; kali-rolling, noninteractive)"
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $_pkgs >/dev/null
+    elif command -v pacman >/dev/null 2>&1; then
+        _pkgs=
+        # Arch/CachyOS: `rust` ships both rustc and cargo; `libpcap` includes headers.
+        if ! command -v rustc >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then
+            _pkgs="$_pkgs rust"
+        fi
+        command -v gcc >/dev/null 2>&1 || _pkgs="$_pkgs gcc"
+        command -v pkg-config >/dev/null 2>&1 || _pkgs="$_pkgs pkgconf"
+        pkg-config --exists libpcap 2>/dev/null || _pkgs="$_pkgs libpcap"
+        if [ -z "$_pkgs" ]; then
+            say "toolchain already complete: rustc $(rustc --version | sed 's/^rustc //'), cargo $(cargo --version | cut -d' ' -f2) — nothing to install"
+            return 0
+        fi
+        say "installing pacman packages:$_pkgs (network step)"
+        pacman -S --needed --noconfirm $_pkgs
+    else
+        err "neither apt-get nor pacman found; install rustc+cargo+gcc+pkg-config+libpcap headers with your package manager, then re-run: daharness-rust build"
         exit 1
     fi
-    _pkgs=
-    # Idempotent: only install what is actually missing (safe to re-run).
-    command -v rustc >/dev/null 2>&1 || _pkgs="$_pkgs rustc"
-    command -v cargo >/dev/null 2>&1 || _pkgs="$_pkgs cargo"
-    command -v gcc  >/dev/null 2>&1 || _pkgs="$_pkgs gcc"
-    command -v pkg-config >/dev/null 2>&1 || _pkgs="$_pkgs pkg-config"
-    pkg-config --exists libpcap 2>/dev/null || _pkgs="$_pkgs libpcap-dev"
-    if [ -z "$_pkgs" ]; then
-        say "toolchain already complete: rustc $(rustc --version | sed 's/^rustc //'), cargo $(cargo --version | cut -d' ' -f2) — nothing to install"
-        return 0
-    fi
-    say "installing apt packages:$_pkgs (network step; kali-rolling, noninteractive)"
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $_pkgs >/dev/null
     if ! command -v rustc >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then
-        err "toolchain install did not land rustc/cargo — check apt output above"; exit 1
+        err "toolchain install did not land rustc/cargo — check package manager output above"; exit 1
     fi
     say "toolchain ready: rustc $(rustc --version | sed 's/^rustc //'), cargo $(cargo --version | cut -d' ' -f2)"
     say "next: sudo daharness-rust build"
@@ -229,7 +245,7 @@ cmd_build() {
             no "$c FAILED"
             if [ "$c" = "pcap" ] && [ "$_no_pcap" != "1" ]; then
                 say "  retry without the capture lane: sudo daharness-rust build --no-pcap"
-                say "  (or: apt install libpcap-dev pkg-config, then re-run)"
+                say "  (or: apt install libpcap-dev pkg-config / pacman -S libpcap pkgconf, then re-run)"
             fi
             _failed=1
         fi

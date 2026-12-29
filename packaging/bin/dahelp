@@ -1,0 +1,6 @@
+#!/bin/sh
+# dahelp(1) — offline FTS5 local search across indexed security repos.
+#
+# DB defaults to $DAHELP_DB, else ${XDG_DATA_HOME:-~/.local/share}/dahelp/dahelp.db
+# (per-user XDG data dir, so it does not touch /var/lib/daharness).
+exec /usr/bin/python3 /usr/share/daharness/dahelp.py "$@"

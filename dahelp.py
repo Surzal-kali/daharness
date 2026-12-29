@@ -5,15 +5,24 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sqlite3
 from pathlib import Path
 from typing import Iterator
 
-import yaml  # PyYAML (python3-yaml on Debian/Kali)
+import yaml  # PyYAML (python3-yaml on Debian/Kali, python-yaml on Arch)
 
-# Portable next to dahelp.py for now; switch to XDG (~/.local/share/dahelp/dahelp.db) when packaged.
-DEFAULT_DB = Path(__file__).resolve().parent / "dahelp.db"
+
+def _default_db_path() -> Path:
+    if env_db := os.environ.get("DAHELP_DB"):
+        return Path(env_db).expanduser()
+    xdg_data = os.environ.get("XDG_DATA_HOME")
+    base = Path(xdg_data).expanduser() if xdg_data else Path.home() / ".local" / "share"
+    return base / "dahelp" / "dahelp.db"
+
+
+DEFAULT_DB = _default_db_path()
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS docs (
@@ -394,7 +403,7 @@ def cmd_stats(args: argparse.Namespace) -> None:
         "SELECT source, kind, COUNT(*) AS docs FROM docs GROUP BY source, kind ORDER BY source"
     ).fetchall()
     if not doc_rows:
-        print("  (empty — run `dahelp.py index ...`)")
+        print("  (empty — run `dahelp index ...`)")
         return
     # Query FTS5 table directly (no join on UNINDEXED FTS5 columns).
     chunk_counts = dict(
@@ -409,7 +418,6 @@ def cmd_stats(args: argparse.Namespace) -> None:
         print("\nCuration:")
         for r in cur_rows:
             print(f"  {r['status']:<12} {r['n']}")
-
 
 def main() -> None:
     # Accept --db both before and after the subcommand without subparser defaults overriding it.

@@ -57,6 +57,7 @@ depends=(
   'python-msgpack'
   'python-retry'
   'python-pyopenssl'
+  'python-yaml'
 )
 
 makedepends=('gcc' 'python-setuptools' 'python-wheel')
@@ -172,6 +173,7 @@ package() {
   install -D -m 0755 "$src/packaging/bin/daharness-kernel" "$pkgdir/usr/bin/daharness-kernel"
   install -D -m 0755 "$src/packaging/bin/daharness-repl" "$pkgdir/usr/bin/daharness-repl"
   install -D -m 0755 "$src/packaging/bin/daharness-index" "$pkgdir/usr/bin/daharness-index"
+  install -D -m 0755 "$src/packaging/bin/dahelp" "$pkgdir/usr/bin/dahelp"
   install -D -m 0755 "$src/packaging/bin/daharness-rust" "$pkgdir/usr/bin/daharness-rust"
   install -D -m 0755 "$srcdir/daharness-pg" "$pkgdir/usr/bin/daharness-pg"
 

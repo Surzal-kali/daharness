@@ -32,7 +32,8 @@ Depends: python3,
          python3-urllib3,
          python3-uvicorn,
          python3-psutil,
-         python3-numpy
+         python3-numpy,
+         python3-yaml
 # NOTE on python3-mcp / python3-pymetasploit3 (0.2.0+pkg8): both were hard
 # Depends through pkg7, but NEITHER exists in the Debian archive
 # (python3-mcp first enters in sid; pymetasploit3 is Kali-only), so every
@@ -59,7 +60,7 @@ Recommends: metasploit-framework, zaproxy, python3-mcp,
 # engagement-Postgres lane already sit here, plus the deb's own vendored-wheel
 # pip lane (python3-pip rides Depends) as the manual Debian recovery path).
 Suggests: amass, ldap-utils, exploitdb, ffuf, hydra, sqlmap,
- python3-pg8000, python3-psycopg, python3-yaml,
+ python3-pg8000, python3-psycopg,
  masscan, postgresql
 Description: headless orchestration harness for authorized security research
  An external LLM (Open WebUI model, gateway or MCP client) semantically

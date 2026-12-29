@@ -79,6 +79,9 @@ override_dh_auto_install:
 	# operator re-index pass: fresh deb ships an EMPTY registry;
 	# nothing fills it for you (daemon boot never indexes — deliberate).
 	install -D -m 0755 packaging/bin/daharness-index debian/daharness/usr/bin/daharness-index
+	# offline FTS5 knowledge search (dahelp): dahelp.py itself is already
+	# staged above by `cp -a -- *.py`; DB defaults to XDG (~/.local/share/dahelp/dahelp.db).
+	install -D -m 0755 packaging/bin/dahelp debian/daharness/usr/bin/dahelp
 	# python/c -> python/rust upgrade lane (daharness-rust(1)): the three
 	# crate sources ship above; building them is the user's opt-in
 	# network step — one command instead of paste-bombs. Installed and
