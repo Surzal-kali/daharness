@@ -32,9 +32,9 @@ except Exception:
     logging.getLogger(__name__).debug("swallowed exception at module scope", exc_info=True)
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
-from typing import Any
+from typing import Any, Literal
 from starlette.routing import Route
 
 # Per-turn tool budget (utils/tool_budget.py) — see ToolRequest.turn_key.
@@ -229,6 +229,56 @@ def _blocked_before_dispatch(result: Any) -> bool:
     if result.get("phase") == "preflight" and result.get("status") == "Rejected":
         return True
     return result.get("disabled") is True
+
+
+def _budget_exhausted_envelope(
+    budget_meta: dict,
+    *,
+    tool_id: str | None = None,
+    tool_name: str | None = None,
+) -> dict:
+    """Unified top-level ``budget_exhausted`` envelope across REST, DaWeb, and MCP."""
+    out = dict(budget_meta)
+    if tool_id is not None:
+        out["tool_id"] = tool_id
+    if tool_name is not None:
+        out["tool_name"] = tool_name
+    return out
+
+
+def _rest_envelope_ctx(
+    request: Request,
+    req_turn_key: str | None = None,
+    req_chat_id: str | None = None,
+    req_cell_id: str | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Resolve ``(turn_key, chat_id, cell_id)`` for REST routes.
+
+    Trusted ``X-Daharness-*`` headers take precedence over body fields so
+    host bridges (QuickJS runner, DaWeb, operators) can pin turn/cell scope
+    out-of-band.
+    """
+    headers = getattr(request, "headers", None)
+    getter = getattr(headers, "get", None) if headers is not None else None
+
+    def _pick(header_name: str, body_val: str | None) -> str | None:
+        if getter is not None:
+            raw = getter(header_name)
+            if raw is not None:
+                cleaned = str(raw).strip()
+                if cleaned:
+                    return cleaned
+        if body_val is not None:
+            cleaned = str(body_val).strip()
+            if cleaned:
+                return cleaned
+        return None
+
+    return (
+        _pick(MCP_TURN_KEY_HEADER, req_turn_key),
+        _pick(MCP_CHAT_ID_HEADER, req_chat_id),
+        _pick(MCP_CELL_ID_HEADER, req_cell_id),
+    )
 
 
 def _mcp_text(payload) -> list:
@@ -443,9 +493,11 @@ class ToolRequest(BaseModel):
     # Optional chat id for scratch ownership scoping.
     chat_id: str | None = None
     # Per-turn tool budget key (utils/tool_budget.py). Each distinct value
-    # starts a fresh budget (e.g. Open WebUI passes chat_id:message_id);
+    # starts a fresh budget (e.g. DaWeb passes chat_id:message_id);
     # omit for a rolling per-agent counter with idle-TTL reset.
     turn_key: str | None = None
+    # Optional codemode cell identifier (also accepted via X-Daharness-Cell-Id).
+    cell_id: str | None = None
 
 class ToolSearchRequest(BaseModel):
     intent: str
@@ -488,6 +540,21 @@ class ScratchSearchRequest(BaseModel):
     # Kept optional for backwards-compat REST callers; scratch_search no
     # longer consumes TOOL_BUDGET_PER_TURN (target-touching budget).
     turn_key: str | None = None
+    # Optional codemode cell identifier (also accepted via X-Daharness-Cell-Id).
+    cell_id: str | None = None
+
+
+class CodemodeExecuteRequest(BaseModel):
+    code: str
+    agent_id: str | None = None
+    chat_id: str | None = None
+    turn_key: str | None = None
+    cell_id: str | None = None
+    scope_mode: Literal["pure", "scratch-only", "target-touching"] = "target-touching"
+    timeout_ms: int | None = None
+    max_output_tokens: int | None = None
+    memory_limit_mb: int | None = None
+    interrupt_budget: int | None = None
 
 
 # Input schemas advertised over MCP — kept in sync with the models above so a
@@ -652,6 +719,10 @@ class APIGateway:
         # REST and MCP dispatch paths below.
         self.tool_budget = ToolBudget()
 
+        # Shared QuickJS codemode execution service (DaWeb + Pi parity).
+        from daharness.codemode import CodemodeService
+        self.codemode = CodemodeService(self.in_process_dispatch)
+
         # Registry availability guard (degraded-mode lane). ``tool_registry``
         # is None when the SQLite-backed vector store failed to open at
         # gateway boot; the manifest store IS the registry, so every tool
@@ -727,7 +798,10 @@ class APIGateway:
                 # propagate to mounts) keeps every connection's state alive for as
                 # long as uvicorn is serving.
                 async with self.session_manager.run():
-                    yield
+                    try:
+                        yield
+                    finally:
+                        await self.codemode.shutdown()
 
         self.app = FastAPI(lifespan=lifespan if self.session_manager else None)
 
@@ -782,7 +856,7 @@ class APIGateway:
             return health
 
         @self.app.post("/tools/execute")
-        async def execute_tool(req: ToolRequest):
+        async def execute_tool(req: ToolRequest, request: Request):
             # Two dispatch modes:
             # 1. tool_id supplied → execute that exact tool (model picked it
             #    from a /tools/search menu).  Skip semantic search entirely.
@@ -820,27 +894,28 @@ class APIGateway:
             from utils.agent_identity import resolve_agent_id
             resolved_agent_id, agent_provenance = resolve_agent_id(req.agent_id)
 
-            # Per-turn tool budget (utils/tool_budget.py): count the call,
-            # refuse executions past the cap, and wrap the turn's final
+            # Per-turn / per-cell tool budget (utils/tool_budget.py): count
+            # the call, refuse executions past the cap, and wrap the final
             # result with an end-turn directive. Terminal-lane tools
             # (memory/findings) stay callable past the cap so the model can
             # still write itself up.
-            # TODO [ ]: thread cell_id from REST header / envelope once ToolBudget splits cell-level vs inner-cell budgets
+            turn_key, chat_id, cell_id = _rest_envelope_ctx(
+                request, req.turn_key, req.chat_id, req.cell_id
+            )
             budget_decision, budget_meta = self.tool_budget.pre_dispatch(
-                resolved_agent_id, req.turn_key, manifest.module_id, cell_id=None
+                resolved_agent_id, turn_key, manifest.module_id, cell_id=cell_id
             )
             if budget_decision == BUDGET_EXHAUSTED:
                 logging.info(
-                    "Budget refused tool %s for agent '%s' (turn %r): %s/%s used",
-                    manifest.module_id, req.agent_id, req.turn_key,
+                    "Budget refused tool %s for agent '%s' (turn %r, cell %r): %s/%s used",
+                    manifest.module_id, req.agent_id, turn_key, cell_id,
                     budget_meta.get("used"), budget_meta.get("limit"),
                 )
-                # TODO [ ]: unify budget_exhausted response envelope across REST /tools/execute, REST /scratch/search, in_process_dispatch, and MCP
-                return {
-                    "tool_id": manifest.module_id,
-                    "tool_name": manifest.external_sanitized_description,
-                    "result": budget_meta,
-                }
+                return _budget_exhausted_envelope(
+                    budget_meta,
+                    tool_id=manifest.module_id,
+                    tool_name=manifest.external_sanitized_description,
+                )
 
             # agent_id doubles as the Brain session id, so each identified
             # agent gets its own isolated tool state on the sidecar. The
@@ -848,13 +923,16 @@ class APIGateway:
             # must not re-resolve (a minted id re-resolved by normalize re-
             # minted into a DIFFERENT anon id, so the executor ran as an
             # identity the client never saw; adoption then keyed nothing).
-            execution_result = await self.tool_registry.execute_tool(
-                manifest, preflight_args, session_id=resolved_agent_id,
-                agent_identity=(resolved_agent_id, agent_provenance),
-            )
+            async with self.tool_budget.acquire_outbound(
+                resolved_agent_id, turn_key, cell_id=cell_id
+            ):
+                execution_result = await self.tool_registry.execute_tool(
+                    manifest, preflight_args, session_id=resolved_agent_id,
+                    agent_identity=(resolved_agent_id, agent_provenance),
+                )
             if _blocked_before_dispatch(execution_result):
                 self.tool_budget.refund(
-                    resolved_agent_id, req.turn_key, manifest.module_id, cell_id=None
+                    resolved_agent_id, turn_key, manifest.module_id, cell_id=cell_id
                 )
 
             # Result projection: ``large`` (default) caps field sizes so a single
@@ -872,7 +950,7 @@ class APIGateway:
                     result_mode=mode,
                     tool_id=manifest.module_id,
                     agent_id=resolved_agent_id,
-                    chat_id=req.chat_id,
+                    chat_id=chat_id,
                     page_offset=req.page_offset or 0,
                     page_limit=req.page_limit or 50,
                 )
@@ -883,7 +961,12 @@ class APIGateway:
             if budget_decision == BUDGET_LAST:
                 execution_result = wrap_result(
                     execution_result,
-                    terminal_directive(BUDGET_LAST, budget_meta["used"], budget_meta["limit"]),
+                    terminal_directive(
+                        BUDGET_LAST,
+                        budget_meta["used"],
+                        budget_meta["limit"],
+                        scope=budget_meta.get("scope", "turn"),
+                    ),
                     budget_meta,
                 )
 
@@ -934,17 +1017,25 @@ class APIGateway:
             }
 
         @self.app.post("/scratch/search")
-        async def scratch_search(req: ScratchSearchRequest):
+        async def scratch_search(req: ScratchSearchRequest, request: Request):
             """Retrieve a stored tool result from the scratch store.
 
             Ownership is scoped to ``agent_id`` — a ref from another agent
             returns 'not found'. Scratch retrieval is a pure meta-command and
             does NOT consume ``TOOL_BUDGET_PER_TURN`` (the target-touching
-            turn budget); field-capping still bounds every returned payload.
+            turn budget); field-capping still bounds every returned payload,
+            and optional ``SCRATCH_SEARCH_MAX_*`` caps bound non-codemode reads.
             """
-            # TODO [ ]: add separate read/byte cap for non-codemode scratch_search callers if runaway loops become an issue
             from utils.agent_identity import resolve_agent_id
             resolved_agent_id, _agent_provenance = resolve_agent_id(req.agent_id)
+            turn_key, _chat_id, cell_id = _rest_envelope_ctx(
+                request, req.turn_key, None, req.cell_id
+            )
+            scratch_decision, scratch_meta = self.tool_budget.check_scratch_read(
+                resolved_agent_id, turn_key, cell_id=cell_id
+            )
+            if scratch_decision == BUDGET_EXHAUSTED:
+                return _budget_exhausted_envelope(scratch_meta, tool_id=SCRATCH_SEARCH)
             from utils.result_projection import _cap_result_fields, _LARGE_MODE_BYTE_CAP
             from utils.scratch_store import get_store
             store = get_store()
@@ -967,6 +1058,7 @@ class APIGateway:
                 result_size = len(_json.dumps(result, default=str).encode("utf-8"))
             except (TypeError, ValueError):
                 result_size = 0
+            delivered_size = result_size
             if result_size > _LARGE_MODE_BYTE_CAP:
                 result = _cap_result_fields(result)
                 result["_scratch_search_capped"] = {
@@ -980,6 +1072,13 @@ class APIGateway:
                         "list items."
                     ),
                 }
+                try:
+                    delivered_size = len(_json.dumps(result, default=str).encode("utf-8"))
+                except (TypeError, ValueError):
+                    delivered_size = _LARGE_MODE_BYTE_CAP
+            self.tool_budget.record_scratch_read(
+                resolved_agent_id, turn_key, delivered_size, cell_id=cell_id
+            )
             return result
         
         @self.app.get("/scratch/list")
@@ -1042,6 +1141,85 @@ class APIGateway:
         async def list_memory_namespaces():
             namespaces = await asyncio.to_thread(self.memory_service.list_namespaces)
             return {"namespaces": namespaces}
+
+        # --- Shared QuickJS codemode runner routes (DaWeb + Pi) -------------
+        @self.app.post("/codemode/execute")
+        async def codemode_execute(req: CodemodeExecuteRequest, request: Request):
+            from utils.agent_identity import resolve_agent_id
+
+            raw_agent = req.agent_id or request.headers.get("X-Daharness-Agent-Id")
+            resolved_agent_id, agent_provenance = resolve_agent_id(raw_agent)
+            turn_key, chat_id, cell_id = _rest_envelope_ctx(
+                request, req.turn_key, req.chat_id, req.cell_id
+            )
+            result = await self.codemode.execute(
+                req.code,
+                agent_id=resolved_agent_id,
+                turn_key=turn_key,
+                chat_id=chat_id,
+                cell_id=cell_id,
+                scope_mode=req.scope_mode,
+                timeout_ms=req.timeout_ms,
+                max_output_tokens=req.max_output_tokens,
+                memory_limit_mb=req.memory_limit_mb,
+                interrupt_budget=req.interrupt_budget,
+            )
+            result["identity"] = {
+                "agent_id": resolved_agent_id,
+                "provenance": agent_provenance,
+            }
+            return result
+
+        @self.app.get("/codemode/cells/{cell_id}/events")
+        async def codemode_cell_events(
+            cell_id: str,
+            request: Request,
+            offset: int = 0,
+            agent_id: str | None = None,
+        ):
+            log = self.codemode.get_event_log(cell_id)
+            if log is None:
+                raise HTTPException(404, f"Unknown cell_id '{cell_id}'")
+            caller_agent = agent_id or request.headers.get("X-Daharness-Agent-Id")
+            if caller_agent:
+                from utils.agent_identity import resolve_agent_id
+
+                resolved_caller, _ = resolve_agent_id(caller_agent)
+                if resolved_caller != log.agent_id:
+                    raise HTTPException(404, f"Unknown cell_id '{cell_id}'")
+            last_event_id = request.headers.get("Last-Event-ID")
+            start_after = offset
+            if last_event_id and last_event_id.strip().isdigit():
+                start_after = int(last_event_id.strip())
+
+            async def _sse():
+                async for ev in log.stream(start_after_id=start_after):
+                    yield f"id: {ev['id']}\ndata: {json.dumps(ev, default=str)}\n\n"
+
+            return StreamingResponse(
+                _sse(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
+
+        @self.app.post("/codemode/cells/{cell_id}/cancel")
+        async def codemode_cell_cancel(cell_id: str, request: Request):
+            log = self.codemode.get_event_log(cell_id)
+            if log is None:
+                raise HTTPException(404, f"Unknown cell_id '{cell_id}'")
+            caller_agent = request.headers.get("X-Daharness-Agent-Id")
+            if caller_agent:
+                from utils.agent_identity import resolve_agent_id
+
+                resolved_caller, _ = resolve_agent_id(caller_agent)
+                if resolved_caller != log.agent_id:
+                    raise HTTPException(404, f"Unknown cell_id '{cell_id}'")
+            cancelled = await self.codemode.cancel_cell(cell_id)
+            return {"cell_id": cell_id, "cancelled": cancelled}
+
+        @self.app.get("/codemode/stats")
+        async def codemode_stats():
+            return self.codemode.stats()
 
         # --- Reusable web-bridge routes (/sessions, /chat, /memories) --------
         # Same-process mount keeps one port + shared auth middleware/memory
@@ -1143,15 +1321,22 @@ class APIGateway:
                     resolved_agent_id, turn_key, manifest.module_id, cell_id=cell_id
                 )
                 if budget_decision == BUDGET_EXHAUSTED:
-                    return budget_meta, False
+                    return _budget_exhausted_envelope(
+                        budget_meta,
+                        tool_id=manifest.module_id,
+                        tool_name=manifest.external_sanitized_description,
+                    ), False
 
-                result = await self.tool_registry.execute_tool(
-                    manifest,
-                    tool_args,
-                    session_id=resolved_agent_id,
-                    agent_identity=(resolved_agent_id, agent_provenance),
-                    journal_lane="daweb_lane",
-                )
+                async with self.tool_budget.acquire_outbound(
+                    resolved_agent_id, turn_key, cell_id=cell_id
+                ):
+                    result = await self.tool_registry.execute_tool(
+                        manifest,
+                        tool_args,
+                        session_id=resolved_agent_id,
+                        agent_identity=(resolved_agent_id, agent_provenance),
+                        journal_lane="daweb_lane",
+                    )
                 if _blocked_before_dispatch(result):
                     self.tool_budget.refund(
                         resolved_agent_id, turn_key, manifest.module_id, cell_id=cell_id
@@ -1173,7 +1358,10 @@ class APIGateway:
                     result = wrap_result(
                         result,
                         terminal_directive(
-                            BUDGET_LAST, budget_meta["used"], budget_meta["limit"]
+                            BUDGET_LAST,
+                            budget_meta["used"],
+                            budget_meta["limit"],
+                            scope=budget_meta.get("scope", "turn"),
                         ),
                         budget_meta,
                     )
@@ -1237,7 +1425,14 @@ class APIGateway:
                 if not scratch_ref:
                     return {"error": f"{SCRATCH_SEARCH}: 'scratch_ref' is required"}, True
                 # Pure meta-command: does not consume TOOL_BUDGET_PER_TURN.
-                # TODO [ ]: add separate read/byte cap for non-codemode scratch_search callers if runaway loops become an issue
+                # Optional SCRATCH_SEARCH_MAX_* caps bound non-codemode reads.
+                scratch_decision, scratch_meta = self.tool_budget.check_scratch_read(
+                    resolved_agent_id, turn_key, cell_id=cell_id
+                )
+                if scratch_decision == BUDGET_EXHAUSTED:
+                    return _budget_exhausted_envelope(
+                        scratch_meta, tool_id=SCRATCH_SEARCH
+                    ), False
                 from utils.result_projection import _LARGE_MODE_BYTE_CAP, _cap_result_fields
                 from utils.scratch_store import get_store
 
@@ -1258,12 +1453,20 @@ class APIGateway:
                     result_size = len(json.dumps(result, default=str).encode("utf-8"))
                 except (TypeError, ValueError):
                     result_size = 0
+                delivered_size = result_size
                 if result_size > _LARGE_MODE_BYTE_CAP:
                     result = _cap_result_fields(result)
                     result["_scratch_search_capped"] = {
                         "original_size_bytes": result_size,
                         "byte_cap": _LARGE_MODE_BYTE_CAP,
                     }
+                    try:
+                        delivered_size = len(json.dumps(result, default=str).encode("utf-8"))
+                    except (TypeError, ValueError):
+                        delivered_size = _LARGE_MODE_BYTE_CAP
+                self.tool_budget.record_scratch_read(
+                    resolved_agent_id, turn_key, delivered_size, cell_id=cell_id
+                )
                 return result, False
 
             return {"error": f"Unknown tool: {name}"}, True
@@ -1483,23 +1686,32 @@ class APIGateway:
                     )
                     if budget_decision == BUDGET_EXHAUSTED:
                         logging.info(
-                            "Budget refused tool %s for agent '%s' (turn %r): %s/%s used",
+                            "Budget refused tool %s for agent '%s' (turn %r, cell %r): %s/%s used",
                             manifest.module_id, session_id,
-                            turn_key,
+                            turn_key, cell_id,
                             budget_meta.get("used"), budget_meta.get("limit"),
                         )
                         # Plain text, not isError — an instruction for the
                         # model to reason over, not a transient error.
-                        return _mcp_text(budget_meta)
-                    result = await self.tool_registry.execute_tool(
-                        manifest, tool_args, session_id=session_id,
-                        agent_identity=(session_id, identity_provenance),
-                        # Journal attribution: the /mcp route is its own lane
-                        # distinct from the REST /tools/execute route sharing
-                        # this process (gateway_lane). Socket-side Brain
-                        # execution overrides this from _EXECUTED_LANE.
-                        journal_lane="mcp_lane",
-                    )
+                        return _mcp_text(
+                            _budget_exhausted_envelope(
+                                budget_meta,
+                                tool_id=manifest.module_id,
+                                tool_name=manifest.external_sanitized_description,
+                            )
+                        )
+                    async with self.tool_budget.acquire_outbound(
+                        session_id, turn_key, cell_id=cell_id
+                    ):
+                        result = await self.tool_registry.execute_tool(
+                            manifest, tool_args, session_id=session_id,
+                            agent_identity=(session_id, identity_provenance),
+                            # Journal attribution: the /mcp route is its own lane
+                            # distinct from the REST /tools/execute route sharing
+                            # this process (gateway_lane). Socket-side Brain
+                            # execution overrides this from _EXECUTED_LANE.
+                            journal_lane="mcp_lane",
+                        )
                     if _blocked_before_dispatch(result):
                         self.tool_budget.refund(
                             session_id, turn_key, manifest.module_id, cell_id=cell_id
@@ -1523,7 +1735,12 @@ class APIGateway:
                     if budget_decision == BUDGET_LAST:
                         result = wrap_result(
                             result,
-                            terminal_directive(BUDGET_LAST, budget_meta["used"], budget_meta["limit"]),
+                            terminal_directive(
+                                BUDGET_LAST,
+                                budget_meta["used"],
+                                budget_meta["limit"],
+                                scope=budget_meta.get("scope", "turn"),
+                            ),
                             budget_meta,
                         )
                     logger.info(
@@ -1608,14 +1825,24 @@ class APIGateway:
                     if not scratch_ref:
                         return self._error(f"{SCRATCH_SEARCH}: 'scratch_ref' is required")
                     # Pure meta-command: does NOT consume TOOL_BUDGET_PER_TURN.
-                    # TODO [ ]: add separate read/byte cap for non-codemode scratch_search callers if runaway loops become an issue
+                    # Optional SCRATCH_SEARCH_MAX_* caps bound non-codemode reads.
                     scratch_agent, _scratch_prov = self._mcp_call_identity(
                         arguments, fallback_shared=True
                     )
+                    turn_key, _chat_id, cell_id = self._mcp_call_envelope_ctx()
                     if "turn_key" in arguments:
                         logger.warning(
                             "Ignoring model-supplied 'turn_key' in MCP %s arguments for agent '%s'",
                             SCRATCH_SEARCH, scratch_agent,
+                        )
+                    scratch_decision, scratch_meta = self.tool_budget.check_scratch_read(
+                        scratch_agent, turn_key, cell_id=cell_id
+                    )
+                    if scratch_decision == BUDGET_EXHAUSTED:
+                        return _mcp_text(
+                            _budget_exhausted_envelope(
+                                scratch_meta, tool_id=SCRATCH_SEARCH
+                            )
                         )
                     from utils.result_projection import _cap_result_fields, _LARGE_MODE_BYTE_CAP
                     from utils.scratch_store import get_store
@@ -1641,6 +1868,7 @@ class APIGateway:
                         result_size = len(_json.dumps(result, default=str).encode("utf-8"))
                     except (TypeError, ValueError):
                         result_size = 0
+                    delivered_size = result_size
                     if result_size > _LARGE_MODE_BYTE_CAP:
                         result = _cap_result_fields(result)
                         result["_scratch_search_capped"] = {
@@ -1654,6 +1882,13 @@ class APIGateway:
                                 "fields, or increase 'limit' for more list items."
                             ),
                         }
+                        try:
+                            delivered_size = len(_json.dumps(result, default=str).encode("utf-8"))
+                        except (TypeError, ValueError):
+                            delivered_size = _LARGE_MODE_BYTE_CAP
+                    self.tool_budget.record_scratch_read(
+                        scratch_agent, turn_key, delivered_size, cell_id=cell_id
+                    )
                     return _mcp_text(result)
 
                 return self._error(f"Unknown MCP tool: {name}")
@@ -1728,8 +1963,6 @@ class APIGateway:
         }
 
     # --- Arg validation helpers (shared daharness.preflight) ----------------
-    def _mcp_call_budget_ctx(turn_key, chat_id): #remember to add cell_id at phase 1
-        pass 
 
     def _mcp_call_identity(self, arguments: dict, fallback_shared: bool = False):
         """Phase 0.5 identity chain for the /mcp call lane (announce-or-mint).

@@ -1,0 +1,25 @@
+{
+  "session-snapshot": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/session_snapshot.py",
+        "timeout": 10
+      }
+    ]
+  },
+  "py-compile-check": {
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/py_compile_check.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

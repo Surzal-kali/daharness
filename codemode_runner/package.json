@@ -1,0 +1,10 @@
+{
+  "name": "daharness-codemode-runner",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Shared QuickJS-WASI worker runner for daharness (DaWeb and Pi).",
+  "dependencies": {
+    "quickjs-wasi": "^3.6.2"
+  }
+}
