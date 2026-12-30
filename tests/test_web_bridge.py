@@ -753,3 +753,119 @@ async def test_operator_engagement_read_only_endpoint(tmp_path, monkeypatch):
         chat_store.close()
 
 
+async def test_operator_hunt_ledger_endpoints(tmp_path, monkeypatch):
+    from daharness import findings as findings_mod
+    from utils import job_store as job_store_mod
+
+    db_file = tmp_path / "ids.db"
+    real_store = findings_mod.FindingStore(str(db_file))
+    f1 = real_store.add(
+        title="Reflected XSS",
+        severity="P2",
+        asset="https://example.test/search",
+        cwe="CWE-79",
+        evidence={"excerpt": "<script>alert(1)</script>"},
+        repro=["GET /search?q=1"],
+        tool_chain=["web_probe"],
+    )
+    f2 = real_store.add(
+        title="Stale banner",
+        severity="P4",
+        asset="https://example.test/",
+    )
+    real_store.update_status(f2.id, "closed", closed_by="op", closed_reason="benign")
+    u1 = real_store.add_unknown(
+        question="Does admin accept reused creds?",
+        domain="creds",
+        asset="https://example.test/admin",
+    )
+    real_store.close()
+
+    # Factory returning isolated temp FindingStore for each route call.
+    _OriginalFindingStore = findings_mod.FindingStore
+    monkeypatch.setattr(
+        findings_mod,
+        "FindingStore",
+        lambda db_path=None: _OriginalFindingStore(str(db_file)),
+    )
+
+    class _FakeJobStore:
+        def list_jobs(self, agent_id=None, limit=50):
+            return [
+                {
+                    "job_id": "job-1",
+                    "agent_id": "test-agent",
+                    "tool": "auxiliaries.nmap.run_scan",
+                    "status": "running",
+                    "started": 1700000000.0,
+                    "timed_out": False,
+                    "log_file": "/tmp/job-1.log",
+                }
+            ]
+
+        def stats(self):
+            return {"total": 1, "running": 1}
+
+    monkeypatch.setattr(job_store_mod, "get_store", lambda: _FakeJobStore())
+
+    chat_store = ChatSessionStore(tmp_path / "chat_sessions.db")
+    memory = MemoryService(str(tmp_path / "vectors.db"))
+    app = FastAPI()
+    app.include_router(
+        create_bridge_router(
+            lambda: memory,
+            lambda: chat_store,
+            embed_fn=_fake_embed,
+            operator_api_key="op-secret",
+        )
+    )
+    op_hdr = {"X-Operator-Key": "op-secret"}
+    try:
+        # All 3 routes fail closed without operator auth.
+        for path in ("/operator/findings", "/operator/unknowns", "/operator/jobs"):
+            assert (await _req(app, "GET", path)).status_code == 403
+
+        rf = await _req(app, "GET", "/operator/findings?include_closed=false", headers=op_hdr)
+        assert rf.status_code == 200
+        fb = rf.json()
+        assert fb["total"] == 2
+        assert fb["open_count"] == 1
+        assert [x["id"] for x in fb["findings"]] == [f1.id]
+
+        rf_sev = await _req(
+            app, "GET", "/operator/findings?severity=p2&asset=search", headers=op_hdr
+        )
+        assert rf_sev.status_code == 200
+        assert [x["id"] for x in rf_sev.json()["findings"]] == [f1.id]
+
+        rf_miss = await _req(app, "GET", "/operator/findings?severity=p1", headers=op_hdr)
+        assert rf_miss.status_code == 200
+        assert rf_miss.json()["findings"] == []
+
+        ru = await _req(app, "GET", "/operator/unknowns", headers=op_hdr)
+        assert ru.status_code == 200
+        ub = ru.json()
+        assert ub["open_count"] == 1
+        assert ub["unknowns"][0]["id"] == u1.id
+
+        rj = await _req(app, "GET", "/operator/jobs", headers=op_hdr)
+        assert rj.status_code == 200
+        jb = rj.json()
+        assert jb["stats"]["running"] == 1
+        assert jb["jobs"][0]["job_id"] == "job-1"
+
+        # Failures must not leak raw exception details in response payloads.
+        def _boom(db_path=None):
+            raise RuntimeError("/secret/internal/path/ids.db permission denied")
+
+        monkeypatch.setattr(findings_mod, "FindingStore", _boom)
+        r_err = await _req(app, "GET", "/operator/findings", headers=op_hdr)
+        assert r_err.status_code == 200
+        err_body = r_err.json()
+        assert err_body["error"] == "Failed to load findings."
+        assert "/secret/internal" not in err_body["error"]
+    finally:
+        MemoryService.reset_forget_strikes()
+        chat_store.close()
+
+

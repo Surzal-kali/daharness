@@ -254,33 +254,30 @@ export function ConsoleLane({ onUnauthorized, onScopeMaybeChanged }: Props) {
   }
 
   return (
-    <section class="console-lane" aria-label="Operator console lane">
-      <div class="console-head">
-        <div>
-          <p class="section-label">CONSOLE LANE</p>
-          <div class="console-mode-switch" role="tablist" aria-label="Console mode">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'cli'}
-              class={`console-mode-btn ${mode === 'cli' ? 'active' : ''}`}
-              onClick={() => setMode('cli')}
-            >
-              REPL
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'ipython'}
-              class={`console-mode-btn ${mode === 'ipython' ? 'active' : ''}`}
-              onClick={() => setMode('ipython')}
-            >
-              IPython
-            </button>
-          </div>
+    <section class="console-lane pane-inner" aria-label="Operator console lane">
+      <div class="pane-toolbar console-toolbar">
+        <div class="console-mode-switch" role="tablist" aria-label="Console mode">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'cli'}
+            class={`console-mode-btn ${mode === 'cli' ? 'active' : ''}`}
+            onClick={() => setMode('cli')}
+          >
+            REPL
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'ipython'}
+            class={`console-mode-btn ${mode === 'ipython' ? 'active' : ''}`}
+            onClick={() => setMode('ipython')}
+          >
+            IPython
+          </button>
         </div>
         <span
-          class={`connection-indicator ${mode === 'cli' || kernel.running ? 'configured' : ''}`}
+          class={`tui-stat-pill ${mode === 'cli' || kernel.running ? 'is-live' : ''}`}
           title={
             mode === 'cli'
               ? 'Operator REPL ready (replkit)'
@@ -288,7 +285,9 @@ export function ConsoleLane({ onUnauthorized, onScopeMaybeChanged }: Props) {
                 ? `daharness kernel running (pid ${kernel.pid ?? '?'})`
                 : 'Kernel stopped'
           }
-        />
+        >
+          {mode === 'cli' ? 'replkit' : kernel.running ? `pid ${kernel.pid ?? '?'}` : 'stopped'}
+        </span>
       </div>
 
       {mode === 'cli' ? (

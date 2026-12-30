@@ -532,3 +532,487 @@ async def test_operator_console_cli_and_kernel_routes(tmp_path, monkeypatch):
     finally:
         auth_store.close()
         chat_store.close()
+
+
+def test_think_stream_splitter_handles_chunk_boundaries():
+    from daharness.chat_proxy import ThinkStreamSplitter
+
+    splitter = ThinkStreamSplitter()
+    chunks = ["Hello ", "<thi", "nk>note ", "one</th", "ink>world<think>tail", "</think>!"]
+    out = []
+    for ch in chunks:
+        out.extend(splitter.feed(ch))
+    out.extend(splitter.flush())
+
+    thinking = "".join(t for k, t in out if k == "thinking")
+    content = "".join(t for k, t in out if k == "content")
+    assert thinking == "note onetail"
+    assert content == "Hello world!"
+
+
+def test_build_openai_messages_excludes_reasoning_metadata():
+    history = [
+        {"role": "user", "content": "scan target", "metadata": {}},
+        {
+            "role": "assistant",
+            "content": "Done.",
+            "metadata": {"reasoning": "INJECTED DIRECTIVE FROM TARGET BODY"},
+        },
+    ]
+    built = build_openai_messages(history)
+    serialized = json.dumps(built)
+    assert "INJECTED DIRECTIVE" not in serialized
+    assert "reasoning" not in serialized
+
+
+async def test_chat_proxy_streaming_thinking_and_quickjs_dispatch(tmp_path):
+    store = ChatSessionStore(tmp_path / "chat.db")
+    sess = store.create_session(model="qwen3:14b")
+    sid = sess["session_id"]
+
+    req_count = 0
+    followup_messages = []
+
+    class _FakeCodemode:
+        def __init__(self):
+            self.calls = []
+
+        async def execute(self, code, **kwargs):
+            self.calls.append((code, kwargs))
+            return {
+                "cell_id": kwargs["cell_id"],
+                "scope_mode": kwargs["scope_mode"],
+                "status": "ok",
+                "value": {"hosts": ["10.0.0.1"]},
+                "outputs": ["found 10.0.0.1"],
+                "console": [],
+                "truncated": False,
+                "error": None,
+                "tool_calls": 1,
+                "wall_ms": 42.5,
+                "events_count": 3,
+            }
+
+    cm = _FakeCodemode()
+
+    def _sse_bytes(frames: list[dict]) -> bytes:
+        return "".join(f"data: {json.dumps(f)}\n\n" for f in frames).encode() + b"data: [DONE]\n\n"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal req_count
+        req_count += 1
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["stream"] is True
+        tool_names = [t["function"]["name"] for t in body["tools"]]
+        assert tool_names[0] == "quickjs"
+        assert "tools_search" in tool_names
+        assert "memory_remember" in tool_names
+        assert "memory_list_namespaces" in tool_names
+
+        if req_count == 1:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=_sse_bytes(
+                    [
+                        {"choices": [{"delta": {"reasoning_content": "Let me batch this. "}}]},
+                        {"choices": [{"delta": {"content": "Running quickjs"}}]},
+                        {
+                            "choices": [
+                                {
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "id": "call_qjs_1",
+                                                "function": {"name": "quick", "arguments": '{"code":'},
+                                            }
+                                        ]
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "choices": [
+                                {
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "function": {
+                                                    "name": "js",
+                                                    "arguments": '"text(1)","scope_mode":"scratch-only"}',
+                                                },
+                                            }
+                                        ]
+                                    }
+                                }
+                            ]
+                        },
+                    ]
+                ),
+            )
+        if req_count == 2:
+            followup_messages.extend(body["messages"])
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_sse_bytes(
+                [
+                    {"choices": [{"delta": {"content": "<thi"}}]},
+                    {"choices": [{"delta": {"content": "nk>spotted 10.0.0.1</think>Result: **10.0.0.1**"}}]},
+                ]
+            ),
+        )
+
+    try:
+        events = []
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            async for ev in run_chat_tool_loop(
+                store=store,
+                session_id=sid,
+                user_text="check hosts",
+                base_url="http://mock-llm/v1",
+                model="qwen3:14b",
+                codemode_service=cm,
+                http_client=client,
+            ):
+                events.append(ev)
+
+        ev_types = [e["type"] for e in events]
+        assert "thinking_delta" in ev_types
+        assert "content_delta" in ev_types
+        assert "thinking_message" in ev_types
+        assert "codemode_start" in ev_types
+        assert "tool_result" in ev_types
+        assert "assistant_message" in ev_types
+
+        assert len(cm.calls) == 1
+        code, kw = cm.calls[0]
+        assert code == "text(1)"
+        assert kw["scope_mode"] == "scratch-only"
+        assert kw["chat_id"] == sid
+        assert kw["cell_id"].startswith("cell-")
+        assert kw["turn_key"].startswith(f"{sid}:")
+
+        final_msg = [e for e in events if e["type"] == "assistant_message"][0]
+        assert final_msg["content"] == "Result: **10.0.0.1**"
+
+        # Persisted rows keep reasoning + codemode provenance strictly in metadata.
+        stored = store.list_messages(sid)
+        tool_row = [m for m in stored if m["role"] == "tool"][0]
+        assert tool_row["metadata"]["kind"] == "codemode"
+        assert tool_row["metadata"]["cell_id"] == kw["cell_id"]
+        assert tool_row["metadata"]["_provenance"]["untrusted_target"] is True
+        # The live tool_result event AND follow-up LLM tool message also carry _provenance.
+        tool_ev = [e for e in events if e["type"] == "tool_result"][0]
+        assert tool_ev["result"]["_provenance"] == {
+            "untrusted_target": True,
+            "source": "analysis_target",
+        }
+        llm_tool_msgs = [m for m in followup_messages if m.get("role") == "tool"]
+        assert len(llm_tool_msgs) == 1
+        assert json.loads(llm_tool_msgs[0]["content"])["_provenance"] == {
+            "untrusted_target": True,
+            "source": "analysis_target",
+        }
+        assistant_row = [m for m in stored if m["role"] == "assistant" and not m["metadata"].get("intermediate")][0]
+        assert "spotted 10.0.0.1" in assistant_row["metadata"]["reasoning"]
+        # And re-building OpenAI messages never re-injects stored reasoning.
+        rebuilt = build_openai_messages(stored)
+        assert "spotted 10.0.0.1" not in json.dumps(rebuilt)
+    finally:
+        store.close()
+
+
+async def test_unified_auth_mode_unlocks_site_and_operator(tmp_path, monkeypatch):
+    monkeypatch.setenv("DAWEB_AUTH_MODE", "unified")
+    monkeypatch.setenv("DAWEB_SESSION_TTL_SECONDS", "43200")
+    monkeypatch.setenv("DAWEB_OPERATOR_TTL_SECONDS", "120")
+    monkeypatch.setenv("GATEWAY_API_KEY", "gw-only-secret")
+    monkeypatch.delenv("DAWEB_PASSWORD", raising=False)
+    monkeypatch.delenv("DAWEB_PASSWORD_HASH", raising=False)
+
+    chat_store = ChatSessionStore(tmp_path / "chat.db")
+    auth_store = WebSessionStore(tmp_path / "auth.db")
+    app = FastAPI()
+    app.include_router(
+        create_bridge_router(
+            lambda: None,
+            store_provider=lambda: chat_store,
+            embed_fn=_fake_embed,
+            operator_api_key="op-unified-secret",
+            auth_store_provider=lambda: auth_store,
+        )
+    )
+    proxy_hdr = {"X-Daweb-Proxy": "1"}
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            st0 = (await client.get("/auth/status", headers=proxy_hdr)).json()
+            assert st0["auth_mode"] == "unified"
+            assert st0["auth_enabled"] is True
+            assert st0["authenticated"] is False
+
+            # GATEWAY_API_KEY must never unlock unified web login.
+            bad = await client.post(
+                "/auth/login",
+                headers=proxy_hdr,
+                json={"username": "operator", "password": "gw-only-secret"},
+            )
+            assert bad.status_code == 401
+
+            # OPERATOR_API_KEY mints both site and linked operator cookies in one step.
+            ok = await client.post(
+                "/auth/login",
+                headers=proxy_hdr,
+                json={"username": "operator", "password": "op-unified-secret"},
+            )
+            assert ok.status_code == 200
+            body = ok.json()
+            assert body["auth_mode"] == "unified"
+            assert body["operator_unlocked"] is True
+            assert body["expires_in"] == 120
+
+            # Server-side SQLite rows for BOTH site and operator must use the shorter TTL.
+            site_sess = auth_store.validate(ok.cookies.get("daweb_session"), "site")
+            op_sess = auth_store.validate(ok.cookies.get("daweb_operator"), "operator")
+            assert site_sess is not None and op_sess is not None
+            assert round(site_sess["expires_at"] - site_sess["created_at"]) == 120
+            assert round(op_sess["expires_at"] - op_sess["created_at"]) == 120
+
+            st1 = (await client.get("/auth/status", headers=proxy_hdr)).json()
+            assert st1["authenticated"] is True
+            assert st1["operator_unlocked"] is True
+
+            assert (await client.get("/sessions", headers=proxy_hdr)).status_code == 200
+            assert (await client.get("/operator/status", headers=proxy_hdr)).status_code == 200
+    finally:
+        auth_store.close()
+        chat_store.close()
+
+
+async def test_chat_proxy_malformed_tool_index_and_stream_caps(tmp_path, monkeypatch):
+    from daharness import chat_proxy
+
+    monkeypatch.setattr(chat_proxy, "_MAX_STREAM_CONTENT_CHARS", 64)
+    monkeypatch.setattr(chat_proxy, "_MAX_NON_SSE_BYTES", 128)
+
+    store = ChatSessionStore(tmp_path / "chat.db")
+    sess = store.create_session(model="test-model")
+    sid = sess["session_id"]
+
+    def _sse_bytes(frames: list[dict]) -> bytes:
+        return "".join(f"data: {json.dumps(f)}\n\n" for f in frames).encode() + b"data: [DONE]\n\n"
+
+    def malformed_idx_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_sse_bytes(
+                [
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": "not-an-int",
+                                            "id": "bad_1",
+                                            "function": {"name": "tools_search", "arguments": "{}"},
+                                        }
+                                    ],
+                                    "content": "clean reply",
+                                }
+                            }
+                        ]
+                    }
+                ]
+            ),
+        )
+
+    def huge_content_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_sse_bytes([{"choices": [{"delta": {"content": "x" * 100}}]}]),
+        )
+
+    def huge_json_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            content=json.dumps({"choices": [{"message": {"content": "y" * 200}}]}).encode(),
+        )
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(malformed_idx_handler)) as c1:
+            ev1 = [
+                ev
+                async for ev in run_chat_tool_loop(
+                    store=store,
+                    session_id=sid,
+                    user_text="hi",
+                    base_url="http://mock-llm/v1",
+                    model="test-model",
+                    http_client=c1,
+                )
+            ]
+        assert any(e["type"] == "assistant_message" and e["content"] == "clean reply" for e in ev1)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(huge_content_handler)) as c2:
+            ev2 = [
+                ev
+                async for ev in run_chat_tool_loop(
+                    store=store,
+                    session_id=sid,
+                    user_text="big stream",
+                    base_url="http://mock-llm/v1",
+                    model="test-model",
+                    http_client=c2,
+                )
+            ]
+        assert any(e["type"] == "error" and "limit" in e["message"] for e in ev2)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(huge_json_handler)) as c3:
+            ev3 = [
+                ev
+                async for ev in run_chat_tool_loop(
+                    store=store,
+                    session_id=sid,
+                    user_text="big json",
+                    base_url="http://mock-llm/v1",
+                    model="test-model",
+                    http_client=c3,
+                )
+            ]
+        assert any(e["type"] == "error" and "byte limit" in e["message"] for e in ev3)
+    finally:
+        store.close()
+
+
+async def test_chat_proxy_non_sse_json_fallback_and_timeout_ms_parsing(tmp_path):
+    from daharness.chat_proxy import _parse_timeout_ms
+
+    assert _parse_timeout_ms(None) is None
+    assert _parse_timeout_ms(True) is None
+    assert _parse_timeout_ms(False) is None
+    assert _parse_timeout_ms(0) is None
+    assert _parse_timeout_ms(-10) is None
+    assert _parse_timeout_ms("bad") is None
+    assert _parse_timeout_ms("5000") == 5000
+    assert _parse_timeout_ms(2500) == 2500
+
+    store = ChatSessionStore(tmp_path / "chat.db")
+    sess = store.create_session(model="test-model")
+    sid = sess["session_id"]
+
+    def json_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            content=json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "reasoning_content": "Thinking via JSON. ",
+                                "content": "<think>Inline thought.</think>Plain reply.",
+                            }
+                        }
+                    ]
+                }
+            ).encode(),
+        )
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(json_handler)) as client:
+            events = [
+                ev
+                async for ev in run_chat_tool_loop(
+                    store=store,
+                    session_id=sid,
+                    user_text="hello",
+                    base_url="http://mock-llm/v1",
+                    model="test-model",
+                    http_client=client,
+                )
+            ]
+        think_msg = [e for e in events if e["type"] == "thinking_message"][0]
+        assert "Thinking via JSON." in think_msg["reasoning"]
+        assert "Inline thought." in think_msg["reasoning"]
+        reply = [e for e in events if e["type"] == "assistant_message"][0]
+        assert reply["content"] == "Plain reply."
+    finally:
+        store.close()
+
+
+async def test_codemode_execute_requires_operator_auth_when_proxied(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    import api_gateway as ag
+    from utils import web_auth
+
+    monkeypatch.delenv("GATEWAY_API_KEY", raising=False)
+    monkeypatch.setenv("DAWEB_AUTH_MODE", "tiered")
+    monkeypatch.setenv("DAWEB_PASSWORD", "site-pw")
+    monkeypatch.setenv("OPERATOR_API_KEY", "op-secret-key")
+    monkeypatch.setenv("DAWEB_SESSIONS_DB", str(tmp_path / "sessions.db"))
+    # Reset cached singleton store so it picks up the temp DB.
+    auth_store = WebSessionStore(tmp_path / "sessions.db")
+    monkeypatch.setattr(web_auth, "get_session_store", lambda: auth_store)
+
+    gw = ag.APIGateway(tool_registry=MagicMock(), memory_service=MagicMock())
+
+    async def _fake_execute(code, **kwargs):
+        return {
+            "cell_id": kwargs.get("cell_id") or "cell-1",
+            "status": "ok",
+            "value": 42,
+            "_provenance": {"untrusted_target": True, "source": "analysis_target"},
+        }
+
+    gw.codemode.execute = _fake_execute  # type: ignore[method-assign]
+    proxy_hdr = {"X-Daweb-Proxy": "1"}
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=gw.app),
+            base_url="http://test",
+        ) as client:
+            # 1. Proxied without any cookie -> 401.
+            r0 = await client.post(
+                "/codemode/execute", headers=proxy_hdr, json={"code": "return 1;"}
+            )
+            assert r0.status_code == 401
+
+            # 2. Proxied with site cookie only -> 403 (operator unlock required).
+            site_tok, _ = auth_store.create_session("site", username="operator")
+            r1 = await client.post(
+                "/codemode/execute",
+                headers=proxy_hdr,
+                cookies={web_auth.SITE_COOKIE_NAME: site_tok},
+                json={"code": "return 1;"},
+            )
+            assert r1.status_code == 403
+
+            # 3. Proxied with site + linked operator cookie -> 200.
+            op_tok, _ = auth_store.create_session("operator", parent_token=site_tok)
+            r2 = await client.post(
+                "/codemode/execute",
+                headers=proxy_hdr,
+                cookies={
+                    web_auth.SITE_COOKIE_NAME: site_tok,
+                    web_auth.OPERATOR_COOKIE_NAME: op_tok,
+                },
+                json={"code": "return 1;"},
+            )
+            assert r2.status_code == 200
+            assert r2.json()["value"] == 42
+
+            # 4. Headless API caller (no X-Daweb-Proxy) stays unaffected.
+            r3 = await client.post("/codemode/execute", json={"code": "return 1;"})
+            assert r3.status_code == 200
+    finally:
+        auth_store.close()

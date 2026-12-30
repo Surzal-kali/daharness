@@ -25,6 +25,23 @@ export type StreamEvent =
   | { type: 'session'; session: ChatSession }
   | { type: 'user_message'; message: ChatMessage }
   | { type: 'assistant_tool_intent'; message: ChatMessage }
+  | { type: 'thinking_delta'; turn_key?: string; step?: number; text: string }
+  | { type: 'content_delta'; turn_key?: string; step?: number; text: string }
+  | {
+      type: 'thinking_message'
+      turn_key?: string
+      step?: number
+      message_id?: string | null
+      reasoning: string
+      narration?: string
+    }
+  | {
+      type: 'codemode_start'
+      call_id: string
+      cell_id: string
+      code: string
+      scope_mode: CodemodeScopeMode
+    }
   | { type: 'tool_call'; id: string; name: string; arguments: unknown }
   | {
       type: 'tool_result'
@@ -143,12 +160,96 @@ export type MemoryQueryResponse = {
 }
 
 export type AuthStatus = {
+  auth_mode?: 'tiered' | 'unified'
   auth_enabled: boolean
   authenticated: boolean
   username: string | null
   operator_enabled: boolean
   operator_error: string | null
   operator_unlocked: boolean
+}
+
+export type EngagementStatusView = {
+  armed: boolean
+  current: Record<string, unknown> | null
+  db: {
+    connected?: boolean
+    reason?: string
+    [key: string]: unknown
+  }
+  filter_slug: string | null
+  history: Array<Record<string, unknown>>
+  history_error: string | null
+}
+
+export type FindingItem = {
+  id: string
+  title: string
+  severity: string
+  cwe?: string | null
+  asset: string
+  evidence?: Record<string, string>
+  repro?: string[]
+  tool_chain?: string[]
+  memory_ref?: string | null
+  ts: string
+  status: string
+  superseded_by?: string | null
+  closed_by?: string | null
+  closed_reason?: string | null
+  closed_ts?: string | null
+}
+
+export type FindingsResponse = {
+  findings: FindingItem[]
+  total: number
+  open_count: number
+  returned: number
+  error?: string
+}
+
+export type UnknownItem = {
+  id: string
+  question: string
+  domain: string
+  asset: string
+  context: string
+  opened_by: string
+  resolution: string
+  resolved_by: string
+  status: string
+  ts: string
+  closed_ts: string
+}
+
+export type UnknownsResponse = {
+  unknowns: UnknownItem[]
+  total: number
+  open_count: number
+  returned: number
+  error?: string
+}
+
+export type JobItem = {
+  job_id: string
+  agent_id: string
+  tool: string
+  status: 'running' | 'done' | string
+  started: number
+  timed_out: boolean
+  log_file: string
+}
+
+export type JobsResponse = {
+  jobs: JobItem[]
+  stats: {
+    total: number
+    running: number
+    db?: string
+    jobs_dir?: string
+  }
+  returned: number
+  error?: string
 }
 
 export type CodemodeScopeMode = 'pure' | 'scratch-only' | 'target-touching'
@@ -355,7 +456,13 @@ export function createBridgeClient(baseUrl = DEFAULT_BRIDGE_BASE) {
     async login(
       username: string,
       password: string,
-    ): Promise<{ authenticated: boolean; username: string; expires_in: number }> {
+    ): Promise<{
+      authenticated: boolean
+      username: string
+      expires_in: number
+      auth_mode?: 'tiered' | 'unified'
+      operator_unlocked?: boolean
+    }> {
       return requestJson(`${base}/auth/login`, {
         method: 'POST',
         body: JSON.stringify({ username, password }),
@@ -426,6 +533,7 @@ export function createBridgeClient(baseUrl = DEFAULT_BRIDGE_BASE) {
         model?: string
         apiKey?: string
         useTools?: boolean
+        signal?: AbortSignal
       },
       onEvent: (event: StreamEvent) => void,
     ): Promise<void> {
@@ -442,6 +550,7 @@ export function createBridgeClient(baseUrl = DEFAULT_BRIDGE_BASE) {
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
+        signal: options.signal,
       })
 
       if (!response.ok) {
@@ -468,6 +577,7 @@ export function createBridgeClient(baseUrl = DEFAULT_BRIDGE_BASE) {
         const { done, value } = await reader.read()
         if (done) break
         buffer += decoder.decode(value, { stream: true })
+        // TODO: handle CRLF (\r\n\r\n) frame separators if a reverse proxy normalizes SSE newlines.
         const parts = buffer.split('\n\n')
         buffer = parts.pop() || ''
         for (const chunk of parts) {
@@ -520,6 +630,55 @@ export function createBridgeClient(baseUrl = DEFAULT_BRIDGE_BASE) {
 
     async getScopeStatus(): Promise<ScopeStatusView> {
       return requestJson<ScopeStatusView>(`${base}/operator/scope`)
+    },
+
+    async getEngagement(
+      options: { slug?: string; all?: boolean; limit?: number } = {},
+    ): Promise<EngagementStatusView> {
+      const params = new URLSearchParams()
+      if (options.slug?.trim()) params.set('slug', options.slug.trim())
+      if (options.all) params.set('all', 'true')
+      if (options.limit) params.set('limit', String(options.limit))
+      const qs = params.toString()
+      return requestJson<EngagementStatusView>(`${base}/operator/engagement${qs ? `?${qs}` : ''}`)
+    },
+
+    async getFindings(
+      options: { includeClosed?: boolean; severity?: string; asset?: string; limit?: number } = {},
+    ): Promise<FindingsResponse> {
+      const params = new URLSearchParams()
+      if (options.includeClosed !== undefined) {
+        params.set('include_closed', options.includeClosed ? 'true' : 'false')
+      }
+      if (options.severity?.trim()) params.set('severity', options.severity.trim())
+      if (options.asset?.trim()) params.set('asset', options.asset.trim())
+      if (options.limit) params.set('limit', String(options.limit))
+      const qs = params.toString()
+      return requestJson<FindingsResponse>(`${base}/operator/findings${qs ? `?${qs}` : ''}`)
+    },
+
+    async getUnknowns(
+      options: { includeClosed?: boolean; domain?: string; asset?: string; limit?: number } = {},
+    ): Promise<UnknownsResponse> {
+      const params = new URLSearchParams()
+      if (options.includeClosed !== undefined) {
+        params.set('include_closed', options.includeClosed ? 'true' : 'false')
+      }
+      if (options.domain?.trim()) params.set('domain', options.domain.trim())
+      if (options.asset?.trim()) params.set('asset', options.asset.trim())
+      if (options.limit) params.set('limit', String(options.limit))
+      const qs = params.toString()
+      return requestJson<UnknownsResponse>(`${base}/operator/unknowns${qs ? `?${qs}` : ''}`)
+    },
+
+    async getJobs(
+      options: { agentId?: string; limit?: number } = {},
+    ): Promise<JobsResponse> {
+      const params = new URLSearchParams()
+      if (options.agentId?.trim()) params.set('agent_id', options.agentId.trim())
+      if (options.limit) params.set('limit', String(options.limit))
+      const qs = params.toString()
+      return requestJson<JobsResponse>(`${base}/operator/jobs${qs ? `?${qs}` : ''}`)
     },
 
     async armScope(options: {
@@ -692,6 +851,7 @@ export function createBridgeClient(baseUrl = DEFAULT_BRIDGE_BASE) {
         const { done, value } = await reader.read()
         if (done) break
         buffer += decoder.decode(value, { stream: true })
+        // TODO: handle CRLF (\r\n\r\n) frame separators if a reverse proxy normalizes SSE newlines.
         const parts = buffer.split('\n\n')
         buffer = parts.pop() || ''
         for (const chunk of parts) {

@@ -38,12 +38,28 @@ from utils.state_perms import reconcile_sqlite_modes
 logger = logging.getLogger(__name__)
 
 SessionKind = Literal["site", "operator"]
+AuthMode = Literal["tiered", "unified"]
 
 SITE_COOKIE_NAME = "daweb_session"
 OPERATOR_COOKIE_NAME = "daweb_operator"
 DEFAULT_USERNAME = "operator"
 DEFAULT_SITE_TTL_SECONDS = 12 * 3600
 DEFAULT_OPERATOR_TTL_SECONDS = 2 * 3600
+
+
+def auth_mode() -> AuthMode:
+    """Return configured daweb auth mode: ``'tiered'`` (default) or ``'unified'``.
+
+    - ``tiered``: separate ``DAWEB_PASSWORD``/``DAWEB_PASSWORD_HASH`` site login
+      and ``OPERATOR_API_KEY`` unlock (highest separation of privilege).
+    - ``unified``: single login verified constant-time against ``OPERATOR_API_KEY``
+      (never ``GATEWAY_API_KEY``) minting linked short-TTL ``HttpOnly`` site and
+      operator cookies in one step for solo local operator workflows.
+    """
+    raw = os.getenv("DAWEB_AUTH_MODE", "").strip().lower()
+    if raw == "unified":
+        return "unified"
+    return "tiered"
 _SCRYPT_N = 16384
 _SCRYPT_R = 8
 _SCRYPT_P = 1
@@ -64,7 +80,8 @@ def _hash_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
-def _ttl_seconds(kind: SessionKind) -> int:
+def session_ttl_seconds(kind: SessionKind) -> int:
+    """Resolve the configured TTL (in seconds) for ``site`` or ``operator`` sessions."""
     if kind == "operator":
         raw = os.getenv("DAWEB_OPERATOR_TTL_SECONDS", "").strip()
         default = DEFAULT_OPERATOR_TTL_SECONDS
@@ -81,6 +98,9 @@ def _ttl_seconds(kind: SessionKind) -> int:
     return default
 
 
+_ttl_seconds = session_ttl_seconds
+
+
 def site_username() -> str:
     """Configured web login username (default: ``operator``)."""
     return os.getenv("DAWEB_USERNAME", "").strip() or DEFAULT_USERNAME
@@ -92,6 +112,73 @@ def site_auth_configured() -> bool:
         os.getenv("DAWEB_PASSWORD_HASH", "").strip()
         or os.getenv("DAWEB_PASSWORD", "").strip()
     )
+
+
+def operator_key_config(
+    operator_api_key: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Resolve ``OPERATOR_API_KEY`` and reject missing or gateway-key reuse."""
+    expected = (
+        operator_api_key.strip()
+        if operator_api_key is not None
+        else os.getenv("OPERATOR_API_KEY", "").strip()
+    )
+    if not expected:
+        return None, "Operator routes disabled: OPERATOR_API_KEY is not configured."
+    gateway_key = os.getenv("GATEWAY_API_KEY", "").strip()
+    if gateway_key and secrets.compare_digest(expected, gateway_key):
+        return None, "Misconfiguration: OPERATOR_API_KEY must differ from GATEWAY_API_KEY."
+    return expected, None
+
+
+def check_site_session(
+    site_cookie: str | None,
+    *,
+    store: WebSessionStore | None = None,
+    operator_api_key: str | None = None,
+) -> tuple[int, str] | None:
+    """Validate a proxied daweb site session cookie for the active auth mode.
+
+    Returns ``(status_code, detail)`` when rejected, or ``None`` when valid.
+    """
+    if auth_mode() == "unified":
+        op_key, op_err = operator_key_config(operator_api_key)
+        if op_key is None:
+            return 503, op_err or "Operator routes disabled: OPERATOR_API_KEY is not configured."
+    elif not site_auth_configured():
+        return (
+            503,
+            "Web login is not configured: set DAWEB_PASSWORD or DAWEB_PASSWORD_HASH.",
+        )
+    sess_store = store or get_session_store()
+    if not site_cookie or sess_store.validate(site_cookie, "site") is None:
+        return 401, "Authentication required. Sign in to access daweb."
+    return None
+
+
+def check_operator_auth(
+    operator_header: str | None,
+    operator_cookie: str | None,
+    *,
+    store: WebSessionStore | None = None,
+    operator_api_key: str | None = None,
+) -> tuple[int, str] | None:
+    """Fail-closed operator check via ``X-Operator-Key`` or ``daweb_operator`` cookie.
+
+    Returns ``(status_code, detail)`` when rejected, or ``None`` when authorized.
+    """
+    expected, err = operator_key_config(operator_api_key)
+    if expected is None:
+        return 503, err or "Operator routes disabled: OPERATOR_API_KEY is not configured."
+    provided_hdr = (operator_header or "").strip()
+    if provided_hdr:
+        if not secrets.compare_digest(provided_hdr, expected):
+            return 403, "Invalid or missing X-Operator-Key header."
+        return None
+    sess_store = store or get_session_store()
+    if operator_cookie and sess_store.validate(operator_cookie, "operator") is not None:
+        return None
+    return 403, "Operator session locked: unlock with OPERATOR_API_KEY."
 
 
 def hash_password(password: str) -> str:

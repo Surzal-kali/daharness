@@ -678,6 +678,7 @@ class CodemodeService:
             "tool_calls": cell.tool_calls,
             "wall_ms": wall_ms,
             "events_count": 0,
+            "_provenance": {"untrusted_target": True, "source": "analysis_target"},
         }
         done_ev = await cell.event_log.append({"type": "done", "status": result["status"]})
         result["events_count"] = done_ev["id"]

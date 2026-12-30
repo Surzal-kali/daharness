@@ -70,7 +70,12 @@ from utils.web_auth import (
     OPERATOR_COOKIE_NAME,
     SITE_COOKIE_NAME,
     WebSessionStore,
+    auth_mode,
+    check_operator_auth,
+    check_site_session,
     get_session_store,
+    operator_key_config,
+    session_ttl_seconds,
     site_auth_configured,
     verify_site_credentials,
 )
@@ -287,6 +292,7 @@ def create_bridge_router(
     auth_store_provider: Callable[[], WebSessionStore] | None = None,
     tool_registry_provider: Callable[[], Any] | None = None,
     meta_tool_dispatcher: DispatchFn | None = None,
+    codemode_service_provider: Callable[[], Any] | None = None,
     kernel_manager_provider: Callable[[], Any] | None = None,
     prefix: str = "",
 ) -> APIRouter:
@@ -303,17 +309,7 @@ def create_bridge_router(
     _rate_limiter = LoginRateLimiter()
 
     def _operator_key_config() -> tuple[str | None, str | None]:
-        expected = (
-            operator_api_key.strip()
-            if operator_api_key is not None
-            else os.getenv("OPERATOR_API_KEY", "").strip()
-        )
-        if not expected:
-            return None, "Operator routes disabled: OPERATOR_API_KEY is not configured."
-        gateway_key = os.getenv("GATEWAY_API_KEY", "").strip()
-        if gateway_key and secrets.compare_digest(expected, gateway_key):
-            return None, "Misconfiguration: OPERATOR_API_KEY must differ from GATEWAY_API_KEY."
-        return expected, None
+        return operator_key_config(operator_api_key)
 
     def _require_site_session(request: Request) -> None:
         """Gate proxied browser requests behind a verified ``daweb_session`` cookie.
@@ -325,40 +321,28 @@ def create_bridge_router(
         """
         if request.headers.get("X-Daweb-Proxy", "").strip() != "1":
             return
-        if not site_auth_configured():
-            raise HTTPException(
-                status_code=503,
-                detail="Web login is not configured: set DAWEB_PASSWORD or DAWEB_PASSWORD_HASH.",
-            )
-        token = request.cookies.get(SITE_COOKIE_NAME)
-        if _get_auth_store().validate(token, "site") is None:
-            raise HTTPException(
-                status_code=401,
-                detail="Authentication required. Sign in to access daweb.",
-            )
+        rejection = check_site_session(
+            request.cookies.get(SITE_COOKIE_NAME),
+            store=_get_auth_store(),
+            operator_api_key=operator_api_key,
+        )
+        if rejection is not None:
+            status_code, detail = rejection
+            raise HTTPException(status_code=status_code, detail=detail)
 
     def _require_operator(request: Request) -> None:
         """Fail-closed operator auth via ``X-Operator-Key`` header or
         ``daweb_operator`` HttpOnly session cookie (distinct from
         ``GATEWAY_API_KEY`` so models/MCP clients cannot self-promote)."""
-        expected, err = _operator_key_config()
-        if expected is None:
-            raise HTTPException(status_code=503, detail=err)
-        provided_hdr = request.headers.get("X-Operator-Key", "").strip()
-        if provided_hdr:
-            if not secrets.compare_digest(provided_hdr, expected):
-                raise HTTPException(
-                    status_code=403,
-                    detail="Invalid or missing X-Operator-Key header.",
-                )
-            return
-        op_token = request.cookies.get(OPERATOR_COOKIE_NAME)
-        if op_token and _get_auth_store().validate(op_token, "operator") is not None:
-            return
-        raise HTTPException(
-            status_code=403,
-            detail="Operator session locked: unlock with OPERATOR_API_KEY.",
+        rejection = check_operator_auth(
+            request.headers.get("X-Operator-Key"),
+            request.cookies.get(OPERATOR_COOKIE_NAME),
+            store=_get_auth_store(),
+            operator_api_key=operator_api_key,
         )
+        if rejection is not None:
+            status_code, detail = rejection
+            raise HTTPException(status_code=status_code, detail=detail)
 
     protected = APIRouter(dependencies=[Depends(_require_site_session)])
 
@@ -366,14 +350,15 @@ def create_bridge_router(
 
     @router.get("/auth/status")
     async def auth_status(request: Request):
-        auth_enabled = site_auth_configured()
+        mode = auth_mode()
+        op_key, op_err = _operator_key_config()
+        auth_enabled = (op_key is not None) if mode == "unified" else site_auth_configured()
         site_cookie = request.cookies.get(SITE_COOKIE_NAME)
         site_sess = (
             _get_auth_store().validate(site_cookie, "site")
             if auth_enabled and site_cookie
             else None
         )
-        op_key, op_err = _operator_key_config()
         op_unlocked = False
         op_cookie = request.cookies.get(OPERATOR_COOKIE_NAME)
         if (
@@ -383,6 +368,7 @@ def create_bridge_router(
         ):
             op_unlocked = _get_auth_store().validate(op_cookie, "operator") is not None
         return {
+            "auth_mode": mode,
             "auth_enabled": auth_enabled,
             "authenticated": site_sess is not None,
             "username": site_sess["username"] if site_sess else None,
@@ -393,11 +379,7 @@ def create_bridge_router(
 
     @router.post("/auth/login")
     async def auth_login(req: LoginRequest, request: Request, response: Response):
-        if not site_auth_configured():
-            raise HTTPException(
-                status_code=503,
-                detail="Web login is not configured: set DAWEB_PASSWORD or DAWEB_PASSWORD_HASH.",
-            )
+        mode = auth_mode()
         client_ip = _client_ip(request)
         retry_after = _rate_limiter.check("login", client_ip)
         if retry_after is not None:
@@ -405,6 +387,63 @@ def create_bridge_router(
                 status_code=429,
                 detail=f"Too many failed login attempts. Retry in {retry_after}s.",
                 headers={"Retry-After": str(retry_after)},
+            )
+        secure = _is_secure_request(request)
+
+        if mode == "unified":
+            op_key, op_err = _operator_key_config()
+            if op_key is None:
+                raise HTTPException(status_code=503, detail=op_err)
+            provided = (req.password or "").strip()
+            if not provided or not secrets.compare_digest(provided, op_key):
+                _rate_limiter.record_failure("login", client_ip)
+                raise HTTPException(status_code=401, detail="Invalid OPERATOR_API_KEY.")
+            _rate_limiter.clear("login", client_ip)
+
+            clean_user = (req.username or "").strip() or "operator"
+            # Unified mode persists both linked rows with the shorter effective TTL
+            # so the server-side site session expires together with operator access.
+            store = _get_auth_store()
+            effective_ttl = min(
+                session_ttl_seconds("site"),
+                session_ttl_seconds("operator"),
+            )
+            site_token, ttl = store.create_session(
+                "site",
+                username=clean_user,
+                ttl_seconds=effective_ttl,
+            )
+            op_token, op_ttl = store.create_session(
+                "operator",
+                parent_token=site_token,
+                ttl_seconds=effective_ttl,
+            )
+            _set_auth_cookie(
+                response,
+                name=SITE_COOKIE_NAME,
+                value=site_token,
+                max_age=ttl,
+                secure=secure,
+            )
+            _set_auth_cookie(
+                response,
+                name=OPERATOR_COOKIE_NAME,
+                value=op_token,
+                max_age=op_ttl,
+                secure=secure,
+            )
+            return {
+                "authenticated": True,
+                "username": clean_user,
+                "expires_in": effective_ttl,
+                "auth_mode": "unified",
+                "operator_unlocked": True,
+            }
+
+        if not site_auth_configured():
+            raise HTTPException(
+                status_code=503,
+                detail="Web login is not configured: set DAWEB_PASSWORD or DAWEB_PASSWORD_HASH.",
             )
         if not verify_site_credentials(req.username, req.password):
             _rate_limiter.record_failure("login", client_ip)
@@ -418,11 +457,17 @@ def create_bridge_router(
             name=SITE_COOKIE_NAME,
             value=token,
             max_age=ttl,
-            secure=_is_secure_request(request),
+            secure=secure,
         )
         # Clear any stale operator cookie on a fresh site login.
         _clear_auth_cookie(response, OPERATOR_COOKIE_NAME)
-        return {"authenticated": True, "username": clean_user, "expires_in": ttl}
+        return {
+            "authenticated": True,
+            "username": clean_user,
+            "expires_in": ttl,
+            "auth_mode": "tiered",
+            "operator_unlocked": False,
+        }
 
     @router.post("/auth/logout")
     async def auth_logout(request: Request, response: Response):
@@ -766,6 +811,8 @@ def create_bridge_router(
                 detail="Configure model base URL and model name in Settings before sending.",
             )
 
+        codemode_svc = codemode_service_provider() if codemode_service_provider else None
+
         async def _event_stream():
             async for event in run_chat_tool_loop(
                 store=_get_store(),
@@ -778,6 +825,7 @@ def create_bridge_router(
                 use_tools=req.use_tools,
                 max_iterations=req.max_iterations,
                 dispatch_fn=meta_tool_dispatcher,
+                codemode_service=codemode_svc,
             ):
                 yield format_sse(event)
 
@@ -1251,6 +1299,133 @@ def create_bridge_router(
             }
 
         return await asyncio.to_thread(_snapshot)
+
+    # ── Operator hunt-state ledgers (read-only: findings, unknowns, jobs) ─────
+
+    @protected.get("/operator/findings")
+    async def operator_list_findings(
+        request: Request,
+        status: str | None = Query(default=None),
+        severity: str | None = Query(default=None),
+        asset: str | None = Query(default=None),
+        include_closed: bool = Query(default=True),
+        limit: int = Query(default=100, ge=1, le=500),
+    ):
+        _require_operator(request)
+        from daharness.findings import FindingStore
+
+        def _load() -> dict[str, Any]:
+            store = FindingStore()
+            try:
+                rows = store.all()
+            finally:
+                store.close()
+            total = len(rows)
+            open_count = sum(1 for f in rows if f.status == "open")
+            if not include_closed:
+                rows = [f for f in rows if f.status == "open"]
+            elif status and status.strip():
+                st = status.strip().lower()
+                rows = [f for f in rows if f.status.lower() == st]
+            if severity and severity.strip():
+                sev = severity.strip().upper()
+                rows = [f for f in rows if f.severity.upper() == sev]
+            if asset and asset.strip():
+                needle = asset.strip().lower()
+                rows = [f for f in rows if needle in (f.asset or "").lower()]
+            rows = list(reversed(rows))[:limit]
+            return {
+                "findings": [f.model_dump() for f in rows],
+                "total": total,
+                "open_count": open_count,
+                "returned": len(rows),
+            }
+
+        try:
+            return await asyncio.to_thread(_load)
+        except Exception as exc:
+            logger.error("[web_bridge] operator_list_findings failed: %s", exc, exc_info=True)
+            return {
+                "findings": [],
+                "total": 0,
+                "open_count": 0,
+                "returned": 0,
+                "error": "Failed to load findings.",
+            }
+
+    @protected.get("/operator/unknowns")
+    async def operator_list_unknowns(
+        request: Request,
+        status: str | None = Query(default="open"),
+        domain: str | None = Query(default=None),
+        asset: str | None = Query(default=None),
+        include_closed: bool = Query(default=False),
+        limit: int = Query(default=100, ge=1, le=500),
+    ):
+        _require_operator(request)
+        from daharness.findings import FindingStore
+
+        def _load() -> dict[str, Any]:
+            store = FindingStore()
+            try:
+                all_items = store.unknowns(include_closed=True)
+                items = store.unknowns(
+                    status=None if include_closed else (status.strip() if status and status.strip() else None),
+                    domain=domain.strip() if domain and domain.strip() else None,
+                    asset=asset.strip() if asset and asset.strip() else None,
+                    include_closed=include_closed,
+                )
+            finally:
+                store.close()
+            open_count = sum(1 for u in all_items if u.status == "open")
+            sliced = list(reversed(items))[:limit]
+            return {
+                "unknowns": [u.model_dump() for u in sliced],
+                "total": len(all_items),
+                "open_count": open_count,
+                "returned": len(sliced),
+            }
+
+        try:
+            return await asyncio.to_thread(_load)
+        except Exception as exc:
+            logger.error("[web_bridge] operator_list_unknowns failed: %s", exc, exc_info=True)
+            return {
+                "unknowns": [],
+                "total": 0,
+                "open_count": 0,
+                "returned": 0,
+                "error": "Failed to load unknowns.",
+            }
+
+    @protected.get("/operator/jobs")
+    async def operator_list_jobs(
+        request: Request,
+        agent_id: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+    ):
+        _require_operator(request)
+        from utils.job_store import get_store as get_job_store
+
+        def _load() -> dict[str, Any]:
+            store = get_job_store()
+            jobs = store.list_jobs(
+                agent_id=agent_id.strip() if agent_id and agent_id.strip() else None,
+                limit=limit,
+            )
+            stats = store.stats()
+            return {"jobs": jobs, "stats": stats, "returned": len(jobs)}
+
+        try:
+            return await asyncio.to_thread(_load)
+        except Exception as exc:
+            logger.error("[web_bridge] operator_list_jobs failed: %s", exc, exc_info=True)
+            return {
+                "jobs": [],
+                "stats": {"total": 0, "running": 0},
+                "returned": 0,
+                "error": "Failed to load jobs.",
+            }
 
     # ── Operator console lane: allowlisted CLI verbs + IPython kernel ─────────
 

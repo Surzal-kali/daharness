@@ -1146,27 +1146,31 @@ class APIGateway:
         def _require_daweb_session_if_proxied(request: Request) -> None:
             if request.headers.get("X-Daweb-Proxy", "").strip() != "1":
                 return
-            from utils.web_auth import (
-                SITE_COOKIE_NAME,
-                get_session_store,
-                site_auth_configured,
-            )
+            from utils.web_auth import SITE_COOKIE_NAME, check_site_session
 
-            if not site_auth_configured():
-                raise HTTPException(
-                    status_code=503,
-                    detail="Web login is not configured: set DAWEB_PASSWORD or DAWEB_PASSWORD_HASH.",
-                )
-            token = request.cookies.get(SITE_COOKIE_NAME)
-            if not token or get_session_store().validate(token, "site") is None:
-                raise HTTPException(
-                    status_code=401,
-                    detail="Authentication required. Sign in to access daweb.",
-                )
+            rejection = check_site_session(request.cookies.get(SITE_COOKIE_NAME))
+            if rejection is not None:
+                status_code, detail = rejection
+                raise HTTPException(status_code=status_code, detail=detail)
+
+        def _require_daweb_operator_if_proxied(request: Request) -> None:
+            if request.headers.get("X-Daweb-Proxy", "").strip() != "1":
+                return
+            _require_daweb_session_if_proxied(request)
+            from utils.web_auth import OPERATOR_COOKIE_NAME, check_operator_auth
+
+            rejection = check_operator_auth(
+                request.headers.get("X-Operator-Key"),
+                request.cookies.get(OPERATOR_COOKIE_NAME),
+            )
+            if rejection is not None:
+                status_code, detail = rejection
+                raise HTTPException(status_code=status_code, detail=detail)
 
         @self.app.post("/codemode/execute")
         async def codemode_execute(req: CodemodeExecuteRequest, request: Request):
-            _require_daweb_session_if_proxied(request)
+            # Direct QuickJS cell execution from daweb requires tiered operator unlock.
+            _require_daweb_operator_if_proxied(request)
             from utils.agent_identity import resolve_agent_id
 
             raw_agent = req.agent_id or request.headers.get("X-Daharness-Agent-Id")
@@ -1203,6 +1207,8 @@ class APIGateway:
             log = self.codemode.get_event_log(cell_id)
             if log is None:
                 raise HTTPException(404, f"Unknown cell_id '{cell_id}'")
+            # TODO: decide whether omitting agent_id / X-Daharness-Agent-Id should fail closed
+            # instead of skipping the cell ownership check (pre-existing behavior).
             caller_agent = agent_id or request.headers.get("X-Daharness-Agent-Id")
             if caller_agent:
                 from utils.agent_identity import resolve_agent_id
@@ -1231,6 +1237,8 @@ class APIGateway:
             log = self.codemode.get_event_log(cell_id)
             if log is None:
                 raise HTTPException(404, f"Unknown cell_id '{cell_id}'")
+            # TODO: decide whether omitting X-Daharness-Agent-Id should fail closed
+            # instead of skipping the cell ownership check (pre-existing behavior).
             caller_agent = request.headers.get("X-Daharness-Agent-Id")
             if caller_agent:
                 from utils.agent_identity import resolve_agent_id
@@ -1257,6 +1265,7 @@ class APIGateway:
                 lambda: self.memory_service,
                 tool_registry_provider=lambda: self.tool_registry,
                 meta_tool_dispatcher=self.in_process_dispatch,
+                codemode_service_provider=lambda: self.codemode,
             )
         )
 
