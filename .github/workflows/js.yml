@@ -1,0 +1,89 @@
+name: js
+
+# Gate for the JS/TS surfaces:
+# - daweb/: TypeScript check + Vite production build
+# - codemode_runner/: ESM syntax check + QuickJS sandbox pytest suite
+#   (python.yml skips those 9 tests cleanly when quickjs-wasi is absent)
+on:
+  push:
+    paths:
+      - "daweb/**"
+      - "codemode_runner/**"
+      - "daharness/codemode.py"
+      - "api_gateway.py"
+      - "tests/test_codemode_sandbox.py"
+      - ".github/workflows/js.yml"
+  pull_request:
+    paths:
+      - "daweb/**"
+      - "codemode_runner/**"
+      - "daharness/codemode.py"
+      - "api_gateway.py"
+      - "tests/test_codemode_sandbox.py"
+      - ".github/workflows/js.yml"
+  workflow_dispatch: {}   # re-runnable from the Actions tab without a new push
+
+permissions:
+  contents: read
+
+jobs:
+  daweb:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: daweb
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: daweb/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check and build
+        # daweb/package.json runs `tsc -b && vite build`.
+        run: npm run build
+
+  codemode:
+    runs-on: ubuntu-latest
+    env:
+      # Same hermetic defaults as python.yml.
+      EMBED_URL: ""
+      DACUSTOMS_DIR: ""
+      WORKSPACE_ROOT: ""
+      PYTHONHASHSEED: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: codemode_runner/package-lock.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install codemode_runner deps
+        run: npm --prefix codemode_runner ci
+
+      - name: Syntax-check runner scripts
+        run: |
+          node --check codemode_runner/supervisor.mjs
+          node --check codemode_runner/worker.mjs
+
+      - name: Install framework + test deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Test codemode sandbox suite
+        # Fails loudly if quickjs-wasi regresses: all 10 tests should execute here.
+        run: python -m pytest tests/test_codemode_sandbox.py -v -rs
