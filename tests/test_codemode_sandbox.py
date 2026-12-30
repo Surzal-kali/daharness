@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shutil
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -32,6 +34,53 @@ from daharness.codemode import CodemodeService, parse_cell_options
 
 def _run(coro):
     return asyncio.run(coro)
+
+
+def _quickjs_unavailable_reason() -> str | None:
+    """Return a skip reason if Node or quickjs-wasi is absent (mirrors supervisor.mjs)."""
+    node_bin = os.getenv("CODEMODE_NODE_BIN") or "node"
+    if shutil.which(node_bin) is None:
+        return f"codemode runtime unavailable: Node binary '{node_bin}' not found"
+
+    candidates: list[Path] = []
+    env_qjs = (os.getenv("CODEMODE_QUICKJS_PATH") or "").strip()
+    if env_qjs:
+        candidates.append(Path(env_qjs).resolve())
+    candidates.append(ROOT / "codemode_runner" / "node_modules" / "quickjs-wasi")
+    try:
+        candidates.append(
+            Path.home()
+            / ".pi"
+            / "profiles"
+            / "hacking"
+            / "install"
+            / "releases"
+            / "1.12.0"
+            / "node_modules"
+            / "quickjs-wasi"
+        )
+    except RuntimeError:
+        pass
+
+    for pkg_dir in dict.fromkeys(candidates):
+        try:
+            if (pkg_dir / "dist" / "index.js").is_file() and (pkg_dir / "quickjs.wasm").is_file():
+                return None
+        except OSError:
+            continue
+
+    checked = ", ".join(str(p) for p in dict.fromkeys(candidates))
+    return (
+        "quickjs-wasi not installed in this environment "
+        f"(set CODEMODE_QUICKJS_PATH or run npm install in codemode_runner; checked: {checked})"
+    )
+
+
+_QUICKJS_SKIP_REASON = _quickjs_unavailable_reason()
+requires_quickjs = pytest.mark.skipif(
+    _QUICKJS_SKIP_REASON is not None,
+    reason=_QUICKJS_SKIP_REASON or "",
+)
 
 
 def test_parse_cell_options_and_scope_escalation_blocked():
@@ -52,6 +101,7 @@ def test_parse_cell_options_and_scope_escalation_blocked():
     assert opts_clamped["timeout_ms"] <= 300_000
 
 
+@requires_quickjs
 def test_basic_execution_output_and_console():
     async def _go():
         async def dispatch(*_args, **_kwargs):
@@ -76,6 +126,7 @@ def test_basic_execution_output_and_console():
     _run(_go())
 
 
+@requires_quickjs
 def test_tight_cpu_loop_and_async_loop_interrupt_keep_pool_healthy():
     async def _go():
         async def dispatch(*_args, **_kwargs):
@@ -111,6 +162,7 @@ def test_tight_cpu_loop_and_async_loop_interrupt_keep_pool_healthy():
     _run(_go())
 
 
+@requires_quickjs
 def test_oom_in_cell_a_does_not_corrupt_cell_b():
     async def _go():
         async def dispatch(*_args, **_kwargs):
@@ -139,6 +191,7 @@ def test_oom_in_cell_a_does_not_corrupt_cell_b():
     _run(_go())
 
 
+@requires_quickjs
 def test_stalled_promise_syntax_error_and_thrown_error_surface_cleanly():
     async def _go():
         async def dispatch(*_args, **_kwargs):
@@ -176,6 +229,7 @@ def test_stalled_promise_syntax_error_and_thrown_error_surface_cleanly():
     _run(_go())
 
 
+@requires_quickjs
 def test_verbatim_error_propagation_scope_disabled_budget():
     async def _go():
         async def dispatch(name, args, **_kwargs):
@@ -265,6 +319,7 @@ def test_verbatim_error_propagation_scope_disabled_budget():
     _run(_go())
 
 
+@requires_quickjs
 def test_capability_scoping_pure_and_scratch_only():
     async def _go():
         called = []
@@ -310,6 +365,7 @@ def test_capability_scoping_pure_and_scratch_only():
     _run(_go())
 
 
+@requires_quickjs
 def test_store_load_isolation_and_rollback_on_failure():
     async def _go():
         async def dispatch(*_args, **_kwargs):
@@ -380,6 +436,7 @@ def test_store_load_isolation_and_rollback_on_failure():
     _run(_go())
 
 
+@requires_quickjs
 def test_worker_queueing_and_cancel_in_flight_dispatch():
     async def _go():
         started = asyncio.Event()
@@ -435,6 +492,7 @@ def test_worker_queueing_and_cancel_in_flight_dispatch():
     _run(_go())
 
 
+@requires_quickjs
 def test_gateway_codemode_routes_and_sse_replay(monkeypatch):
     import api_gateway as ag
 
