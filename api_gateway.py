@@ -189,6 +189,48 @@ def _safe_announcement(meta) -> str | None:
     return extract_meta_agent_id(meta)
 
 
+# Trusted transport-level envelope keys for the /mcp call lane (never
+# exposed in LLM-facing tool argument schemas). Mirrors the
+# X-Daharness-Agent-Id / params._meta pattern from utils/agent_identity.py so
+# host bridges (Pi, DaWeb, QuickJS runner) can supply turn_key/chat_id/cell_id
+# out-of-band without letting the model mint fresh budgets.
+MCP_TURN_KEY_HEADER = "x-daharness-turn-key"
+MCP_CHAT_ID_HEADER = "x-daharness-chat-id"
+MCP_CELL_ID_HEADER = "x-daharness-cell-id"
+MCP_META_TURN_KEY = "turn_key"
+MCP_META_CHAT_ID_KEY = "chat_id"
+MCP_META_CELL_ID_KEY = "cell_id"
+
+
+def _extract_meta_field(meta, key: str) -> str | None:
+    """Read an extra field from MCP ``params._meta`` (dict or Pydantic model)."""
+    if meta is None:
+        return None
+    if isinstance(meta, dict):
+        raw = meta.get(key)
+    else:
+        raw = getattr(meta, key, None)
+        if raw is None:
+            extra = getattr(meta, "model_extra", None)
+            raw = extra.get(key) if isinstance(extra, dict) else None
+    if raw is None:
+        return None
+    return str(raw).strip() or None
+
+
+def _blocked_before_dispatch(result: Any) -> bool:
+    """True when executor refused a call before running any tool body.
+
+    Covers preflight validation rejections and operator ``disabled_tools``
+    refusals so ``ToolBudget.refund`` can release the reserved slot.
+    """
+    if not isinstance(result, dict):
+        return False
+    if result.get("phase") == "preflight" and result.get("status") == "Rejected":
+        return True
+    return result.get("disabled") is True
+
+
 def _mcp_text(payload) -> list:
     """Serialize a payload to a single MCP TextContent list and record its
     byte length for the DISPATCH_DONE trace. Centralizes the json.dumps so
@@ -419,10 +461,20 @@ class MemorySearchRequest(BaseModel):
     agent_id: str | None = None
 
 class MemoryRecallRequest(BaseModel):
-    namespace: str
-    query_embedding: list
+    namespace: str = "engagement"
+    query_text: str | None = None
+    query_embedding: list | None = None
     limit: int | None = 5
     agent_id: str | None = None
+    target: str | None = None
+    since_hours: float | None = 0.0
+
+class MemoryRememberRequest(BaseModel):
+    text: str
+    namespace: str = "engagement"
+    memory_id: str | None = ""
+    agent_id: str | None = None
+    important: bool | None = False
 
 class ScratchSearchRequest(BaseModel):
     scratch_ref: str
@@ -433,8 +485,8 @@ class ScratchSearchRequest(BaseModel):
     regex: str | None = None
     fields: str | None = None
     context_lines: int | None = 0
-    # Per-turn tool budget key (utils/tool_budget.py). scratch_search now
-    # counts against the budget — pass the same turn_key as tools_execute.
+    # Kept optional for backwards-compat REST callers; scratch_search no
+    # longer consumes TOOL_BUDGET_PER_TURN (target-touching budget).
     turn_key: str | None = None
 
 
@@ -501,17 +553,11 @@ _MCP_TOOL_EXECUTE_SCHEMA = {
             "default": 50,
             "description": "Page size cap (page mode only).",
         },
-        "turn_key": {
-            "type": "string",
-            "description": (
-                "Per-turn tool budget key (utils/tool_budget.py). Each "
-                "distinct value starts a fresh tool-call budget for this "
-                "agent (e.g. pass chat_id:message_id so every user message "
-                "gets a fresh budget); omit for a rolling per-agent counter "
-                "reset after idle time. Past-the-limit executions are "
-                "refused; memory and findings tools remain callable."
-            ),
-        },
+        # turn_key / chat_id / cell_id are intentionally NOT exposed in the
+        # LLM-facing MCP schema: a model that can supply turn_key can mint a
+        # fresh tool budget at will. Host bridges pass them out-of-band via
+        # params._meta or X-Daharness-Turn-Key / X-Daharness-Chat-Id /
+        # X-Daharness-Cell-Id headers.
     },
     # At least one of intent or tool_id must be present; validated in the handler.
 }
@@ -552,12 +598,37 @@ _MCP_MEMORY_SEARCH_SCHEMA = {
 _MCP_MEMORY_RECALL_SCHEMA = {
     "type": "object",
     "properties": {
-        "namespace": {"type": "string"},
-        "query_embedding": {"type": "array", "items": {"type": "number"}},
+        "namespace": {"type": "string", "default": "engagement"},
+        "query_text": {
+            "type": "string",
+            "description": "Natural-language query embedded server-side (preferred).",
+        },
+        "query_embedding": {
+            "type": "array",
+            "items": {"type": "number"},
+            "description": "Optional precomputed embedding vector.",
+        },
         "limit": {"type": "integer", "default": 5},
         "agent_id": {"type": "string", "description": "Scope to one running model's memories; omit for the shared pool."},
+        "target": {"type": "string", "description": "Optional host/IP substring filter."},
+        "since_hours": {"type": "number", "default": 0, "description": "Optional recency window in hours (0 = all ages)."},
     },
-    "required": ["namespace", "query_embedding"],
+    "required": ["namespace"],
+}
+_MCP_MEMORY_REMEMBER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "text": {"type": "string", "description": "Self-contained fact/finding to store."},
+        "namespace": {"type": "string", "default": "engagement"},
+        "memory_id": {"type": "string", "description": "Optional stable id (reusing upserts)."},
+        "agent_id": {"type": "string", "description": "Optional owner tag; omit for the shared pool."},
+        "important": {"type": "boolean", "default": False, "description": "Protect entry from deletion."},
+    },
+    "required": ["text"],
+}
+_MCP_MEMORY_LIST_NAMESPACES_SCHEMA = {
+    "type": "object",
+    "properties": {},
 }
 
 # Tool names exposed over MCP.  These wrap the same operations the REST
@@ -567,6 +638,8 @@ TOOL_EXECUTE = "tools_execute"
 TOOL_SEARCH = "tools_search"
 MEMORY_SEARCH = "memory_search"
 MEMORY_RECALL = "memory_recall"
+MEMORY_REMEMBER = "memory_remember"
+MEMORY_LIST_NAMESPACES = "memory_list_namespaces"
 SCRATCH_SEARCH = "scratch_search"
 
 
@@ -730,22 +803,12 @@ class APIGateway:
                 if not manifest:
                     raise HTTPException(404, "No tool found for intent")
 
-            # Reject kwargs not declared in the tool manifest schema before
-            # dispatch.  The secretary path already does this via
-            # _normalize_args_against_manifest (which raises ModelRetry on
-            # unknown keys); the API path had no such gate, so a caller (or
-            # model) passing the wrong sibling's args silently got a
-            # TypeError deep inside the tool instead of a loud 422.  This
-            # is what stopped sqlmap from firing: the model passed args
-            # belonging to a different tool and the dispatch went through
-            # anyway because nothing checked the schema.
-            unknown = self._check_unknown_args(manifest, req.arguments or {})
-            if unknown:
-                raise HTTPException(
-                    422,
-                    f"Arguments not in tool '{manifest.module_id}' schema: {unknown}. "
-                    f"Accepted keys: {sorted(self._manifest_param_names(manifest))}",
-                )
+            # Single deterministic preflight gate (daharness/preflight.py) — runs
+            # BEFORE tool_budget.pre_dispatch so malformed args never burn a
+            # budget slot and all lanes share one rejection schema.
+            preflight_args, preflight_rej = self._preflight_args(manifest, req.arguments)
+            if preflight_rej is not None:
+                raise HTTPException(422, detail=preflight_rej)
 
             # Phase 0 identity (announce-or-mint): the client's announced
             # agent_id is normalized and used as-is; "0" stays the explicit
@@ -762,8 +825,9 @@ class APIGateway:
             # result with an end-turn directive. Terminal-lane tools
             # (memory/findings) stay callable past the cap so the model can
             # still write itself up.
+            # TODO [ ]: thread cell_id from REST header / envelope once ToolBudget splits cell-level vs inner-cell budgets
             budget_decision, budget_meta = self.tool_budget.pre_dispatch(
-                resolved_agent_id, req.turn_key, manifest.module_id
+                resolved_agent_id, req.turn_key, manifest.module_id, cell_id=None
             )
             if budget_decision == BUDGET_EXHAUSTED:
                 logging.info(
@@ -771,6 +835,7 @@ class APIGateway:
                     manifest.module_id, req.agent_id, req.turn_key,
                     budget_meta.get("used"), budget_meta.get("limit"),
                 )
+                # TODO [ ]: unify budget_exhausted response envelope across REST /tools/execute, REST /scratch/search, in_process_dispatch, and MCP
                 return {
                     "tool_id": manifest.module_id,
                     "tool_name": manifest.external_sanitized_description,
@@ -784,9 +849,13 @@ class APIGateway:
             # minted into a DIFFERENT anon id, so the executor ran as an
             # identity the client never saw; adoption then keyed nothing).
             execution_result = await self.tool_registry.execute_tool(
-                manifest, req.arguments or {}, session_id=resolved_agent_id,
+                manifest, preflight_args, session_id=resolved_agent_id,
                 agent_identity=(resolved_agent_id, agent_provenance),
             )
+            if _blocked_before_dispatch(execution_result):
+                self.tool_budget.refund(
+                    resolved_agent_id, req.turn_key, manifest.module_id, cell_id=None
+                )
 
             # Result projection: ``large`` (default) caps field sizes so a single
             # response can't blow up the model's context; ``digest`` compacts
@@ -868,43 +937,14 @@ class APIGateway:
         async def scratch_search(req: ScratchSearchRequest):
             """Retrieve a stored tool result from the scratch store.
 
-            Called by the OWUI framework_scratch_search wrapper (or any
-            client) to pull the full or filtered output of a prior tool call
-            whose result_mode was 'large'/'digest'/'page'.  Ownership is
-            scoped to agent_id — a ref from another agent returns 'not found'.
-
-            **Budget**: scratch_search counts against the per-turn tool
-            budget (``TOOL_BUDGET_PER_TURN``).  Each call consumes one slot —
-            without this, the model could make 20+ scratch_searches in a
-            turn, each delivering up to 16KB, and the budget counter would
-            never move.
-
-            **Size cap**: the retrieved payload is field-capped the same way
-            as ``large`` mode projection — a retrieved 1.6MB JS file enters
-            context as ~16KB of capped fields + a note that the full payload
-            is still in scratch (filter with the ``filter`` param to pull
-            only the rows you need).  Without this cap, ``scratch_search``
-            was the context-blowup escape hatch: the projection capped the
-            original tool result, but the model retrieved the full uncapped
-            payload via this endpoint and swallowed it wholesale.
+            Ownership is scoped to ``agent_id`` — a ref from another agent
+            returns 'not found'. Scratch retrieval is a pure meta-command and
+            does NOT consume ``TOOL_BUDGET_PER_TURN`` (the target-touching
+            turn budget); field-capping still bounds every returned payload.
             """
-            # Per-turn tool budget — scratch_search pulls context into the
-            # model, so it counts like a regular tool call. Ownership is
-            # checked against the RESOLVED identity (announced ids pass
-            # through normalized; minted ids match how the original call's
-            # payload was stored).
+            # TODO [ ]: add separate read/byte cap for non-codemode scratch_search callers if runaway loops become an issue
             from utils.agent_identity import resolve_agent_id
-            resolved_agent_id, agent_provenance = resolve_agent_id(req.agent_id)
-            budget_decision, budget_meta = self.tool_budget.pre_dispatch(
-                resolved_agent_id, req.turn_key, SCRATCH_SEARCH
-            )
-            if budget_decision == BUDGET_EXHAUSTED:
-                logging.info(
-                    "Budget refused scratch_search for agent '%s' (turn %r): %s/%s used",
-                    req.agent_id, req.turn_key,
-                    budget_meta.get("used"), budget_meta.get("limit"),
-                )
-                return budget_meta
+            resolved_agent_id, _agent_provenance = resolve_agent_id(req.agent_id)
             from utils.result_projection import _cap_result_fields, _LARGE_MODE_BYTE_CAP
             from utils.scratch_store import get_store
             store = get_store()
@@ -940,13 +980,6 @@ class APIGateway:
                         "list items."
                     ),
                 }
-            # End-turn directive for the turn's final call.
-            if budget_decision == BUDGET_LAST:
-                result = wrap_result(
-                    result,
-                    terminal_directive(BUDGET_LAST, budget_meta["used"], budget_meta["limit"]),
-                    budget_meta,
-                )
             return result
         
         @self.app.get("/scratch/list")
@@ -981,13 +1014,34 @@ class APIGateway:
 
         @self.app.post("/memory/recall")
         async def recall_memory(req: MemoryRecallRequest):
-            return await asyncio.to_thread(
-                self.memory_service.recall,
-                namespace=req.namespace,
+            if not req.query_embedding and not req.query_text:
+                raise HTTPException(400, "Provide 'query_text' or 'query_embedding'")
+            return await self._memory_recall_impl(
+                namespace=req.namespace or "engagement",
+                query_text=req.query_text,
                 query_embedding=req.query_embedding,
-                limit=req.limit,
+                limit=int(req.limit or 5),
                 agent_id=req.agent_id,
+                target=req.target or "",
+                since_hours=float(req.since_hours or 0.0),
             )
+
+        @self.app.post("/memory/remember")
+        async def remember_memory(req: MemoryRememberRequest):
+            if not (req.text or "").strip():
+                raise HTTPException(400, "'text' is required")
+            return await self._memory_remember_impl(
+                text=req.text,
+                namespace=req.namespace or "engagement",
+                memory_id=req.memory_id or "",
+                agent_id=req.agent_id,
+                important=bool(req.important),
+            )
+
+        @self.app.get("/memory/namespaces")
+        async def list_memory_namespaces():
+            namespaces = await asyncio.to_thread(self.memory_service.list_namespaces)
+            return {"namespaces": namespaces}
 
         # --- Reusable web-bridge routes (/sessions, /chat, /memories) --------
         # Same-process mount keeps one port + shared auth middleware/memory
@@ -1029,6 +1083,8 @@ class APIGateway:
         *,
         agent_id: str,
         turn_key: str | None = None,
+        chat_id: str | None = None,
+        cell_id: str | None = None,
     ) -> tuple[Any, bool]:
         """Dispatch one of the 5 meta-tools directly in-process.
 
@@ -1077,18 +1133,14 @@ class APIGateway:
                         "error": f"{TOOL_EXECUTE}: either 'tool_id' or 'intent' is required."
                     }, True
 
-                tool_args = arguments.get("arguments") or {}
-                unknown = self._check_unknown_args(manifest, tool_args)
-                if unknown:
-                    return {
-                        "error": (
-                            f"Arguments not in tool '{manifest.module_id}' schema: {unknown}. "
-                            f"Accepted keys: {sorted(self._manifest_param_names(manifest))}"
-                        )
-                    }, True
+                tool_args, preflight_rej = self._preflight_args(
+                    manifest, arguments.get("arguments")
+                )
+                if preflight_rej is not None:
+                    return preflight_rej, True
 
                 budget_decision, budget_meta = self.tool_budget.pre_dispatch(
-                    resolved_agent_id, turn_key, manifest.module_id
+                    resolved_agent_id, turn_key, manifest.module_id, cell_id=cell_id
                 )
                 if budget_decision == BUDGET_EXHAUSTED:
                     return budget_meta, False
@@ -1100,6 +1152,10 @@ class APIGateway:
                     agent_identity=(resolved_agent_id, agent_provenance),
                     journal_lane="daweb_lane",
                 )
+                if _blocked_before_dispatch(result):
+                    self.tool_budget.refund(
+                        resolved_agent_id, turn_key, manifest.module_id, cell_id=cell_id
+                    )
                 mode = (arguments.get("result_mode") or "large").strip().lower()
                 if isinstance(result, dict):
                     from utils.result_projection import project_result
@@ -1109,7 +1165,7 @@ class APIGateway:
                         result_mode=mode,
                         tool_id=manifest.module_id,
                         agent_id=resolved_agent_id,
-                        chat_id=None,
+                        chat_id=chat_id,
                         page_offset=int(arguments.get("page_offset") or 0),
                         page_limit=int(arguments.get("page_limit") or 50),
                     )
@@ -1144,32 +1200,44 @@ class APIGateway:
                 namespace = arguments.get("namespace") or "engagement"
                 query_embedding = arguments.get("query_embedding")
                 query_text = arguments.get("query_text")
-                if not query_embedding:
-                    if not query_text:
-                        return {
-                            "error": f"{MEMORY_RECALL}: provide 'query_text' or 'query_embedding'"
-                        }, True
-                    from web_bridge import _compute_embedding
-
-                    query_embedding = await asyncio.to_thread(_compute_embedding, query_text)
-                res = await asyncio.to_thread(
-                    self.memory_service.recall,
+                if not query_embedding and not query_text:
+                    return {
+                        "error": f"{MEMORY_RECALL}: provide 'query_text' or 'query_embedding'"
+                    }, True
+                res = await self._memory_recall_impl(
                     namespace=namespace,
+                    query_text=query_text,
                     query_embedding=query_embedding,
                     limit=int(arguments.get("limit") or 5),
                     agent_id=arguments.get("agent_id"),
+                    target=arguments.get("target") or "",
+                    since_hours=float(arguments.get("since_hours") or 0.0),
                 )
                 return res, False
+
+            if name == MEMORY_REMEMBER:
+                text = (arguments.get("text") or "").strip()
+                if not text:
+                    return {"error": f"{MEMORY_REMEMBER}: 'text' is required"}, True
+                res = await self._memory_remember_impl(
+                    text=text,
+                    namespace=arguments.get("namespace") or "engagement",
+                    memory_id=arguments.get("memory_id") or "",
+                    agent_id=arguments.get("agent_id"),
+                    important=bool(arguments.get("important")),
+                )
+                return res, False
+
+            if name == MEMORY_LIST_NAMESPACES:
+                namespaces = await asyncio.to_thread(self.memory_service.list_namespaces)
+                return {"namespaces": namespaces}, False
 
             if name == SCRATCH_SEARCH:
                 scratch_ref = arguments.get("scratch_ref")
                 if not scratch_ref:
                     return {"error": f"{SCRATCH_SEARCH}: 'scratch_ref' is required"}, True
-                budget_decision, budget_meta = self.tool_budget.pre_dispatch(
-                    resolved_agent_id, turn_key, SCRATCH_SEARCH
-                )
-                if budget_decision == BUDGET_EXHAUSTED:
-                    return budget_meta, False
+                # Pure meta-command: does not consume TOOL_BUDGET_PER_TURN.
+                # TODO [ ]: add separate read/byte cap for non-codemode scratch_search callers if runaway loops become an issue
                 from utils.result_projection import _LARGE_MODE_BYTE_CAP, _cap_result_fields
                 from utils.scratch_store import get_store
 
@@ -1196,14 +1264,6 @@ class APIGateway:
                         "original_size_bytes": result_size,
                         "byte_cap": _LARGE_MODE_BYTE_CAP,
                     }
-                if budget_decision == BUDGET_LAST:
-                    result = wrap_result(
-                        result,
-                        terminal_directive(
-                            BUDGET_LAST, budget_meta["used"], budget_meta["limit"]
-                        ),
-                        budget_meta,
-                    )
                 return result, False
 
             return {"error": f"Unknown tool: {name}"}, True
@@ -1254,10 +1314,29 @@ class APIGateway:
                 mcp_types.Tool(
                     name=MEMORY_RECALL,
                     description=(
-                        "Recall memories from a namespace by embedding vector. "
+                        "Recall memories from a namespace by vector similarity. "
+                        "Provide query_text (embedded server-side) or query_embedding. "
+                        "Supports optional target and since_hours filters. "
                         "Mirrors POST /memory/recall."
                     ),
                     inputSchema=_MCP_MEMORY_RECALL_SCHEMA,
+                ),
+                mcp_types.Tool(
+                    name=MEMORY_REMEMBER,
+                    description=(
+                        "Store a self-contained fact or finding in persistent "
+                        "vector memory (embedding computed server-side). "
+                        "Mirrors POST /memory/remember."
+                    ),
+                    inputSchema=_MCP_MEMORY_REMEMBER_SCHEMA,
+                ),
+                mcp_types.Tool(
+                    name=MEMORY_LIST_NAMESPACES,
+                    description=(
+                        "List all existing memory namespaces in the vector store. "
+                        "Mirrors GET /memory/namespaces."
+                    ),
+                    inputSchema=_MCP_MEMORY_LIST_NAMESPACES_SCHEMA,
                 ),
                 mcp_types.Tool(
                     name=SCRATCH_SEARCH,
@@ -1373,16 +1452,13 @@ class APIGateway:
                             f"{TOOL_EXECUTE}: either 'tool_id' or 'intent' is required. "
                             "Call tools_search first to get candidate tool_ids."
                         )
-                    tool_args = arguments.get("arguments") or {}
-                    # Mirror the REST 422 gate: reject kwargs not in the tool
-                    # manifest schema so wrong-sibling arg mismatches are
-                    # LOUD, not silent TypeErrors deep in the tool body.
-                    unknown = self._check_unknown_args(manifest, tool_args)
-                    if unknown:
+                    tool_args, preflight_rej = self._preflight_args(
+                        manifest, arguments.get("arguments")
+                    )
+                    if preflight_rej is not None:
+                        from daharness.preflight import format_rejection
                         return self._error(
-                            f"{TOOL_EXECUTE}: Arguments not in tool "
-                            f"'{manifest.module_id}' schema: {unknown}. "
-                            f"Accepted keys: {sorted(self._manifest_param_names(manifest))}"
+                            f"{TOOL_EXECUTE}: {format_rejection(preflight_rej)}"
                         )
                     # Phase 0/0.5 identity (announce-or-mint) — the MCP lane
                     # resolves in precedence: agent_id tool argument
@@ -1391,15 +1467,25 @@ class APIGateway:
                     # header, the initialize-time handshake pin, then mint
                     # anon-<8hex> exactly like the REST lane.
                     session_id, identity_provenance = self._mcp_call_identity(arguments)
+                    # Budget & envelope context (turn_key/chat_id/cell_id) come
+                    # ONLY from trusted transport metadata (params._meta or
+                    # X-Daharness-* headers), never from model-supplied tool
+                    # arguments — prevents a model from resetting its own budget.
+                    turn_key, chat_id, cell_id = self._mcp_call_envelope_ctx()
+                    if "turn_key" in arguments:
+                        logger.warning(
+                            "Ignoring model-supplied 'turn_key' in MCP %s arguments for agent '%s'",
+                            TOOL_EXECUTE, session_id,
+                        )
                     # Per-turn tool budget — same rules as the REST path.
                     budget_decision, budget_meta = self.tool_budget.pre_dispatch(
-                        session_id, arguments.get("turn_key"), manifest.module_id
+                        session_id, turn_key, manifest.module_id, cell_id=cell_id
                     )
                     if budget_decision == BUDGET_EXHAUSTED:
                         logging.info(
                             "Budget refused tool %s for agent '%s' (turn %r): %s/%s used",
-                            manifest.module_id, arguments.get("agent_id"),
-                            arguments.get("turn_key"),
+                            manifest.module_id, session_id,
+                            turn_key,
                             budget_meta.get("used"), budget_meta.get("limit"),
                         )
                         # Plain text, not isError — an instruction for the
@@ -1414,6 +1500,10 @@ class APIGateway:
                         # execution overrides this from _EXECUTED_LANE.
                         journal_lane="mcp_lane",
                     )
+                    if _blocked_before_dispatch(result):
+                        self.tool_budget.refund(
+                            session_id, turn_key, manifest.module_id, cell_id=cell_id
+                        )
                     # Result projection (same as REST path).  Default is
                     # ``large`` — capped passthrough, not unbounded ``full``.
                     mode = (arguments.get("result_mode") or "large").strip().lower()
@@ -1424,7 +1514,7 @@ class APIGateway:
                             result_mode=mode,
                             tool_id=manifest.module_id,
                             agent_id=session_id,
-                            chat_id=arguments.get("chat_id"),
+                            chat_id=chat_id,
                             page_offset=int(arguments.get("page_offset") or 0),
                             page_limit=int(arguments.get("page_limit") or 50),
                         )
@@ -1478,45 +1568,55 @@ class APIGateway:
                     return _mcp_text(result)
 
                 if name == MEMORY_RECALL:
-                    namespace = arguments.get("namespace")
+                    namespace = arguments.get("namespace") or "engagement"
                     query_embedding = arguments.get("query_embedding")
-                    if not namespace:
-                        return self._error(f"{MEMORY_RECALL}: 'namespace' is required")
-                    if not query_embedding:
-                        return self._error(f"{MEMORY_RECALL}: 'query_embedding' is required")
-                    limit = arguments.get("limit", 5)
-                    agent_id = arguments.get("agent_id")
-                    result = await asyncio.to_thread(
-                        self.memory_service.recall,
+                    query_text = arguments.get("query_text")
+                    if not query_embedding and not query_text:
+                        return self._error(
+                            f"{MEMORY_RECALL}: provide 'query_text' or 'query_embedding'"
+                        )
+                    result = await self._memory_recall_impl(
                         namespace=namespace,
+                        query_text=query_text,
                         query_embedding=query_embedding,
-                        limit=limit,
-                        agent_id=agent_id,
+                        limit=int(arguments.get("limit") or 5),
+                        agent_id=arguments.get("agent_id"),
+                        target=arguments.get("target") or "",
+                        since_hours=float(arguments.get("since_hours") or 0.0),
                     )
                     return _mcp_text(result)
+
+                if name == MEMORY_REMEMBER:
+                    text = (arguments.get("text") or "").strip()
+                    if not text:
+                        return self._error(f"{MEMORY_REMEMBER}: 'text' is required")
+                    result = await self._memory_remember_impl(
+                        text=text,
+                        namespace=arguments.get("namespace") or "engagement",
+                        memory_id=arguments.get("memory_id") or "",
+                        agent_id=arguments.get("agent_id"),
+                        important=bool(arguments.get("important")),
+                    )
+                    return _mcp_text(result)
+
+                if name == MEMORY_LIST_NAMESPACES:
+                    namespaces = await asyncio.to_thread(self.memory_service.list_namespaces)
+                    return _mcp_text({"namespaces": namespaces})
 
                 if name == SCRATCH_SEARCH:
                     scratch_ref = arguments.get("scratch_ref")
                     if not scratch_ref:
                         return self._error(f"{SCRATCH_SEARCH}: 'scratch_ref' is required")
-                    # Per-turn tool budget — scratch_search pulls context
-                    # into the model, so it counts like a regular tool call.
-                    # Without this the model could make 20+ scratch_searches
-                    # in a turn, each delivering up to 16KB, and the budget
-                    # counter would never move.
+                    # Pure meta-command: does NOT consume TOOL_BUDGET_PER_TURN.
+                    # TODO [ ]: add separate read/byte cap for non-codemode scratch_search callers if runaway loops become an issue
                     scratch_agent, _scratch_prov = self._mcp_call_identity(
                         arguments, fallback_shared=True
                     )
-                    budget_decision, budget_meta = self.tool_budget.pre_dispatch(
-                        scratch_agent, arguments.get("turn_key"), SCRATCH_SEARCH
-                    )
-                    if budget_decision == BUDGET_EXHAUSTED:
-                        logging.info(
-                            "Budget refused scratch_search for agent '%s' (turn %r): %s/%s used",
-                            scratch_agent, arguments.get("turn_key"),
-                            budget_meta.get("used"), budget_meta.get("limit"),
+                    if "turn_key" in arguments:
+                        logger.warning(
+                            "Ignoring model-supplied 'turn_key' in MCP %s arguments for agent '%s'",
+                            SCRATCH_SEARCH, scratch_agent,
                         )
-                        return _mcp_text(budget_meta)
                     from utils.result_projection import _cap_result_fields, _LARGE_MODE_BYTE_CAP
                     from utils.scratch_store import get_store
                     import json as _json
@@ -1554,13 +1654,6 @@ class APIGateway:
                                 "fields, or increase 'limit' for more list items."
                             ),
                         }
-                    # End-turn directive for the turn's final call.
-                    if budget_decision == BUDGET_LAST:
-                        result = wrap_result(
-                            result,
-                            terminal_directive(BUDGET_LAST, budget_meta["used"], budget_meta["limit"]),
-                            budget_meta,
-                        )
                     return _mcp_text(result)
 
                 return self._error(f"Unknown MCP tool: {name}")
@@ -1577,7 +1670,66 @@ class APIGateway:
                     result_bytes=_disp_result_len_var.get(),
                 )
 
-    # --- Arg validation helpers (mirror _normalize_args_against_manifest) -----
+    async def _memory_recall_impl(
+        self,
+        *,
+        namespace: str,
+        query_text: str | None = None,
+        query_embedding: list | None = None,
+        limit: int = 5,
+        agent_id: str | None = None,
+        target: str = "",
+        since_hours: float = 0.0,
+    ):
+        if not query_embedding:
+            from web_bridge import _compute_embedding
+            query_embedding = await asyncio.to_thread(_compute_embedding, query_text)
+        use_ranking = bool(target or since_hours)
+        fetch_n = min(limit * 4, 50) if use_ranking else limit
+        raw = await asyncio.to_thread(
+            self.memory_service.recall,
+            namespace=namespace,
+            query_embedding=query_embedding,
+            limit=fetch_n,
+            agent_id=agent_id,
+        )
+        if not use_ranking:
+            return raw
+        from utils.memory_tools import rank_recall_hits
+        return rank_recall_hits(raw, limit=limit, target=target, since_hours=since_hours)
+
+    async def _memory_remember_impl(
+        self,
+        *,
+        text: str,
+        namespace: str = "engagement",
+        memory_id: str = "",
+        agent_id: str | None = None,
+        important: bool = False,
+    ) -> dict[str, Any]:
+        mid = memory_id or f"mem-{int(time.time())}-{uuid.uuid4().hex[:6]}"
+        from web_bridge import _compute_embedding
+        embedding = await asyncio.to_thread(_compute_embedding, text)
+        await asyncio.to_thread(
+            self.memory_service.remember,
+            namespace=namespace,
+            memory_id=mid,
+            text=text,
+            embedding=embedding,
+            agent_id=(agent_id or None),
+            important=bool(important),
+            created_at=time.time(),
+        )
+        return {
+            "status": "stored",
+            "namespace": namespace,
+            "memory_id": mid,
+            "text": text,
+        }
+
+    # --- Arg validation helpers (shared daharness.preflight) ----------------
+    def _mcp_call_budget_ctx(turn_key, chat_id): #remember to add cell_id at phase 1
+        pass 
 
     def _mcp_call_identity(self, arguments: dict, fallback_shared: bool = False):
         """Phase 0.5 identity chain for the /mcp call lane (announce-or-mint).
@@ -1611,37 +1763,62 @@ class APIGateway:
             fallback_shared=fallback_shared,
         )
 
-    @staticmethod
-    def _manifest_param_names(manifest) -> list:
-        """Return the declared parameter names from the manifest schema."""
-        params = manifest.parameters or {}
-        if isinstance(params, dict):
-            props = params.get("properties")
-            if isinstance(props, dict):
-                return list(props.keys())
-        return []
+    def _mcp_call_envelope_ctx(self) -> tuple[str | None, str | None, str | None]:
+        """Resolve ``(turn_key, chat_id, cell_id)`` from trusted transport context.
 
-    def _check_unknown_args(self, manifest, arguments: dict) -> list:
-        """Return a list of argument keys not declared in the manifest schema.
-
-        Mirrors the extra-key rejection in
-        ``_normalize_args_against_manifest`` (agent.py) so the API path
-        gets the same loud failure the secretary path already has.
-        Tolerates case differences and meta-keys prefixed with ``_``
-        (e.g. ``_raw``) for parity with the secretary path.
+        Reads ONLY MCP ``params._meta`` extras and ``X-Daharness-*`` HTTP
+        headers (``params._meta`` takes precedence, matching
+        ``resolve_mcp_call_identity``). Never reads tool ``arguments`` so an
+        LLM cannot spoof ``turn_key`` to reset its budget. Degrades to
+        ``(None, None, None)`` outside a request context (rolling per-agent
+        budget fallback).
         """
-        if not isinstance(arguments, dict) or not arguments:
-            return []
-        declared = set(APIGateway._manifest_param_names(manifest))
-        declared_lower = {d.lower() for d in declared}
-        unknown = []
-        for key in arguments:
-            if key in declared or key.lower() in declared_lower:
-                continue
-            if key.startswith("_"):
-                continue
-            unknown.append(key)
-        return unknown
+        http_request = None
+        call_meta = None
+        try:
+            _ctx = self.mcp_server.request_context
+            http_request = getattr(_ctx, "request", None)
+            call_meta = getattr(_ctx, "meta", None)
+        except Exception:  # noqa: BLE001 - degrade to None tuple on SDK drift
+            http_request = call_meta = None
+        headers = getattr(http_request, "headers", None)
+        getter = getattr(headers, "get", None) if headers is not None else None
+
+        def _pick(meta_key: str, header_name: str) -> str | None:
+            val = _extract_meta_field(call_meta, meta_key)
+            if val is not None:
+                return val
+            if getter is None:
+                return None
+            raw = getter(header_name)
+            if raw is None:
+                return None
+            return str(raw).strip() or None
+
+        return (
+            _pick(MCP_META_TURN_KEY, MCP_TURN_KEY_HEADER),
+            _pick(MCP_META_CHAT_ID_KEY, MCP_CHAT_ID_HEADER),
+            _pick(MCP_META_CELL_ID_KEY, MCP_CELL_ID_HEADER),
+        )
+
+    @staticmethod
+    def _preflight_args(manifest, raw_args: Any) -> tuple[dict | None, dict | None]:
+        """Run ``daharness.preflight`` normalization + manifest validation.
+
+        Returns ``(coerced_args, None)`` on pass or ``(None, rejection_envelope)``
+        on reject — single source of truth shared by REST, MCP, DaWeb, and
+        ``ExecutorMixin._execute_tool_inner``.
+        """
+        from daharness.preflight import normalize_arguments, validate_against_manifest
+
+        args, rej = normalize_arguments(raw_args)
+        if rej is not None:
+            rej["tool_id"] = getattr(manifest, "module_id", "") or rej.get("tool_id", "")
+            return None, rej
+        rej = validate_against_manifest(args, manifest)
+        if rej is not None:
+            return None, rej
+        return args, None
 
     @staticmethod
     def _error(message: str) -> "mcp_types.CallToolResult | None":

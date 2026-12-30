@@ -877,6 +877,7 @@ async def dispatch(event, full_payload=None):
             return json.dumps({
                 "status": "error",
                 "tool_id": tool_id,
+                "error_type": type(e).__name__,
                 "error": f"Execution failed: {str(e)}",
             })
 

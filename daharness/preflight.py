@@ -343,7 +343,7 @@ def validate_against_manifest(args: dict, manifest: Any) -> dict | None:
                 tool_id,
                 f"unknown argument(s): {extra}. Tool '{tool_id}' only accepts "
                 f"these keys: {sorted(declared)}.",
-                accepted=declared,
+                accepted=declared, 
                 required=required,
             )
 

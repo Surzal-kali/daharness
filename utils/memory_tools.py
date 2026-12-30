@@ -9,13 +9,12 @@ SKIPPED -- a false green.
 
 These thin wrappers take plain text, compute the embedding via the
 configured embed endpoint (EMBED_URL — provider-agnostic; see
-``daharness/embedding.py``), and
-delegate to the shared :class:`MemoryService` so the secretary can store
-and recall findings in conversation without ever touching a vector.  They
-are plain ``@framework_tool`` functions under an allowed tool root, so they
-are discovered and indexed like any other tool (run ``--reindex`` after
-bootstrap to embed them).  The raw ``MemoryService`` is left untouched for
-callers that supply their own embeddings.
+``daharness/embedding.py``), and delegate to the shared :class:`MemoryService`.
+They are plain Python helpers (no longer ``@framework_tool``-indexed):
+model-facing memory operations live as gateway/MCP/DaWeb meta-commands
+(``memory_remember``, ``memory_recall``, ``memory_search``,
+``memory_list_namespaces``), while internal callers (``utils/findings.py``,
+``listeners/responder_analog.py``) import these helpers directly.
 
 NOTE on scope: the framework does not auto-persist tool results to memory,
 so recall can only surface items that were explicitly stored via
@@ -31,8 +30,6 @@ from typing import Any
 from uuid import uuid4
 
 import httpx
-
-from constants import framework_tool
 from memories import get_default_service as _svc
 from daharness.embedding import embed_request, parse_embed_response
 
@@ -66,15 +63,6 @@ def _embed(text: str) -> list[float]:
     return parse_embed_response(resp.json())[0]
 
 
-@framework_tool(
-    "Store a fact or finding in persistent vector memory for later recall. "
-    "Supply the text to remember (e.g. 'root password on the box is toor'). "
-    "Optionally give a namespace (default 'engagement') and a memory_id; if "
-    "memory_id is omitted a unique one is generated. Pass your agent_id so "
-    "the memory is tagged to you; omit it to write to the shared pool. Set "
-    "important=true for critical findings you do not want anyone to be able "
-    "to delete. Returns a stored confirmation naming the namespace and id."
-)
 def remember_text(text: str, namespace: str = "engagement", memory_id: str = "", agent_id: str = "", important: bool = False):
     """Remember a piece of text under a namespace.
 
@@ -113,18 +101,37 @@ def remember_text(text: str, namespace: str = "engagement", memory_id: str = "",
     return f"Memory stored in namespace '{namespace}': {memory_id} = {text}"
 
 
-@framework_tool(
-    "Recall earlier findings from persistent vector memory using a "
-    "natural-language phrase. Pass a phrase describing what you want back "
-    "(e.g. 'port 21 ftp findings' or 'root password') and optionally the "
-    "namespace (default 'engagement'). Pass your agent_id to recall only "
-    "your own memories; omit it to probe the shared pool across all agents. "
-    "Results are ranked by a blend of semantic similarity and recency — "
-    "recent memories rank higher than old ones with similar distance, so "
-    "completed engagements stop crowding out current context. Use "
-    "target='10.0.0.5' to scope to memories mentioning a specific host, or "
-    "since_hours=24 to only return memories from the last 24 hours."
-)
+def rank_recall_hits(
+    raw: list[dict[str, Any]],
+    *,
+    limit: int = 5,
+    target: str = "",
+    since_hours: float = 0.0,
+) -> list[dict[str, Any]]:
+    """Filter and blend cosine similarity with recency decay on recall hits."""
+    now = time.time()
+    since_epoch = now - (since_hours * 3600) if since_hours else 0
+    scored: list[dict[str, Any]] = []
+    for hit in raw:
+        doc = hit.get("document") or ""
+        meta = hit.get("metadata") or {}
+        if target and target.lower() not in doc.lower():
+            continue
+        created_at = meta.get("created_at")
+        if created_at is None:
+            created_at = 0
+        if since_hours and float(created_at) < since_epoch:
+            continue
+        distance = hit.get("distance", 0.5)
+        similarity = max(0.0, 1.0 - float(distance))
+        age_hours = max(0.0, (now - float(created_at)) / 3600.0)
+        recency = 0.5 ** (age_hours / _HALF_LIFE_HOURS)
+        score = (1.0 - _RECENCY_WEIGHT) * similarity + _RECENCY_WEIGHT * recency
+        scored.append({**hit, "_score": score, "_similarity": similarity, "_recency": recency})
+    scored.sort(key=lambda h: h["_score"], reverse=True)
+    return scored[:limit]
+
+
 def recall_text(
     query: str,
     namespace: str = "engagement",
@@ -164,41 +171,9 @@ def recall_text(
         limit=fetch_n,
         agent_id=(agent_id or None),
     )
-    now = time.time()
-    since_epoch = now - (since_hours * 3600) if since_hours else 0
-    scored: list[dict[str, Any]] = []
-    for hit in raw:
-        doc = hit.get("document") or ""
-        meta = hit.get("metadata") or {}
-        # ── Target filter: case-insensitive substring on the document ──
-        if target and target.lower() not in doc.lower():
-            continue
-        # ── Recency filter ──────────────────────────────────────────────
-        created_at = meta.get("created_at")
-        if created_at is None:
-            # Legacy entry with no timestamp — treat as ancient so recency
-            # decay pushes it below any timestamped entry at similar distance.
-            created_at = 0
-        if since_hours and float(created_at) < since_epoch:
-            continue
-        # ── Score: blend cosine similarity with recency decay ───────────
-        distance = hit.get("distance", 0.5)
-        similarity = max(0.0, 1.0 - float(distance))
-        age_hours = max(0.0, (now - float(created_at)) / 3600.0)
-        recency = 0.5 ** (age_hours / _HALF_LIFE_HOURS)
-        score = (1.0 - _RECENCY_WEIGHT) * similarity + _RECENCY_WEIGHT * recency
-        scored.append({**hit, "_score": score, "_similarity": similarity, "_recency": recency})
-    scored.sort(key=lambda h: h["_score"], reverse=True)
-    return scored[:limit]
+    return rank_recall_hits(raw, limit=limit, target=target, since_hours=since_hours)
 
 
-@framework_tool(
-    "List every memory namespace that currently has a stored collection. "
-    "Namespaces auto-create on first write, so a typo'd namespace silently "
-    "returns [] from recall_text and pollutes the store — verify a namespace "
-    "exists here before using it. Returns sorted plain names (flat scheme, "
-    "e.g. 'engagement', 'ops'); no prefix, no path separators."
-)
 def list_text_namespaces() -> list[str]:
     """List all memory namespaces that exist in the vector store."""
     return _svc().list_namespaces()

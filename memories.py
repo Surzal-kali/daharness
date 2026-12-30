@@ -9,7 +9,6 @@ from typing import Any
 from daharness.vector_store import VectorStore
 
 from constants import resolve_workspace_root
-from listeners.thebrain import framework_tool
 
 logger = logging.getLogger(__name__)
 
@@ -213,7 +212,6 @@ class MemoryService:
             if name.startswith("memory_"):
                 names.append(name.replace("memory_", "", 1))
         return sorted(names)
-    @framework_tool("Store a memory entry with text and embedding in a namespace.")
     def remember(
         self,
         namespace: str,
@@ -241,7 +239,6 @@ class MemoryService:
             metadatas=[payload if payload else None],
         )
         return str(memory_id)
-    @framework_tool("Search for memory entries in a namespace using keyword matching.")
     def search(
         self,
         namespace: str,
@@ -283,7 +280,6 @@ class MemoryService:
                 break
         return hits
 
-    @framework_tool("Recall memory entries in a namespace using vector similarity.")
     def recall(
         self,
         namespace: str,
@@ -318,7 +314,6 @@ class MemoryService:
                 }
             )
         return hits
-    @framework_tool("Retrieve a specific memory entry by ID from a namespace.")
     def get(self, namespace: str, memory_id: str, session_id: str | None = None, agent_id: str | None = None) -> dict[str, Any] | None:
         collection = self._get_collection(namespace)
         result = collection.get(
@@ -338,12 +333,6 @@ class MemoryService:
             "embedding": result.get("embeddings", [None])[index],
         }
 
-    @framework_tool(
-        "Remove a memory entry by ID from a namespace. Protected (important) "
-        "entries and entries owned by another agent cannot be deleted; "
-        "repeated invalid attempts (3 by default, MEMORY_FORGET_STRIKE_LIMIT) "
-        "lock the caller out of forget entirely. Pass your agent_id."
-    )
     def forget(self, namespace: str, memory_id: str, agent_id: str | None = None) -> str:
         """Delete a memory by id, guarded by ownership + importance rules.
 

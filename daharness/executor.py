@@ -523,6 +523,15 @@ class ExecutorMixin:
                 shaped["stdout"] = error_msg
             if status != "success" and error_msg:
                 shaped["error"] = error_msg
+            # Preserve structured refusal metadata (ScopeGateError error_type,
+            # disabled_tools flags/remediation) verbatim from the Brain so
+            # downstream callers (QuickJS / Pi / DaWeb) never have to sniff
+            # error strings.
+            if envelope.get("error_type"):
+                shaped["error_type"] = envelope["error_type"]
+            for field in ("disabled", "matched_prefix", "remediation"):
+                if field in envelope:
+                    shaped[field] = envelope[field]
             return shaped, False
         except FileNotFoundError:
             logger.info(f"[BRAIN_DISPATCH] {socket_path} does not exist; Brain sidecar is down")
@@ -668,7 +677,11 @@ class ExecutorMixin:
             return {"error": f"Bad arguments for {tool_id}: {e}", "status": "Failed"}
         except Exception as e:
             logger.error(f"[INPROC_LAUNCH] {tool_id} failed: {e}", exc_info=True)
-            return {"error": f"In-process launch failed: {e}", "status": "Failed"}
+            return {
+                "error": f"In-process launch failed: {e}",
+                "error_type": type(e).__name__,
+                "status": "Failed",
+            }
 
     @staticmethod
     def _wrap_launch_result(result: Any) -> dict[str, Any]:

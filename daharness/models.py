@@ -225,7 +225,7 @@ class BudgetDirective(BaseModel):
     THE MODEL so result projection can never clobber it — today the final-
     call directive is applied *after* projection precisely because there was
     no stable slot for it."""
-    kind: str = Field(..., description="final_call|budget_exhausted")
+    kind: str = Field(..., description="last_call|budget_exhausted | terminal_lane")
     turn_key: str | None = None
     used: int | None = None
     cap: int | None = None

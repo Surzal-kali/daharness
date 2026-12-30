@@ -392,12 +392,12 @@ def _project_large(
         "mode": "large",
         "full_ref": scratch_ref,
         "retrieval": (
-            f"Call framework_scratch_search with scratch_ref='{scratch_ref}' "
+            f"Call scratch_search with scratch_ref='{scratch_ref}' "
             f"to retrieve the full uncapped output."
         ),
         "continuation": {
             "call": {
-                "tool": "framework_scratch_search",
+                "tool": "scratch_search",
                 "arguments": {"scratch_ref": scratch_ref},
             },
             "note": (
@@ -441,7 +441,7 @@ def _build_digest(
         summary, row_hint = _naive_digest(result, scratch_ref)
 
     retrieval = (
-        f"Call framework_scratch_search with scratch_ref='{scratch_ref}' "
+        f"Call scratch_search with scratch_ref='{scratch_ref}' "
         f"to retrieve the full output."
     )
 
@@ -455,7 +455,7 @@ def _build_digest(
     envelope["stored_bytes"] = scratch_info.get("stored_bytes", 0)
     envelope["continuation"] = {
         "call": {
-            "tool": "framework_scratch_search",
+            "tool": "scratch_search",
             "arguments": {"scratch_ref": scratch_ref},
         },
         "note": (
@@ -532,12 +532,12 @@ def _build_page(
     next_offset = offset + limit if limit > 0 and offset + limit < total else None
     if next_offset is not None:
         envelope["next"] = (
-            f"Call framework_scratch_search with scratch_ref='{scratch_ref}' "
+            f"Call scratch_search with scratch_ref='{scratch_ref}' "
             f"offset={next_offset} limit={limit} to get the next page."
         )
         envelope["continuation"] = {
             "call": {
-                "tool": "framework_scratch_search",
+                "tool": "scratch_search",
                 "arguments": {
                     "scratch_ref": scratch_ref,
                     "offset": next_offset,

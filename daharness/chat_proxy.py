@@ -13,7 +13,7 @@ Replaces direct browser-to-LLM calls with a server-side loop that:
   ``tool_result``, ``assistant_message``, ``error``, ``done``) and persists
   every turn (including tool calls/results) into ``ChatSessionStore``.
 """
-
+#TODO: COME BACK LATER AND DECIDE SCRIPTS FATE. (codemode makes this a tad redundent)
 from __future__ import annotations
 
 import json
