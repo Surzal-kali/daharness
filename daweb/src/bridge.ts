@@ -151,6 +151,54 @@ export type AuthStatus = {
   operator_unlocked: boolean
 }
 
+export type CodemodeScopeMode = 'pure' | 'scratch-only' | 'target-touching'
+
+export type CodemodeExecuteRequest = {
+  code: string
+  agent_id?: string
+  chat_id?: string
+  turn_key?: string
+  cell_id?: string
+  scope_mode?: CodemodeScopeMode
+  timeout_ms?: number
+  max_output_tokens?: number
+  memory_limit_mb?: number
+  interrupt_budget?: number
+}
+
+export type CodemodeExecuteResponse = {
+  cell_id: string
+  scope_mode: CodemodeScopeMode
+  status: 'ok' | 'error'
+  value: unknown
+  outputs: string[]
+  console: Array<{ level: string; text: string }>
+  truncated: boolean
+  error: Record<string, unknown> | null
+  tool_calls: number
+  wall_ms: number
+  events_count: number
+  identity?: {
+    agent_id: string
+    provenance: string
+  }
+}
+
+export type CodemodeCellEvent =
+  | { id: number; type: 'output'; kind: 'text' | 'console'; level?: string; text: string }
+  | { id: number; type: 'tool_call'; call_id: string; name: string; arguments: unknown }
+  | { id: number; type: 'tool_result'; call_id: string; name: string; result: unknown; is_error: boolean }
+  | { id: number; type: 'error'; message: string; error?: unknown }
+  | { id: number; type: 'done'; status: 'ok' | 'error' }
+
+export type CodemodeStats = {
+  max_workers: number
+  active_cells: number
+  queued_cells: number
+  supervisor_alive: boolean
+  stored_logs: number
+}
+
 export class BridgeError extends Error {
   status: number
 
@@ -575,6 +623,118 @@ export function createBridgeClient(baseUrl = DEFAULT_BRIDGE_BASE) {
       return requestJson<KernelStatus>(`${base}/operator/console/kernel/stop`, {
         method: 'POST',
       })
+    },
+
+    async executeCodemode(req: CodemodeExecuteRequest): Promise<CodemodeExecuteResponse> {
+      const headers: Record<string, string> = {}
+      if (req.agent_id?.trim()) headers['X-Daharness-Agent-Id'] = req.agent_id.trim()
+      if (req.chat_id?.trim()) headers['X-Daharness-Chat-Id'] = req.chat_id.trim()
+      if (req.turn_key?.trim()) headers['X-Daharness-Turn-Key'] = req.turn_key.trim()
+      if (req.cell_id?.trim()) headers['X-Daharness-Cell-Id'] = req.cell_id.trim()
+      return requestJson<CodemodeExecuteResponse>(`${base}/codemode/execute`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(req),
+      })
+    },
+
+    async streamCodemodeEvents(
+      cellId: string,
+      onEvent: (event: CodemodeCellEvent) => void,
+      options: {
+        offset?: number
+        lastEventId?: number
+        agentId?: string
+        signal?: AbortSignal
+      } = {},
+    ): Promise<number> {
+      const params = new URLSearchParams()
+      if (options.offset && options.offset > 0) params.set('offset', String(options.offset))
+      if (options.agentId?.trim()) params.set('agent_id', options.agentId.trim())
+      const qs = params.toString()
+
+      const headers: Record<string, string> = {}
+      if (options.agentId?.trim()) headers['X-Daharness-Agent-Id'] = options.agentId.trim()
+      if (options.lastEventId !== undefined) headers['Last-Event-ID'] = String(options.lastEventId)
+
+      const response = await fetch(
+        `${base}/codemode/cells/${encodeURIComponent(cellId)}/events${qs ? `?${qs}` : ''}`,
+        {
+          method: 'GET',
+          credentials: 'same-origin',
+          headers,
+          signal: options.signal,
+        },
+      )
+
+      if (!response.ok) {
+        const text = await response.text()
+        let detail = text || `Codemode event stream failed (${response.status}).`
+        try {
+          const data = JSON.parse(text) as { detail?: string }
+          if (typeof data.detail === 'string') detail = data.detail
+        } catch {
+          // Keep raw text fallback.
+        }
+        throw new BridgeError(detail, response.status)
+      }
+
+      if (!response.body) {
+        throw new Error('Bridge returned an empty codemode event stream.')
+      }
+
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      let lastId = options.lastEventId ?? options.offset ?? 0
+
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        const parts = buffer.split('\n\n')
+        buffer = parts.pop() || ''
+        for (const chunk of parts) {
+          for (const line of chunk.split('\n')) {
+            const trimmed = line.trim()
+            if (trimmed.startsWith('id:')) {
+              const parsedId = Number.parseInt(trimmed.slice(3).trim(), 10)
+              if (Number.isFinite(parsedId)) lastId = parsedId
+              continue
+            }
+            if (!trimmed.startsWith('data:')) continue
+            const rawJson = trimmed.slice(5).trim()
+            if (!rawJson) continue
+            try {
+              const ev = JSON.parse(rawJson) as CodemodeCellEvent
+              if (typeof ev.id === 'number') lastId = ev.id
+              onEvent(ev)
+            } catch {
+              // Ignore malformed SSE frame.
+            }
+          }
+        }
+      }
+      return lastId
+    },
+
+    async cancelCodemodeCell(
+      cellId: string,
+      agentId?: string,
+    ): Promise<{ cell_id: string; cancelled: boolean }> {
+      const headers: Record<string, string> = {}
+      if (agentId?.trim()) headers['X-Daharness-Agent-Id'] = agentId.trim()
+      return requestJson<{ cell_id: string; cancelled: boolean }>(
+        `${base}/codemode/cells/${encodeURIComponent(cellId)}/cancel`,
+        {
+          method: 'POST',
+          headers,
+        },
+      )
+    },
+
+    async codemodeStats(): Promise<CodemodeStats> {
+      return requestJson<CodemodeStats>(`${base}/codemode/stats`)
     },
   }
 }

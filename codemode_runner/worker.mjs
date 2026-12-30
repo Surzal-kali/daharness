@@ -132,10 +132,20 @@ const PRELUDE_SOURCE = `
     });
   }
 
+  const TOOL_ALIASES = {
+    search: "tools_search",
+    execute: "tools_execute",
+    scratch: "scratch_search",
+    recall: "memory_recall",
+    remember: "memory_remember",
+    namespaces: "memory_list_namespaces",
+  };
+  const allowedNames = new Set();
   const toolsObj = Object.create(null);
   const allTools = [];
   for (const t of toolList) {
     const fnName = t.name;
+    allowedNames.add(fnName);
     Object.defineProperty(toolsObj, fnName, {
       enumerable: true,
       configurable: false,
@@ -143,6 +153,17 @@ const PRELUDE_SOURCE = `
       value: (args) => callTool(fnName, args),
     });
     allTools.push(Object.freeze({ name: t.name, description: t.description || "" }));
+  }
+  // Attach short aliases ONLY for canonical tools permitted in this cell's scope_mode.
+  // Calls still emit the canonical name so host policy/logs stay uniform.
+  for (const [alias, canonical] of Object.entries(TOOL_ALIASES)) {
+    if (!allowedNames.has(canonical) || Object.prototype.hasOwnProperty.call(toolsObj, alias)) continue;
+    Object.defineProperty(toolsObj, alias, {
+      enumerable: false,
+      configurable: false,
+      writable: false,
+      value: (args) => callTool(canonical, args),
+    });
   }
 
   function makeConsoleFn(level) {

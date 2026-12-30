@@ -61,7 +61,7 @@ Recommends: metasploit-framework, zaproxy, python3-mcp,
 # pip lane (python3-pip rides Depends) as the manual Debian recovery path).
 Suggests: amass, ldap-utils, exploitdb, ffuf, hydra, sqlmap,
  python3-pg8000, python3-psycopg,
- masscan, postgresql
+ masscan, postgresql, nodejs
 Description: headless orchestration harness for authorized security research
  An external LLM (Open WebUI model, gateway or MCP client) semantically
  searches the vector-indexed tool registry (SQLite + numpy) and executes modules

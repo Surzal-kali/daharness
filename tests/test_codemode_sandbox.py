@@ -285,7 +285,14 @@ def test_capability_scoping_pure_and_scratch_only():
 
             res_scratch = await svc.execute(
                 'await tools.scratch_search({ scratch_ref: "scratch:0123456789abcdef" });'
-                'return { names: ALL_TOOLS.map(t => t.name), hasExec: typeof tools.tools_execute };',
+                'await tools.search({ intent: "health" });'
+                'return {'
+                '  names: ALL_TOOLS.map(t => t.name),'
+                '  hasExec: typeof tools.tools_execute,'
+                '  hasExecAlias: typeof tools.execute,'
+                '  hasRememberAlias: typeof tools.remember,'
+                '  hasScratchAlias: typeof tools.scratch,'
+                '};',
                 agent_id="test-agent",
                 scope_mode="scratch-only",
             )
@@ -293,7 +300,10 @@ def test_capability_scoping_pure_and_scratch_only():
             assert "tools_execute" not in res_scratch["value"]["names"]
             assert "memory_remember" not in res_scratch["value"]["names"]
             assert res_scratch["value"]["hasExec"] == "undefined"
-            assert called == ["scratch_search"]
+            assert res_scratch["value"]["hasExecAlias"] == "undefined"
+            assert res_scratch["value"]["hasRememberAlias"] == "undefined"
+            assert res_scratch["value"]["hasScratchAlias"] == "function"
+            assert called == ["scratch_search", "tools_search"]
         finally:
             await svc.shutdown()
 
@@ -511,6 +521,13 @@ def test_gateway_codemode_routes_and_sse_replay(monkeypatch):
                 st = await client.get("/codemode/stats")
                 assert st.status_code == 200
                 assert st.json()["max_workers"] >= 1
+
+                # Browser-proxied requests (X-Daweb-Proxy: 1) require site session auth.
+                proxied = await client.get(
+                    "/codemode/stats",
+                    headers={"X-Daweb-Proxy": "1"},
+                )
+                assert proxied.status_code in (401, 503)
         finally:
             await gw.codemode.shutdown()
 

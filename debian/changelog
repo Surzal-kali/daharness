@@ -1,3 +1,25 @@
+daharness (0.2.0+pkg13) kali; urgency=medium
+
+  * Shared QuickJS codemode runner + budget/envelope hardening (2026-12-30).
+    - Added daharness/codemode.py and codemode_runner/ (Node worker_threads
+      supervisor + quickjs-wasi worker, capability modes pure/scratch-only/
+      target-touching, opcode + promise-job interrupts, session/turn-isolated
+      store/load, short tool aliases scoped to scope_mode, verbatim error
+      propagation for ScopeGateError/disabled_tools/budget_exhausted).
+    - Mounted /codemode/execute, /codemode/cells/{cell_id}/events (SSE with
+      Last-Event-ID replay + ownership check), /codemode/cells/{cell_id}/cancel,
+      and /codemode/stats on api_gateway.py with X-Daweb-Proxy session gating.
+    - Closed MCP turn_key/chat_id/cell_id trust boundary, split ToolBudget
+      direct vs cell/inner-cell budgets with call classes and outbound
+      concurrency semaphores, and added unified preflight + budget_exhausted
+      envelopes across REST, DaWeb, and MCP.
+    - Added codemode_runner/ to TREE_DIRS (debian/rules) and Arch PKGBUILD
+      (vendoring quickjs-wasi 3.6.2 with pinned sha512), and added nodejs as
+      Suggests / optdepends.
+    - Added DaWeb bridge helpers (daweb/src/bridge.ts) for /codemode/*.
+
+ -- daharness packaging <vgreenwald@student.cnm.edu>  Wed, 30 Dec 2026 08:16:43 -0700
+
 daharness (0.2.0+pkg12) kali; urgency=medium
 
   * Hash-cracker box-truth refresh + backend gate (newbox 2026-11-21).

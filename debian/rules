@@ -3,7 +3,7 @@
 # replkit joins the copy: tool_repl.py (daharness-repl + the kernel unit)
 # imports it top-level — omitted from the first cut, so the deb's REPL died
 # instantly with "No module named replkit" (observed on VM 2026-10-20).
-TREE_DIRS := daharness utils auxiliaries payloads listeners replkit tests
+TREE_DIRS := daharness utils auxiliaries payloads listeners replkit tests codemode_runner
 
 %:
 	dh $@
@@ -29,6 +29,9 @@ override_dh_auto_install:
 	for d in $(TREE_DIRS); do \
 	  cp -a $$d debian/daharness/usr/share/daharness/; \
 	done
+	# codemode_runner/ uses quickjs-wasi (zero runtime deps, MIT). Debian builds
+	# stay network-isolated: pre-populate codemode_runner/node_modules/quickjs-wasi
+	# before dpkg-buildpackage, or set CODEMODE_QUICKJS_PATH in daharness.env.
 	cp -a -- *.py debian/daharness/usr/share/daharness/
 	# dacustoms scaffold (operator-authored tools template): ships under
 	# packaging/dacustoms/ so the operator copies it to ~/.dacustoms on

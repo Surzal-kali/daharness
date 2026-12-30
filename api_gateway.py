@@ -1143,8 +1143,30 @@ class APIGateway:
             return {"namespaces": namespaces}
 
         # --- Shared QuickJS codemode runner routes (DaWeb + Pi) -------------
+        def _require_daweb_session_if_proxied(request: Request) -> None:
+            if request.headers.get("X-Daweb-Proxy", "").strip() != "1":
+                return
+            from utils.web_auth import (
+                SITE_COOKIE_NAME,
+                get_session_store,
+                site_auth_configured,
+            )
+
+            if not site_auth_configured():
+                raise HTTPException(
+                    status_code=503,
+                    detail="Web login is not configured: set DAWEB_PASSWORD or DAWEB_PASSWORD_HASH.",
+                )
+            token = request.cookies.get(SITE_COOKIE_NAME)
+            if not token or get_session_store().validate(token, "site") is None:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Authentication required. Sign in to access daweb.",
+                )
+
         @self.app.post("/codemode/execute")
         async def codemode_execute(req: CodemodeExecuteRequest, request: Request):
+            _require_daweb_session_if_proxied(request)
             from utils.agent_identity import resolve_agent_id
 
             raw_agent = req.agent_id or request.headers.get("X-Daharness-Agent-Id")
@@ -1177,6 +1199,7 @@ class APIGateway:
             offset: int = 0,
             agent_id: str | None = None,
         ):
+            _require_daweb_session_if_proxied(request)
             log = self.codemode.get_event_log(cell_id)
             if log is None:
                 raise HTTPException(404, f"Unknown cell_id '{cell_id}'")
@@ -1204,6 +1227,7 @@ class APIGateway:
 
         @self.app.post("/codemode/cells/{cell_id}/cancel")
         async def codemode_cell_cancel(cell_id: str, request: Request):
+            _require_daweb_session_if_proxied(request)
             log = self.codemode.get_event_log(cell_id)
             if log is None:
                 raise HTTPException(404, f"Unknown cell_id '{cell_id}'")
@@ -1218,7 +1242,8 @@ class APIGateway:
             return {"cell_id": cell_id, "cancelled": cancelled}
 
         @self.app.get("/codemode/stats")
-        async def codemode_stats():
+        async def codemode_stats(request: Request):
+            _require_daweb_session_if_proxied(request)
             return self.codemode.stats()
 
         # --- Reusable web-bridge routes (/sessions, /chat, /memories) --------

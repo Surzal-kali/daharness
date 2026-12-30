@@ -12,7 +12,7 @@
 
 pkgname=daharness
 pkgver=0.2.0
-pkgrel=3
+pkgrel=4
 pkgdesc='Headless, MCP-capable orchestration harness for authorized security research'
 arch=('x86_64' 'aarch64')
 url='https://github.com/Surzal-kali/dadeb'
@@ -88,11 +88,12 @@ optdepends=(
   'python-pytest: run tests / daharness-repl selftest'
   'rust: optional Rust crates under /usr/share/daharness/rust/'
   'libpcap: live wire capture for rust/pcap'
+  'nodejs: shared QuickJS codemode runner (codemode_runner/)'
 )
 
 backup=('etc/daharness/daharness.env')
 install=daharness.install
-noextract=('mcp-1.29.0-py3-none-any.whl')
+noextract=('mcp-1.29.0-py3-none-any.whl' 'quickjs-wasi-3.6.2.tgz')
 source=(
   'daharness-pg'
   'daharness-pg.service'
@@ -100,6 +101,7 @@ source=(
   'daharness.tmpfiles'
   'https://files.pythonhosted.org/packages/source/p/pymetasploit3/pymetasploit3-1.0.6.tar.gz'
   'https://files.pythonhosted.org/packages/01/c8/248b201f6d753d69fd5d6506011abbb35a946d9142b2ae311a948fd0be3d/mcp-1.29.0-py3-none-any.whl'
+  'https://registry.npmjs.org/quickjs-wasi/-/quickjs-wasi-3.6.2.tgz'
 )
 sha256sums=(
   'SKIP'
@@ -108,6 +110,16 @@ sha256sums=(
   'SKIP'
   'cb8601428eaf6befcd12e13e0967ae7a8d1a1081c49c465806bd561fdd2a1f14'
   'f5a075bb611f23d6f4d080c6a1699fa62772eebc562ba9e66b306ddde1c755f7'
+  'SKIP'
+)
+sha512sums=(
+  'SKIP'
+  'SKIP'
+  'SKIP'
+  'SKIP'
+  'SKIP'
+  'SKIP'
+  '142a86b463ab320cd4888acc34c036627b0ec42370a37d5dcea5ef7255d40bac5e4f7e4d24b297409b2f6de0938efa050306601003e0f14ebe2803c31979fc32'
 )
 
 _resolve_srcdir() {
@@ -131,7 +143,7 @@ package() {
   src="$(_resolve_srcdir)"
   #[ ] TODO: when adding official folders to the system package, come back here and name the folder. 
   install -d -m 0755 "$pkgdir/usr/share/daharness"
-  for d in daharness utils auxiliaries payloads listeners replkit tests; do
+  for d in daharness utils auxiliaries payloads listeners replkit tests codemode_runner; do
     cp -a "$src/$d" "$pkgdir/usr/share/daharness/"
   done
   cp -a -- "$src"/*.py "$pkgdir/usr/share/daharness/"
@@ -139,6 +151,14 @@ package() {
   # Install built C plugin without dirtying the source checkout.
   install -D -m 0755 "$srcdir/frameit.so" \
     "$pkgdir/usr/share/daharness/listeners/plugins/frameit.so"
+
+  # Vendor quickjs-wasi (zero runtime deps, MIT) directly under
+  # codemode_runner/node_modules so the system service never depends on $HOME.
+  install -d -m 0755 "$pkgdir/usr/share/daharness/codemode_runner/node_modules/quickjs-wasi"
+  tar -xzf "$srcdir/quickjs-wasi-3.6.2.tgz" \
+    --strip-components=1 \
+    --no-same-owner \
+    -C "$pkgdir/usr/share/daharness/codemode_runner/node_modules/quickjs-wasi"
 
   # Vendor pymetasploit3 and mcp==1.29.0 directly into the package (tracked by
   # pacman; runtime deps come from pacman, and sitecustomize.py prepends
