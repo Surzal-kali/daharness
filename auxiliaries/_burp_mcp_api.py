@@ -141,29 +141,8 @@ def _scope_check(target: str) -> None:
         raise ScopeGateError(f"scope gate: {_reason}")
 
 
-def _host_from_raw_request(raw_request: str) -> str | None:
-    """Extract the target host from a raw HTTP request for scope gating.
-
-    Mirrors the same-named helper in ``auxiliaries/zap.py``.  Checks the
-    ``Host:`` header first, falling back to an absolute-form request target
-    (``GET http://host/path HTTP/1.1``).
-    """
-    from urllib.parse import urlparse
-
-    lines = (raw_request or "").lstrip().splitlines()
-    host = None
-    for ln in lines:
-        if ln.lower().startswith("host:"):
-            host = ln.split(":", 1)[1].strip()
-            break
-    if not host and lines:
-        first = lines[0].split()
-        if len(first) >= 2 and "://" in first[1]:
-            host = urlparse(first[1]).hostname
-    if not host:
-        return None
-    if host.startswith("[") and "]" in host:
-        return host[1:host.index("]")]
-    if host.count(":") == 1:  # IPv4/domain :port
-        return host.rsplit(":", 1)[0]
-    return host
+from auxiliaries._zap_scope_sync import (
+    _host_from_raw_request,
+    _split_authority,
+    _split_raw_request_headers,
+)

@@ -104,6 +104,52 @@ def _target_string(target, username, password, domain):
     return f"{user}@{target}"
 
 
+_DISALLOWED_IMPACKET_FLAGS = frozenset({
+    "-dc-ip", "--dc-ip",
+    "-target-ip", "--target-ip",
+    "-kdchost", "--kdchost",
+    "-outputfile", "--outputfile",
+    "-file", "--file",
+    "-keytab", "--keytab",
+})
+
+
+def _validate_extra_options(extra):
+    """Split impacket extra_options and reject target/file-override flags."""
+    if not extra:
+        return []
+    if "\x00" in extra:
+        raise ValueError("extra_options must not contain NUL bytes")
+    tokens = shlex.split(extra)
+    for tok in tokens:
+        if tok == "--":
+            raise ValueError("disallowed '--' separator in extra_options")
+        low = tok.split("=", 1)[0].lower()
+        if low in _DISALLOWED_IMPACKET_FLAGS:
+            raise ValueError(
+                f"disallowed flag {tok!r} in extra_options "
+                "(target/output overrides must use the dedicated parameters)"
+            )
+    return tokens
+
+
+def _validate_output_file(output_file):
+    """Constrain output_file to resolve inside resolve_workspace_root()."""
+    from pathlib import Path
+    from constants import resolve_workspace_root
+
+    root = resolve_workspace_root().resolve()
+    candidate = Path(output_file)
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError(
+            f"output_file must stay inside workspace root {root}, got {output_file!r}"
+        )
+    return str(resolved)
+
+
 def _impacket_argv(script, target, command, username, password, domain, extra):
     """Build the argv list for an impacket example script (no shell)."""
     binary = _resolve_impacket_script(script)
@@ -112,7 +158,7 @@ def _impacket_argv(script, target, command, username, password, domain, extra):
     if not password:
         argv.append("-no-pass")
     if extra:
-        argv.extend(shlex.split(extra))
+        argv.extend(_validate_extra_options(extra))
     argv.append(_target_string(target, username, password, domain))
     if command:
         argv.extend(shlex.split(command) if isinstance(command, str) else list(command))
@@ -278,7 +324,10 @@ def secretsdump(target, username="", password="", domain="", extra_options=""):
     _sc_ok, _sc_reason = check_scan(target)
     if not _sc_ok:
         raise ScopeGateError(f"scope gate: {_sc_reason}")
-    argv = _impacket_argv("secretsdump.py", target, None, username, password, domain, extra_options)
+    try:
+        argv = _impacket_argv("secretsdump.py", target, None, username, password, domain, extra_options)
+    except ValueError as exc:
+        return f"invalid options: {exc}"
     return _run_impacket(argv, timeout=600)
 
 
@@ -304,7 +353,10 @@ def psexec_exec(target, command, username="", password="", domain="", extra_opti
         raise ScopeGateError(f"scope gate: {_sc_reason}")
     if not command:
         return "psexec_exec requires a command."
-    argv = _impacket_argv("psexec.py", target, command, username, password, domain, extra_options)
+    try:
+        argv = _impacket_argv("psexec.py", target, command, username, password, domain, extra_options)
+    except ValueError as exc:
+        return f"invalid options: {exc}"
     return _run_impacket(argv, timeout=300)
 
 
@@ -329,7 +381,10 @@ def wmiexec_exec(target, command, username="", password="", domain="", extra_opt
         raise ScopeGateError(f"scope gate: {_sc_reason}")
     if not command:
         return "wmiexec_exec requires a command."
-    argv = _impacket_argv("wmiexec.py", target, command, username, password, domain, extra_options)
+    try:
+        argv = _impacket_argv("wmiexec.py", target, command, username, password, domain, extra_options)
+    except ValueError as exc:
+        return f"invalid options: {exc}"
     return _run_impacket(argv, timeout=300)
 
 
@@ -355,7 +410,10 @@ def atexec_exec(target, command, username="", password="", domain="", extra_opti
         raise ScopeGateError(f"scope gate: {_sc_reason}")
     if not command:
         return "atexec_exec requires a command."
-    argv = _impacket_argv("atexec.py", target, command, username, password, domain, extra_options)
+    try:
+        argv = _impacket_argv("atexec.py", target, command, username, password, domain, extra_options)
+    except ValueError as exc:
+        return f"invalid options: {exc}"
     return _run_impacket(argv, timeout=300)
 
 
@@ -408,13 +466,13 @@ def _getuserspns_argv(target, username, password, domain, dc_ip,
     if request_user:
         argv.extend(["-request-user", request_user])
     if output_file:
-        argv.extend(["-outputfile", output_file])
+        argv.extend(["-outputfile", _validate_output_file(output_file)])
 
     if dc_ip:
         argv.extend(["-dc-ip", dc_ip])
 
     if extra:
-        argv.extend(shlex.split(extra))
+        argv.extend(_validate_extra_options(extra))
 
     # Positional: domain/username[:password] (no @target — the DC IP is -dc-ip)
     if username:
@@ -496,13 +554,16 @@ def kerberoast(
     if not _sc_ok:
         raise ScopeGateError(f"scope gate: {_sc_reason}")
 
-    argv = _getuserspns_argv(
-        target, username, password, domain, dc_ip,
-        request_all=request and not request_user,
-        request_user=request_user,
-        extra=extra_options,
-        output_file=output_file,
-    )
+    try:
+        argv = _getuserspns_argv(
+            target, username, password, domain, dc_ip,
+            request_all=request and not request_user,
+            request_user=request_user,
+            extra=extra_options,
+            output_file=output_file,
+        )
+    except ValueError as exc:
+        return {"status": "Failed", "error": str(exc)}
     raw = _run_impacket(argv, timeout=300)
 
     # Triage the output: separate the SPN enumeration table from the hash

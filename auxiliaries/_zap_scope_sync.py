@@ -61,12 +61,49 @@ def sync_protect_scope(zap: ZAPClient) -> dict[str, Any]:
     excludes: list[str] = []
     skipped: list[dict[str, str]] = []
 
+    import ipaddress
+    from urllib.parse import urlparse
+
+    def _is_ip_literal(value: str) -> bool:
+        bare = value[1:-1] if value.startswith("[") and value.endswith("]") else value
+        try:
+            ipaddress.ip_address(bare)
+            return True
+        except ValueError:
+            return False
+
     def _host_patterns(host: str) -> list[str]:
-        h = re.escape(host.lower())
-        return [
-            rf"https?://([^.]+\.)?{h}(:\d+)?(/.*)?",
-            rf"https?://{h}(:\d+)?(/.*)?",
-        ]
+        cleaned = host.strip().rstrip(".").lower()
+        if not cleaned:
+            return []
+        if _is_ip_literal(cleaned):
+            bare = cleaned[1:-1] if cleaned.startswith("[") and cleaned.endswith("]") else cleaned
+            host_rx = rf"\[{re.escape(bare)}\]" if ":" in bare else re.escape(bare)
+            return [rf"(?i)https?://{host_rx}(:\d+)?([/?#].*)?"]
+        h = re.escape(cleaned)
+        # Allow zero or more valid DNS labels so multi-level subdomains
+        # (a.b.example.com) match both includes and OOS excludes, while
+        # rejecting '/', '@', and other authority-confusion characters.
+        return [rf"(?i)https?://([a-z0-9-]+\.)*{h}\.?(:\d+)?([/?#].*)?"]
+
+    def _url_pattern(ident: str) -> str:
+        raw = ident.rstrip("/")
+        if "://" not in raw:
+            return rf"(?i)^{re.escape(raw)}([/?#].*)?$"
+        parsed = urlparse(raw)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").rstrip(".").lower()
+        if not host:
+            return rf"(?i)^{re.escape(raw)}([/?#].*)?$"
+        host_rx = rf"\[{re.escape(host)}\]" if ":" in host else re.escape(host)
+        if parsed.port is not None:
+            port_rx = f":{parsed.port}"
+        else:
+            default_port = 443 if scheme == "https" else 80 if scheme == "http" else None
+            port_rx = f"(:{default_port})?" if default_port else ""
+        path_rx = re.escape(parsed.path.rstrip("/"))
+        query_rx = re.escape(f"?{parsed.query}") if parsed.query else ""
+        return rf"(?i)^{re.escape(scheme)}://{host_rx}\.?{port_rx}{path_rx}{query_rx}([/?#].*)?$"
 
     def _asset_patterns(
         asset: dict[str, Any], out: list[str], skip: list[dict[str, str]]
@@ -80,9 +117,10 @@ def sync_protect_scope(zap: ZAPClient) -> dict[str, Any]:
         elif atype == "WILDCARD":
             base = ident[2:] if ident.startswith("*.") else ident
             out.extend(_host_patterns(base))
+        elif atype in ("IP", "IP_ADDRESS"):
+            out.extend(_host_patterns(ident))
         elif atype == "URL":
-            base = ident.rstrip("/")
-            out.append(rf"^{re.escape(base)}([/?#].*)?$")
+            out.append(_url_pattern(ident))
         elif atype in ("ANDROID", "IOS", "BLOCKCHAIN"):
             skip.append({"asset": ident, "reason": f"{atype}: not a web surface"})
         elif atype == "CIDR":
@@ -147,33 +185,100 @@ def sync_protect_scope(zap: ZAPClient) -> dict[str, Any]:
     }
 
 
-def _host_from_raw_request(raw_request: str) -> str | None:
-    """Extract the target host from a raw HTTP request for scope gating.
-
-    Checks the ``Host:`` header first (the common case for vhost-gated
-    targets), falling back to an absolute-form request target
-    (``GET http://host/path HTTP/1.1``).  Strips a trailing ``:port`` for
-    IPv4/domain hosts; leaves IPv6 literals (bracketed) intact.  Returns
-    ``None`` if no host can be determined.
-    """
-    lines = (raw_request or "").lstrip().splitlines()
-    host = None
-    for ln in lines:
-        if ln.lower().startswith("host:"):
-            host = ln.split(":", 1)[1].strip()
+def _split_raw_request_headers(raw_request: str) -> list[str]:
+    """Return only the request line + header lines (stop at first blank line)."""
+    lines: list[str] = []
+    for ln in (raw_request or "").lstrip().splitlines():
+        if not ln.strip():
             break
-    if not host and lines:
-        from urllib.parse import urlparse
-        first = lines[0].split()
-        if len(first) >= 2 and "://" in first[1]:
-            host = urlparse(first[1]).hostname
+        lines.append(ln)
+    return lines
+
+
+def _split_authority(raw_host: str) -> tuple[str | None, int | None]:
+    """Split a Host/authority value into (bare_host, optional_port)."""
+    host = (raw_host or "").strip()
     if not host:
-        return None
+        return None, None
     if host.startswith("[") and "]" in host:
-        return host[1:host.index("]")]
-    if host.count(":") == 1:  # IPv4/domain :port
-        return host.rsplit(":", 1)[0]
-    return host
+        end = host.index("]")
+        bare = host[1:end].rstrip(".").lower()
+        rest = host[end + 1:]
+        port = None
+        if rest.startswith(":") and rest[1:].isdigit():
+            port = int(rest[1:])
+        return bare or None, port
+    if host.count(":") == 1:
+        name, port_s = host.rsplit(":", 1)
+        bare = name.rstrip(".").lower() or None
+        port = int(port_s) if port_s.isdigit() else None
+        return bare, port
+    return host.rstrip(".").lower() or None, None
+
+
+def _format_authority(host: str, port: int | None) -> str:
+    base = f"[{host}]" if ":" in host else host
+    return f"{base}:{port}" if port is not None else base
+
+
+def raw_request_gate_targets(raw_request: str, *, default_scheme: str = "https") -> list[str]:
+    """Extract every target URL that must pass the scope gate for a raw request.
+
+    Parses ONLY the header block (never the HTTP body after the blank line).
+    If the request line carries an absolute-form URI (``GET http://host/path``),
+    it takes priority and includes the full path so path-scoped OOS rules run.
+    When a ``Host:`` header disagrees with an absolute-form URI, BOTH targets
+    are returned so callers fail closed if either is out of scope.
+    """
+    from urllib.parse import urlparse
+
+    header_lines = _split_raw_request_headers(raw_request)
+    if not header_lines:
+        return []
+
+    first = header_lines[0].split()
+    req_target = first[1] if len(first) >= 2 else ""
+    req_path = req_target if req_target.startswith("/") else "/"
+
+    uri_target = ""
+    uri_host = None
+    if "://" in req_target:
+        parsed = urlparse(req_target)
+        if parsed.hostname:
+            uri_host = parsed.hostname.rstrip(".").lower()
+            scheme = parsed.scheme.lower() or default_scheme
+            req_path = parsed.path or "/"
+            if parsed.query:
+                req_path = f"{req_path}?{parsed.query}"
+            uri_target = f"{scheme}://{_format_authority(uri_host, parsed.port)}{req_path}"
+
+    hdr_host = None
+    hdr_port = None
+    for ln in header_lines[1:]:
+        if ln.lower().startswith("host:"):
+            hdr_host, hdr_port = _split_authority(ln.split(":", 1)[1])
+            break
+
+    targets: list[str] = []
+    if uri_target:
+        targets.append(uri_target)
+    if hdr_host and (not uri_host or hdr_host != uri_host):
+        targets.append(f"{default_scheme}://{_format_authority(hdr_host, hdr_port)}{req_path}")
+    return targets
+
+
+def _host_from_raw_request(raw_request: str) -> str | None:
+    """Extract the primary target host from a raw HTTP request header block.
+
+    Never scans the HTTP body.  Prioritizes an absolute-form request target
+    authority over the ``Host:`` header when present.
+    """
+    from urllib.parse import urlparse
+
+    targets = raw_request_gate_targets(raw_request)
+    if not targets:
+        return None
+    return urlparse(targets[0]).hostname
 
 
 def drift_guard(zap: ZAPClient) -> dict[str, Any] | None:

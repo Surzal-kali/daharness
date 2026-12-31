@@ -258,9 +258,44 @@ def _build_argv(
             scope_norm = "sub"
         argv.extend(["-s", scope_norm])
 
-    # Extra options (operator passthrough, validated by shlex).
+    # Extra options (operator passthrough, strictly allowlisted).
     if extra_options:
-        argv.extend(shlex.split(extra_options))
+        from utils.cli_options import FlagSpec, parse_allowed_flags
+
+        _ldap_specs = {
+            "-ZZ": FlagSpec(kind="bool"),
+            "-Z": FlagSpec(kind="bool"),
+            "-L": FlagSpec(kind="bool"),
+            "-E": FlagSpec(kind="str", repeatable=True),
+            "-v": FlagSpec(kind="bool"),
+            "-M": FlagSpec(kind="bool"),
+            "-n": FlagSpec(kind="bool"),
+            "-P": FlagSpec(kind="enum", choices=frozenset({"2", "3"})),
+        }
+        _ldap_rejected = {
+            "-H": "target URI is controlled by the host/port parameters (scope-gated)",
+            "-f": "reading operations from local files is disallowed",
+            "-y": "reading bind passwords from local files is disallowed",
+            "-t": "writing returned attributes to local files is disallowed",
+            "-tt": "writing returned attributes to local files is disallowed",
+            "-T": "writing returned attributes to local files is disallowed",
+            "-o": "general option overrides are disallowed",
+            "-D": "use the bind_dn parameter",
+            "-w": "use the bind_password parameter",
+            "-b": "use the base_dn parameter",
+            "-s": "use the scope parameter",
+            "-z": "use the size_limit parameter",
+            "-l": "use the timeout parameter",
+            "-x": "simple bind (-x) is already managed by this wrapper",
+        }
+        parsed = parse_allowed_flags(
+            extra_options,
+            _ldap_specs,
+            style="gnu",
+            rejected_reasons=_ldap_rejected,
+            tool_name="ldapsearch",
+        )
+        argv.extend(parsed.argv)
 
     # Base DN.
     if is_rootdse:
@@ -510,19 +545,22 @@ def ldap_search(
     effective_size_limit = size_limit if size_limit and size_limit > 0 else _DEFAULT_SIZE_LIMIT
     effective_timeout = min(float(timeout), _LDAPSEARCH_TIMEOUT)
 
-    argv = _build_argv(
-        host=host,
-        port=port,
-        base_dn=base_dn,
-        scope=scope,
-        filter_str=filter,
-        attributes=attr_list,
-        bind_dn=bind_dn,
-        bind_password=bind_password,
-        size_limit=effective_size_limit,
-        timeout=effective_timeout,
-        extra_options=extra_options,
-    )
+    try:
+        argv = _build_argv(
+            host=host,
+            port=port,
+            base_dn=base_dn,
+            scope=scope,
+            filter_str=filter,
+            attributes=attr_list,
+            bind_dn=bind_dn,
+            bind_password=bind_password,
+            size_limit=effective_size_limit,
+            timeout=effective_timeout,
+            extra_options=extra_options,
+        )
+    except ValueError as exc:
+        return {"status": "Failed", "error": str(exc)}
 
     result = _run_ldapsearch(argv, effective_timeout + 5)
     # Annotate with the query context for the digest / scratch.
@@ -582,20 +620,23 @@ def ldap_rootdse(
 
     effective_timeout = min(float(timeout), _LDAPSEARCH_TIMEOUT)
 
-    argv = _build_argv(
-        host=host,
-        port=port,
-        base_dn="",
-        scope="base",
-        filter_str="(objectClass=*)",
-        attributes=[],
-        bind_dn="",
-        bind_password="",
-        size_limit=0,
-        timeout=effective_timeout,
-        extra_options=extra_options,
-        is_rootdse=True,
-    )
+    try:
+        argv = _build_argv(
+            host=host,
+            port=port,
+            base_dn="",
+            scope="base",
+            filter_str="(objectClass=*)",
+            attributes=[],
+            bind_dn="",
+            bind_password="",
+            size_limit=0,
+            timeout=effective_timeout,
+            extra_options=extra_options,
+            is_rootdse=True,
+        )
+    except ValueError as exc:
+        return {"status": "Failed", "error": str(exc)}
 
     result = _run_ldapsearch(argv, effective_timeout + 5)
     result["query"] = {

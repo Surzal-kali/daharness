@@ -729,17 +729,16 @@ def burp_send_raw(raw_request: str, uses_https: bool = False) -> dict[str, Any]:
         )
     _scope_check(host)
     # Default port inference: 443 for https, 80 for http. The BApp's
-    # send_http1_request needs an explicit port; if the Host header carries
-    # one, use it, otherwise fall back to the scheme default.
+    # send_http1_request needs an explicit port; inspect only header lines
+    # (never the HTTP body) and support bracketed IPv6 ``[::1]:8080``.
+    from auxiliaries._zap_scope_sync import _split_authority, _split_raw_request_headers
+
     port = 443 if uses_https else 80
-    for ln in raw_request.lstrip().splitlines():
+    for ln in _split_raw_request_headers(raw_request)[1:]:
         if ln.lower().startswith("host:"):
-            host_part = ln.split(":", 1)[1].strip()
-            if host_part.count(":") == 1:  # host:port
-                try:
-                    port = int(host_part.rsplit(":", 1)[1])
-                except ValueError:
-                    pass
+            _h, parsed_port = _split_authority(ln.split(":", 1)[1])
+            if parsed_port is not None:
+                port = parsed_port
             break
     result = _burp().call_tool(
         "send_http1_request",

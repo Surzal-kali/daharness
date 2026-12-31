@@ -15,13 +15,18 @@ from urllib.parse import unquote, urlparse
 # --- scope matching ---------------------------------------------------------
 
 def _host_of(target: str) -> str:
-    """Extract a bare hostname from a URL/host-ish string."""
+    """Extract a bare lowercase hostname (no trailing dot) from a URL/host string."""
     t = target.strip()
     if "://" in t:
         h = urlparse(t).hostname
-        return (h or "").lower()
-    # strip any :port
-    return t.split(":")[0].split("/")[0].lower()
+        return (h or "").rstrip(".").lower()
+    if t.startswith("[") and "]" in t:
+        return t[1:t.index("]")].rstrip(".").lower()
+    if t.count(":") > 1:
+        # Bare IPv6 literal (possibly with /path).
+        return t.split("/", 1)[0].lower()
+    # strip any :port or /path
+    return t.split("/", 1)[0].split(":", 1)[0].rstrip(".").lower()
 
 
 def _is_ip(s: str) -> bool:
@@ -55,13 +60,14 @@ def _match_asset(target: str, asset: dict[str, Any]) -> bool:
 
     if atype == "WILDCARD":
         # *.crypto.com  ->  matches crypto.com and any subdomain
-        root = ident.lstrip("*.").lower()
+        root = ident[2:] if ident.startswith("*.") else ident
+        root = root.rstrip(".").lower()
         host = _host_of(t)
-        return host == root or host.endswith("." + root)
+        return bool(root) and (host == root or host.endswith("." + root))
     if atype == "DOMAIN":
-        root = ident.lower()
+        root = ident.rstrip(".").lower()
         host = _host_of(t)
-        return host == root or host.endswith("." + root)
+        return bool(root) and (host == root or host.endswith("." + root))
     if atype == "URL":
         host = _host_of(t)
         ahost = _host_of(ident)
@@ -99,9 +105,13 @@ def _match_asset(target: str, asset: dict[str, Any]) -> bool:
     if atype in ("ANDROID", "IOS"):
         return t.strip().lower() == ident.lower()
     if atype == "BLOCKCHAIN":
-        return ident.lower() in t.lower() or t.lower() in ident.lower()
+        tl = t.lower()
+        il = ident.lower()
+        if not tl:
+            return False
+        return tl == il or (len(tl) >= 6 and tl in il) or il in tl
     # OTHER / unknown: substring match as a last resort
-    return ident.lower() in t.lower()
+    return bool(t) and ident.lower() in t.lower()
 
 
 def _find_match(target: str, assets: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -113,9 +123,13 @@ def _find_match(target: str, assets: list[dict[str, Any]]) -> dict[str, Any] | N
     bind to the ``https://crypto.com/exchange`` URL asset (with its own
     max_severity / CIA requirements) rather than to ``*.crypto.com``.
     """
-    specific = {"URL", "IP", "IP_ADDRESS", "CIDR", "ANDROID", "IOS", "BLOCKCHAIN", "OTHER"}
+    specific = {"URL", "IP", "IP_ADDRESS", "CIDR", "ANDROID", "IOS", "BLOCKCHAIN"}
+    host_types = {"DOMAIN", "WILDCARD"}
     for a in assets:
         if (a.get("asset_type") or "").upper() in specific and _match_asset(target, a):
+            return a
+    for a in assets:
+        if (a.get("asset_type") or "").upper() in host_types and _match_asset(target, a):
             return a
     for a in assets:
         if _match_asset(target, a):

@@ -88,10 +88,18 @@ def _scope_cache_path(handle: str, platform: str = "h1") -> Path:
         except OSError:
             pass  # even the fallback failed; callers' guards handle the miss
     # Treat cache identifiers as filename components, never as paths.
-    safe_handle = re.sub(r"[^A-Za-z0-9_.-]", "_", str(handle)) or "_"
-    safe_platform = re.sub(r"[^A-Za-z0-9_.-]", "_", str(platform)) or "_"
+    safe_handle = _sanitize_scope_id(handle)
+    safe_platform = _sanitize_scope_id(platform)
     name = safe_handle if platform == "h1" else f"{safe_platform}_{safe_handle}"
     return d / f"{name}.json"
+
+
+def _sanitize_scope_id(value: Any) -> str:
+    """Restrict a platform or program handle to safe filename characters."""
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(value))
+    if not safe or not safe.strip("."):
+        return "_"
+    return safe
 
 def _write_scope_file(manifest: dict[str, Any]) -> str | None:
     """Write amass-compatible ``.scope`` from DOMAIN/WILDCARD/URL assets.
@@ -144,8 +152,15 @@ def _write_scope_file(manifest: dict[str, Any]) -> str | None:
         if p:
             patterns.append("!" + p)
     platform = manifest.get("platform", "h1")
-    scope_path = (resolve_workspace_root()
-                  / f"{platform}_{manifest.get('handle', 'unknown')}.scope")
+    safe_platform = _sanitize_scope_id(platform)
+    safe_handle = _sanitize_scope_id(manifest.get("handle", "unknown"))
+    root = resolve_workspace_root().resolve()
+    scope_path = (root / f"{safe_platform}_{safe_handle}.scope").resolve()
+    if not scope_path.is_relative_to(root):
+        logging.getLogger(__name__).warning(
+            "refused scope file write outside workspace root: %s", scope_path
+        )
+        return ""
     seen = set()
     lines = [f"# Auto-generated from {platform.upper()} program scope — do not edit by hand.",
              f"# Source: {manifest.get('handle')} @ {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(manifest.get('fetched_at', time.time())))}"]

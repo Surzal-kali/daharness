@@ -91,7 +91,7 @@ def test_sync_protect_scope_replaces_stale_includes_and_excludes(acme_scope):
     assert not any("stale\\.example\\.com" in rx for rx in inc)
     assert not any("vhost\\.example\\.com" in rx for rx in inc)
     assert any("keep\\.example\\.com" in rx for rx in inc)
-    assert any("keep\\.example\\.com/admin" in rx for rx in exc)
+    assert any("keep\\.example\\.com" in rx and "/admin" in rx for rx in exc)
     assert not any(kind in ("include", "exclude") for kind, _ in zap.calls)
 
 
@@ -199,4 +199,70 @@ def test_zap_client_context_set_regexs_encodes_json_arrays():
                 "excRegexs": json.dumps(["https://a\\.test/admin.*"]),
             },
         )
+    ]
+
+
+def test_host_patterns_multilevel_and_authority_confusion(acme_scope):
+    import re
+
+    manifest = {
+        "handle": "acme",
+        "platform": "lab",
+        "in_scope": [
+            {"asset_type": "WILDCARD", "asset_identifier": "*.example.com."},
+            {"asset_type": "IP_ADDRESS", "asset_identifier": "203.0.113.10"},
+        ],
+        "out_of_scope_assets": [
+            {"asset_type": "DOMAIN", "asset_identifier": "oos.example.com"},
+            {"asset_type": "URL", "asset_identifier": "https://example.com/admin"},
+        ],
+    }
+    (acme_scope / "lab_acme.json").write_text(json.dumps(manifest))
+    scope_gate._CACHE.clear()
+
+    zap = _FakeZAP()
+    res = _zap_scope_sync.sync_protect_scope(zap)
+    assert res["status"] == "Success"
+
+    ctx = zap.contexts["framework-armed-acme"]
+    inc = [re.compile(rx) for rx in ctx["includes"]]
+    exc = [re.compile(rx) for rx in ctx["excludes"]]
+
+    assert any(p.fullmatch("https://a.b.example.com/path") for p in inc)
+    assert any(p.fullmatch("https://203.0.113.10:8443/api") for p in inc)
+    assert not any(p.fullmatch("https://evil/a.example.com/bar") for p in inc)
+    assert not any(p.fullmatch("https://evil@a.example.com/") for p in inc)
+    assert not any(p.fullmatch("https://notexample.com/") for p in inc)
+
+    assert any(p.fullmatch("https://a.b.oos.example.com/") for p in exc)
+    assert any(p.fullmatch("HTTPS://EXAMPLE.COM:443/admin/panel") for p in exc)
+
+
+def test_raw_request_gate_targets_header_only_and_conflict():
+    # Absolute-form URI takes priority over Host header; both are returned on conflict.
+    conflict = (
+        "GET http://evil.example/admin HTTP/1.1\r\n"
+        "Host: in-scope.example\r\n"
+        "\r\n"
+    )
+    targets = _zap_scope_sync.raw_request_gate_targets(conflict)
+    assert targets == [
+        "http://evil.example/admin",
+        "https://in-scope.example/admin",
+    ]
+    assert _zap_scope_sync._host_from_raw_request(conflict) == "evil.example"
+
+    # Host: appearing only in the body must never be read.
+    body_spoof = (
+        "GET http://evil.example/ HTTP/1.1\r\n"
+        "\r\n"
+        "Host: in-scope.example\r\n"
+    )
+    assert _zap_scope_sync.raw_request_gate_targets(body_spoof) == ["http://evil.example/"]
+    assert _zap_scope_sync._host_from_raw_request(body_spoof) == "evil.example"
+
+    # Origin-form request keeps path for path-scoped OOS URL checks.
+    origin = "GET /admin/panel?x=1 HTTP/1.1\nHost: example.com:8443\n\n"
+    assert _zap_scope_sync.raw_request_gate_targets(origin) == [
+        "https://example.com:8443/admin/panel?x=1"
     ]

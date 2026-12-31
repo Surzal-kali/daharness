@@ -55,6 +55,7 @@ from auxiliaries._zap_api import (
 )
 from auxiliaries._zap_scope_sync import (
     _host_from_raw_request,
+    raw_request_gate_targets,
     drift_guard,
 )
 from auxiliaries._zap_scope_sync import (
@@ -1244,9 +1245,13 @@ def zap_send_raw(raw_request: str,
         )
     # Scope gate (operator-armed from the Tool REPL; no-op in lab mode).
     from utils.scope_gate import check_scan, ScopeGateError
-    _sc_ok, _sc_reason = check_scan(_host_from_raw_request(raw_request))
-    if not _sc_ok:
-        raise ScopeGateError(f"scope gate: {_sc_reason}")
+    gate_targets = raw_request_gate_targets(raw_request)
+    if not gate_targets:
+        raise ScopeGateError("scope gate: could not determine target host from raw_request")
+    for gate_target in gate_targets:
+        _sc_ok, _sc_reason = check_scan(gate_target)
+        if not _sc_ok:
+            raise ScopeGateError(f"scope gate: {_sc_reason}")
     # Model-written requests use \n; the wire needs \r\n. Normalize.
     wire = raw_request.replace("\r\n", "\n").replace("\n", "\r\n")
     # Failures flow as ZAPAPIError -> _zap_error_guard structured dict.
