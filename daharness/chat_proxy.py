@@ -591,6 +591,7 @@ async def _stream_or_fetch_completion(
             }
             return
 
+        # BUG: [R21] Unbounded SSE line length — a single huge line without '\n' can OOM before caps run; switch to bounded chunk reading.
         async for line in resp.aiter_lines():
             trimmed = line.strip()
             if not trimmed or not trimmed.startswith("data:"):
@@ -649,6 +650,7 @@ async def _stream_or_fetch_completion(
                     fn = item.get("function")
                     if isinstance(fn, dict):
                         if isinstance(fn.get("name"), str) and fn["name"]:
+                            # BUG: [R21] Unbounded tool_calls[].function.name and item["id"] accumulation (only arguments length is capped).
                             slot["function"]["name"] += fn["name"]
                         if isinstance(fn.get("arguments"), str) and fn["arguments"]:
                             tc_args_len += len(fn["arguments"])
@@ -704,6 +706,8 @@ def _normalize_tool_calls(raw_tool_calls: Any) -> list[dict[str, Any]]:
     return normalized
 
 
+# TODO: [R27] chat_proxy.py exceeds 1000 lines and duplicates 7 meta-tool constants + ~208L schemas from api_gateway.py (MEMORY_RECALL already drifted: missing target/since_hours). Split into chat_schemas.py + chat_stream.py and extract _run_one_tool_call().
+# TODO: [R29] Wrap synchronous store.* SQLite calls inside run_chat_tool_loop in await asyncio.to_thread(...) to stop blocking the FastAPI event loop.
 async def run_chat_tool_loop(
     *,
     store: ChatSessionStore,

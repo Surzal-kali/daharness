@@ -182,6 +182,7 @@ class Collection:
             )
             self._conn.commit()
 
+    # BUG: [R2] _cache_valid is never invalidated across processes (stale vectors after re-index) and np.frombuffer(row[1]) crashes on NULL embeddings.
     def _load_cache(self) -> None:
         """Load all vectors into memory for brute-force search."""
         with self._lock:
@@ -199,6 +200,7 @@ class Collection:
             self._cache_valid = False
             self._cache.clear()
 
+    # BUG: [R3] add/upsert commit row-by-row without validating list lengths, leave partial open transactions on mid-loop failure, and treat metadatas=[] as falsy.
     def add(
         self,
         ids: list[str],
@@ -345,7 +347,7 @@ class Collection:
         with self._lock:
             self._load_cache()
 
-            # Load all rows for metadata/document filtering.
+            # TODO: [R2] Still fetches every embedding blob from SQLite on cache hits — drop _cache (fine at ~200 rows) or key invalidation on PRAGMA data_version.
             all_rows = self._conn.execute(
                 f"SELECT id, embedding, document, metadata FROM {self._table}"
             ).fetchall()
@@ -382,6 +384,7 @@ class Collection:
                     v_norm = np.linalg.norm(vec)
                     if v_norm == 0:
                         continue
+                    # BUG: [R4] No vec.shape == q.shape check — mixed embedding dimensions crash query() with ValueError during EMBED_MODEL migrations.
                     cosine = float(np.dot(q, vec) / (q_norm * v_norm))
                     distance = 1.0 - cosine
                     scored.append((distance, entry_id, doc, meta_json))
@@ -556,6 +559,7 @@ class VectorStore:
         """Return all known collections. Mirrors ChromaDB's API."""
         with self._lock:
             # Discover any tables that exist in the DB but aren't cached.
+            # BUG: [R9] Unescaped SQL LIKE wildcard `_` in 'vs_%' matches tables like 'vsXfoo'; use LIKE 'vs\_%' ESCAPE '\'.
             rows = self._conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'vs_%'"
             ).fetchall()

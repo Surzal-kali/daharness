@@ -99,6 +99,7 @@ class FindingStore:
         # permission error.  ids.db is shared with utils/sessions.py and
         # auxiliaries/framework_status.py, so fixing it here covers all three.
         self._repair_ownership_if_needed()
+        # BUG: [R33] Connection leaks if PRAGMA busy_timeout, WAL setup, or _init_table() raises; wrap in try/except BaseException: self.conn.close(); raise.
         self.conn = sqlite3.connect(db_path, timeout=10.0)
         self.conn.row_factory = sqlite3.Row
         # busy_timeout FIRST so every later statement (including the WAL
@@ -273,6 +274,7 @@ class FindingStore:
 
     # -- lifecycle (close / supersede / reopen) ----------------------------
 
+    # BUG: [R34] TOCTOU cycle race across autocommit statements, persists unvalidated superseded_by on non-supersede statuses, and accepts whitespace-only IDs.
     def update_status(
         self,
         finding_id: str,
@@ -402,6 +404,7 @@ class FindingStore:
         try:
             open_unknowns = self.unknowns(include_closed=False)
         except Exception:
+            # BUG: [R32] Silent broad catch violates AGENTS.md and drops the entire "Open questions" appendix on DB errors; narrow to sqlite3.Error and log warning with exc_info=True.
             open_unknowns = []
 
         return _render.render_findings_markdown(

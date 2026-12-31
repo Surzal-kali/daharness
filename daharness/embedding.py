@@ -42,6 +42,7 @@ def _override(key: str) -> str:
         from utils.runtime_config import get_override
         return get_override(key)
     except Exception:
+        # BUG: [R37] Silent broad except violates AGENTS.md — log at debug with exc_info=True.
         return ""
 
 

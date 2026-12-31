@@ -12,6 +12,7 @@ from __future__ import annotations
 from .models import Finding, Unknown
 
 
+# BUG: [R31] Unescaped ``` fences in evidence allow markdown breakout, unescaped '|' / newlines break tables, and evidence lacks untrusted-target provenance framing.
 def render_findings_markdown(
     findings: list[Finding],
     open_unknowns: list[Unknown],
@@ -138,6 +139,7 @@ def render_findings_markdown(
     return "\n".join(lines)
 
 
+# BUG: [R30] Unsanitized severity/asset (no is_relative_to containment check, 1-second timestamp clobbers snapshots, default umask exposes reports world-readable vs 0660).
 def report_filename(ts: str, severity: str | None, asset: str | None) -> str:
     """Build the timestamped markdown filename for a written report."""
     parts = [ts]

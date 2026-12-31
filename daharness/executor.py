@@ -140,6 +140,7 @@ class ExecutorMixin:
         # bogus keys, scalar args) flowed past every entry gate and hung inside
         # tool bodies until BRAIN_DISPATCH_TIMEOUT. A rejected call must cost
         # milliseconds, never the dispatch budget. See daharness/preflight.py.
+        # BUG: [R17] Overwrite _rej["tool_id"] = manifest.module_id here too (normalize_arguments can echo raw payload/arg names).
         _args, _rej = normalize_arguments(arguments)
         if _rej is not None:
             logger.warning(f"[PREFLIGHT_REJECT] {manifest.module_id}: {_rej.get('error')}")
@@ -169,6 +170,7 @@ class ExecutorMixin:
                 self._journal_reject(manifest.module_id, _rej, session_id)
                 return _rej
         except Exception:
+            # BUG: [R12] Fails open on any exception (corrupt/unreadable scope file bypasses disabled-tool list); fail closed or warn explicitly.
             logger.debug("[SCOPE_DISABLE] check skipped (non-fatal)", exc_info=True)
 
         # LOGGING: Record actual execution start
@@ -242,6 +244,7 @@ class ExecutorMixin:
             from utils.journal import write_dispatch
             from utils.engagement import lane_name
             executed = _EXECUTED_LANE.get("")
+            # BUG: [R19] Read/reset _EXECUTED_LANE before lazy imports so import errors cannot leak lane state; also avoid stamping brain_lane on connect_timeout/pre-connect failures.
             if executed:
                 lane = executed
                 _EXECUTED_LANE.set("")  # one-shot: never leaks to the next dispatch
@@ -480,6 +483,7 @@ class ExecutorMixin:
             # dispatch from inside a container legitimate — so fall back to
             # the local byte-identical framing above on any import failure.
             try:
+                # TODO: [R18] Broad silent fallback violates AGENTS.md — extract stdlib-only daharness/brain_wire.py shared with thebrain.py and replkit/brain_lane.py.
                 from listeners.thebrain import pack_message, read_message
             except Exception:
                 pack_message = _brain_pack_message
@@ -548,6 +552,7 @@ class ExecutorMixin:
 
             # "not found in registry" means the Brain never scanned this tool;
             # fall back in-process instead of failing.
+            # BUG: [R11] Substring match can re-execute a real Brain tool error in-process; also require `not envelope.get("error_type")` and exact prefix (or wire flag).
             if status == "error" and error_msg and "not found in registry" in error_msg:
                 logger.info(f"[BRAIN_DISPATCH] Brain does not know '{tool_id}'; falling back in-process")
                 return None, False
@@ -760,6 +765,7 @@ class ExecutorMixin:
             }
         return {"stdout": str(result), "status": "Success"}
 
+    # BUG: [R13] Emits ["--flag", "true"] (breaks store_true/store_false), allows '-'-prefixed values/unvalidated keys, omits "status": "Failed" on errors, hardcodes timeout=30, and inherits stdin.
     async def _execute_local_script(self, script_path: str, arguments: dict):
         """
         Execute a local Python script or module.

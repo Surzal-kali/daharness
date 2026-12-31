@@ -89,6 +89,7 @@ def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
         return default
 
 
+# BUG: [R22] Unchecked int() conversion crashes on non-numeric @options values ("fast", null) and accepts bool (true -> 1); extract _parse_pragma_int helper.
 def parse_cell_options(
     code: str,
     *,
@@ -259,6 +260,7 @@ class CellEventLog:
 
     async def append(self, event: dict[str, Any]) -> dict[str, Any]:
         async with self.condition:
+            # BUG: [R25] Rollover at MAX_EVENTS_PER_CELL overwrites events[-1] with id=2001 — SSE readers at idx=2000 exit without ever seeing done.
             seq = len(self.events) + 1
             record = {**event, "id": seq}
             if len(self.events) >= MAX_EVENTS_PER_CELL:
@@ -333,6 +335,7 @@ class CodemodeService:
         self._write_lock = asyncio.Lock()
         self._active: dict[str, _ActiveCell] = {}
         self._logs: OrderedDict[str, CellEventLog] = OrderedDict()
+        # TODO: [R28] Bound _stores with LRU/TTL (unbounded unique turn_keys leak RAM), measure UTF-8 bytes instead of len(v), and isolate missing (chat_id, turn_key) per cell_id.
         self._stores: dict[tuple[str, str], dict[str, str]] = {}
         self._queued = 0
 
@@ -472,6 +475,7 @@ class CodemodeService:
             kind = msg.get("kind")
             text = str(msg.get("text") or "")
             if kind == "console":
+                # BUG: [R20] cell.console is never capped or truncated (and outputs/event_log grow unbounded until cell exit); enforce running byte caps at ingestion.
                 level = str(msg.get("level") or "log")
                 cell.console.append({"level": level, "text": text})
                 await cell.event_log.append({"type": "output", "kind": "console", "level": level, "text": text})
@@ -697,6 +701,7 @@ class CodemodeService:
         if not cell.done_future.done():
             cell.done_future.set_result(result)
 
+    # BUG: [R24] Race with _handle_message("done") across await _send_supervisor emits duplicate done events; _send_supervisor errors also leave cell stuck in _active.
     async def cancel_cell(self, cell_id: str, reason: str = "Cell cancelled") -> bool:
         cell = self._active.get(cell_id)
         if cell is None:
@@ -821,6 +826,7 @@ class CodemodeService:
             return _error_envelope("SyntaxError", opt_err)
 
         cid = (cell_id or "").strip() or f"cell-{uuid4().hex[:12]}"
+        # BUG: [R23] Duplicate cell_id check runs before awaiting sem while _active insert runs after — concurrent queued duplicates hang the first caller; cancelled queued tasks leak open CellEventLogs.
         if cid in self._active:
             return {
                 "cell_id": cid,

@@ -76,6 +76,7 @@ def format_rejection(env: dict[str, Any]) -> str:
     )
 
 
+# BUG: [R17] Echoes raw payload / arg names / "" into rejection["tool_id"]; accept optional tool_id param so callers get the real module_id.
 def normalize_arguments(arguments: Any) -> tuple[dict | None, dict | None]:
     """Parse/normalize ``arguments`` and enforce size caps.
 
@@ -271,6 +272,7 @@ def _coerce_arg_value(name: str, value: Any, schema_type: str) -> Any:
         if isinstance(value, dict):
             return value
         if isinstance(value, list):
+            # BUG: [R14] len(p) crashes with TypeError on non-sized items ([1, 2]), coerces ["ab"] -> {"a": "b"}, and silently drops bad items; reuse check from lines 297-300.
             # requests' native headers shape: a list of (name, value) pairs.
             # Pairs of pairs collapse to their first element (dup headers are
             # undefined in HTTP/1.1 semantics, last-value wins in requests).
@@ -329,6 +331,7 @@ def validate_against_manifest(args: dict, manifest: Any) -> dict | None:
 
     # 1. Unknown keys.
     if properties:
+        # BUG: [R15] Case-insensitive allowance here conflicts with case-sensitive checks below (wrong-case optional args bypass validation), and `not k.startswith("_")` admits arbitrary underscore keys.
         declared = set(properties.keys())
         declared_lower = {d.lower() for d in declared}
         extra = [

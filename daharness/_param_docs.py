@@ -120,6 +120,7 @@ def annotation_to_schema_type(annotation: Any) -> str:
             for _name in dir(_typing):
                 if not _name.startswith("_"):
                     _ns[_name] = getattr(_typing, _name)
+            # BUG: [R35] eval() passes full builtins (including __import__/eval/exec/open) and silently swallows Exception without debug logging; use AST type resolution.
             annotation = eval(annotation, _ns)
         except Exception:
             return "string"
@@ -149,6 +150,7 @@ def annotation_to_schema_type(annotation: Any) -> str:
     return _TYPE_MAP.get(annotation, "string")
 
 
+# BUG: [R36] Does not resolve PEP 563 string annotations or unwrap Optional[Literal[...]] / Literal[...] | None, silently dropping enum constraints.
 def annotation_to_schema_extras(annotation: Any) -> dict[str, Any]:
     """Return extra JSON Schema constraints an annotation implies, beyond
     its top-level ``type``.

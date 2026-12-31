@@ -168,6 +168,7 @@ class OllamaEmbeddingFunction:
 
 
 # --- Tool Registry ---
+# TODO: [R10] registry.py exceeds 1000 lines — split discovery/AST minting into daharness/discovery.py and extract shared _manifest_from_row().
 class ToolRegistry(ExecutorMixin):
     # Path to the SQLite-backed vector store. Resolved from the workspace
     # root (state root on the deb, checkout on dev) so the registry DB lives
@@ -250,6 +251,7 @@ class ToolRegistry(ExecutorMixin):
             )
         return candidate
 
+    # BUG: [R1] Ignores self.embedding_model when given OllamaEmbeddingFunction (checks embed_query/embed, misses __call__) and falls back to ambient env vars; drop the ChromaDB __closure__ hack.
     async def _embed_text(self, text: str):
         """Bare HTTP fallback: the shared embed lane (daharness/embedding.py).
 
@@ -315,6 +317,7 @@ class ToolRegistry(ExecutorMixin):
                 new_kinds_json = json.dumps(list(m.accepted_handle_kinds or []))
                 new_next_json = json.dumps(list(m.next or []))
                 new_untrusted = json.dumps(bool(m.untrusted_target))
+                # BUG: [R7] Change detection omits tags_json, external_description, and internal_semantics; updates to those fields skip re-embedding.
                 unchanged = (
                     old_doc == m.internal_semantic_capability
                     and str(old_meta.get("implementation_path", "")) == m.implementation_path
@@ -382,6 +385,7 @@ class ToolRegistry(ExecutorMixin):
         # runners, not a secretary CLI contract) would otherwise be minted
         # as a second, gate-bypassing entry point beside its own decorated
         # tools.  Decorated @framework_tool members still mint normally.
+        # BUG: [R5] Scans all nodes with ast.walk instead of tree.body and ignores assigned value — `_NO_LOCAL_TOOL = False` or a local var suppresses discovery.
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign):
                 if any(isinstance(t, ast.Name) and t.id == "_NO_LOCAL_TOOL"
@@ -465,6 +469,7 @@ class ToolRegistry(ExecutorMixin):
 
         return profile
 
+    # BUG: [R6] `root` parameter is resolved to target_root and silently ignored (always walks ALLOWED_TOOL_ROOTS); honor it or remove from discover_local_tools/bootstrap_registry.
     def discover_local_tools(
         self, root: str | Path | None = None, include_tests: bool = False
     ):
@@ -673,6 +678,7 @@ class ToolRegistry(ExecutorMixin):
                         # The __module__ guard stops imported classes from being
                         # re-minted under the wrong module_id.
                         elif inspect.isclass(obj) and obj.__module__ == module_name:
+                            # BUG: [R8] Missing m_name in obj.__dict__ (or __module__) check — subclasses re-mint inherited @framework_tool methods under their own tool_id.
                             for m_name, m_obj in inspect.getmembers(obj, inspect.isfunction):
                                 if getattr(m_obj, "_is_framework_tool", False):
                                     candidates.append(
@@ -829,6 +835,7 @@ class ToolRegistry(ExecutorMixin):
         if not existing or not existing.get("ids"):
             return None
 
+        # BUG: [R7] Fallback `[{}]` turns missing doc into "{}" and skips empty-doc guard; also drops result_digest_ref (never persisted or restored).
         meta = (existing.get("metadatas") or [{}])[0]
         doc = (existing.get("documents") or [{}])[0]
 
