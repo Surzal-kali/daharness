@@ -266,3 +266,38 @@ def test_raw_request_gate_targets_header_only_and_conflict():
     assert _zap_scope_sync.raw_request_gate_targets(origin) == [
         "https://example.com:8443/admin/panel?x=1"
     ]
+
+
+def test_zap_client_sends_api_key_in_header_and_redacts_errors():
+    from auxiliaries.zap import ZAPClient
+
+    seen: list[dict[str, Any]] = []
+
+    class _Resp:
+        ok = True
+        status_code = 200
+        text = "{}"
+
+        def json(self) -> dict[str, Any]:
+            return {"ok": True}
+
+    class _Sess:
+        def get(self, url: str, params: dict[str, Any], headers: dict[str, str], timeout: float):
+            seen.append({"url": url, "params": dict(params), "headers": dict(headers)})
+            return _Resp()
+
+    client = ZAPClient.__new__(ZAPClient)
+    client.base = "http://127.0.0.1:8080"
+    client.api_key = "super-secret-zap-key"
+    client.session = _Sess()  # type: ignore[assignment]
+    client._action_session = _Sess()  # type: ignore[assignment]
+
+    assert client._get("core/view/version") == {"ok": True}
+    assert seen[0]["headers"] == {"X-ZAP-API-Key": "super-secret-zap-key"}
+    assert "apikey" not in seen[0]["params"]
+
+    redacted = client._redact_secret(
+        "Failed http://127.0.0.1:8080/JSON/core?apikey=super-secret-zap-key&x=1"
+    )
+    assert "super-secret-zap-key" not in redacted
+    assert "apikey=***" in redacted

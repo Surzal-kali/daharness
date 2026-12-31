@@ -116,11 +116,20 @@ class ZAPClient:
 
     # ---- raw transport ---------------------------------------------------
 
+    def _redact_secret(self, text: str) -> str:
+        """Strip self.api_key and apikey= query values from error strings."""
+        msg = str(text)
+        if self.api_key:
+            msg = msg.replace(self.api_key, "***")
+        return re.sub(r"([?&]apikey=)[^&\s'\"]+", r"\1***", msg, flags=re.IGNORECASE)
+
     def _get(self, view: str, expect_json: bool = True, timeout: float = 120.0, **q: Any) -> Any:
         params = dict(q)
+        headers: dict[str, str] = {}
         if self.api_key:
-            # BUG [ ]: Sending ZAP_API_KEY via query param leaks it in requests exception strings; use X-ZAP-API-Key header.
-            params["apikey"] = self.api_key
+            # Send API key in header (ZAP 2.12+) so requests exception strings
+            # never embed the secret in URL query parameters.
+            headers["X-ZAP-API-Key"] = self.api_key
         # ZAP 2.17 requires the /JSON/ URL prefix for JSON responses. Without
         # it the request returns 400 Bad Format (the daemon's old path-based
         # format detection is broken: it tries to parse the first path
@@ -132,7 +141,7 @@ class ZAPClient:
         # stack" root cause).
         is_action = "/action/" in view
         sess = self._action_session if is_action else self.session
-        r = sess.get(url, params=params, timeout=timeout)
+        r = sess.get(url, params=params, headers=headers, timeout=timeout)
         if not r.ok:
             # Extract the ZAP error body so callers see the actual reason
             # (e.g. "url_not_found: URL Not Found in the Scan Tree") instead
@@ -527,7 +536,7 @@ class ZAPClient:
             raise ZAPAPIError(
                 0, "timeout",
                 f"ZAP sendRequest timed out after {timeout}s — the target "
-                f"is likely unreachable. {e}"
+                f"is likely unreachable. {self._redact_secret(str(e))}"
             ) from e
         except requests.HTTPError as e:
             # Fallback for non-ZAP HTTP errors (proxy, network, etc.).

@@ -155,8 +155,23 @@ if _HAS_PW:
 
 # Resource types we GATE (active surface). Everything else is allowed.
 _GATED_RESOURCE_TYPES = frozenset(
-    {"document", "xhr", "fetch", "websocket"}
+    {"document", "xhr", "fetch", "websocket", "eventsource", "ping"}
 )
+_MAX_REDIRECTS = 10
+_MAX_HEADERS = 100
+_HEADER_TIMEOUT_S = 5.0
+_TOKEN_HEADER = "x-playwright-token"
+_ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_REASON_PHRASES = {
+    200: "OK",
+    400: "Bad Request",
+    401: "Unauthorized",
+    403: "Forbidden",
+    404: "Not Found",
+    413: "Payload Too Large",
+    415: "Unsupported Media Type",
+    500: "Internal Server Error",
+}
 _WS_URL_RE = re.compile(r"^wss?://", re.IGNORECASE)
 
 _CHALLENGE_MARKERS = (
@@ -170,17 +185,86 @@ _CHALLENGE_MARKERS = (
 # Scope-gated route handler
 # ---------------------------------------------------------------------------
 
-# BUG [ ]: Fail-open scope gate; also bypasses 3xx redirects, service workers, eventsource/ping, and file:// schemes.
+def _is_http_url(url: str) -> bool:
+    """Only http:// and https:// URLs with a hostname are allowed entry targets."""
+    try:
+        parsed = urlparse((url or "").strip())
+        return parsed.scheme.lower() in ("http", "https") and bool(parsed.hostname)
+    except ValueError:
+        return False
+
+
+def _token_file_path() -> str:
+    env_path = (os.getenv("PLAYWRIGHT_SIDECAR_TOKEN_FILE") or "").strip()
+    if env_path:
+        return env_path
+    try:
+        from constants import resolve_workspace_root
+        return str(resolve_workspace_root() / "run" / "playwright_sidecar.token")
+    except Exception:
+        logging.getLogger(__name__).debug("swallowed exception in _token_file_path", exc_info=True)
+        return "/tmp/playwright_sidecar.token"
+
+
+_AUTH_TOKEN: str = (os.getenv("PLAYWRIGHT_SIDECAR_TOKEN") or "").strip()
+
+
+def _init_auth_token() -> str:
+    """Return configured token or mint + persist a 0o600 per-launch token."""
+    import secrets
+
+    global _AUTH_TOKEN
+    if not _AUTH_TOKEN:
+        _AUTH_TOKEN = secrets.token_hex(32)
+    tpath = _token_file_path()
+    try:
+        parent = os.path.dirname(tpath)
+        if parent:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        fd = os.open(tpath, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, _AUTH_TOKEN.encode("ascii"))
+        finally:
+            os.close(fd)
+        os.chmod(tpath, 0o600)
+    except OSError:
+        logging.getLogger(__name__).debug("swallowed exception in _init_auth_token", exc_info=True)
+    return _AUTH_TOKEN
+
+
+def _is_allowed_host_header(host_header: str) -> bool:
+    h = (host_header or "").strip()
+    if not h:
+        return False
+    if h.startswith("[") and "]" in h:
+        name = h[1:h.index("]")].lower()
+    elif h.count(":") == 1:
+        name = h.rsplit(":", 1)[0].lower()
+    else:
+        name = h.lower()
+    return name in _ALLOWED_HOSTS
+
+
+def _token_ok(headers: dict[str, str]) -> bool:
+    import hmac
+
+    if not _AUTH_TOKEN:
+        return False
+    supplied = (headers.get(_TOKEN_HEADER) or "").strip()
+    return bool(supplied) and hmac.compare_digest(supplied, _AUTH_TOKEN)
+
+
 def _scope_ok(url: str) -> tuple[bool, str]:
-    """Live scope verdict for a browser request URL (host-based)."""
+    """Live scope verdict for a browser request URL (fail-closed)."""
+    scheme = urlparse((url or "").strip()).scheme.lower()
+    if scheme not in ("http", "https", "ws", "wss"):
+        return False, f"disallowed scheme {scheme!r}"
     try:
         from utils.scope_gate import check_scan
         return check_scan(url)
-    except Exception as e:  # noqa: BLE001 - never crash the browser on a gate hiccup
-        # Fail-closed would blank the page on a transient import/IO error;
-        # the entry-URL gate at the client is the authoritative pre-flight.
-        # Log and allow so a gate error doesn't masquerade as a dead page.
-        return True, f"gate-check-skipped ({type(e).__name__})"
+    except Exception as e:  # noqa: BLE001 - fail closed on gate errors
+        logging.getLogger(__name__).debug("swallowed exception in _scope_ok", exc_info=True)
+        return False, f"gate-check-error ({type(e).__name__})"
 
 
 def _scan_extra_headers() -> dict[str, str]:
@@ -238,10 +322,49 @@ async def _route_handler(route, request) -> None:
                 return
         # Program identification headers (e.g. X-HackerOne-Research) go on
         # gated IN-SCOPE requests only — passive subresources stay clean.
-        if _ACTIVE_SCAN_HEADERS:
+        req_headers = {**request.headers, **_ACTIVE_SCAN_HEADERS} if _ACTIVE_SCAN_HEADERS else None
+        # Check redirect hops explicitly when Playwright's route.fetch is
+        # available — context.route does not intercept 3xx Location targets.
+        if hasattr(route, "fetch"):
+            from urllib.parse import urljoin
+            cur_url = url
             try:
-                await route.continue_(
-                    headers={**request.headers, **_ACTIVE_SCAN_HEADERS})
+                for _hop in range(_MAX_REDIRECTS + 1):
+                    fetch_kwargs: dict[str, Any] = {"max_redirects": 0}
+                    if _hop == 0 and req_headers is not None:
+                        fetch_kwargs["headers"] = req_headers
+                    elif _hop > 0:
+                        fetch_kwargs["url"] = cur_url
+                        fetch_kwargs["method"] = "GET"
+                        if _ACTIVE_SCAN_HEADERS:
+                            fetch_kwargs["headers"] = dict(_ACTIVE_SCAN_HEADERS)
+                    resp = await route.fetch(**fetch_kwargs)
+                    if resp.status in (301, 302, 303, 307, 308):
+                        loc = (resp.headers.get("location") or "").strip()
+                        if not loc:
+                            await route.fulfill(response=resp)
+                            return
+                        next_url = urljoin(cur_url, loc)
+                        hop_ok, hop_reason = _scope_ok(next_url)
+                        if not hop_ok:
+                            _BLOCKED.append({
+                                "url": next_url, "type": rtype,
+                                "reason": f"redirect: {hop_reason}",
+                                "ts": time.time(),
+                            })
+                            await route.abort("blockedbyclient")
+                            return
+                        cur_url = next_url
+                        continue
+                    await route.fulfill(response=resp)
+                    return
+                await route.abort("blockedbyclient")
+                return
+            except PWError:
+                return
+        if req_headers is not None:
+            try:
+                await route.continue_(headers=req_headers)
                 return
             except PWError:
                 return
@@ -398,7 +521,10 @@ class Sidecar:
         self.browser = await self.pw.chromium.launch(
             headless=True, args=launch_args
         )
-        ctx_kwargs: dict[str, Any] = {"user_agent": _UA}
+        ctx_kwargs: dict[str, Any] = {
+            "user_agent": _UA,
+            "service_workers": "block",
+        }
         if _STORAGE_STATE and os.path.isfile(_STORAGE_STATE):
             ctx_kwargs["storage_state"] = _STORAGE_STATE
         self.context = await self.browser.new_context(**ctx_kwargs)
@@ -571,29 +697,53 @@ _sidecar: Sidecar | None = None
 
 def _json_resp(code: int, obj: Any) -> bytes:
     body = json.dumps(obj).encode()
-    return (f"HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\n"
+    reason = _REASON_PHRASES.get(code, "Error")
+    return (f"HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\n"
             f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body
 
 
-# BUG [ ]: Unauthenticated control API (no token/Host/Origin/Content-Type check) and broken Content-Length framing in _read_json.
-async def _read_json(reader: asyncio.StreamReader, max_bytes: int = 1 << 20) -> dict[str, Any]:
-    raw = await reader.read(max_bytes)
-    if not raw:
+async def _read_headers(reader: asyncio.StreamReader) -> dict[str, str]:
+    """Read HTTP headers under a timeout with a strict header count cap."""
+    headers: dict[str, str] = {}
+    for _ in range(_MAX_HEADERS):
+        h = await asyncio.wait_for(reader.readline(), timeout=_HEADER_TIMEOUT_S)
+        if h in (b"\r\n", b"\n", b""):
+            return headers
+        decoded = h.decode(errors="replace")
+        if ":" in decoded:
+            k, v = decoded.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    raise ValueError("too many headers")
+
+
+async def _read_json(
+    reader: asyncio.StreamReader,
+    headers: dict[str, str],
+    max_bytes: int = 1 << 20,
+) -> dict[str, Any]:
+    """Read exact Content-Length bytes under a timeout and decode JSON."""
+    cl_raw = (headers.get("content-length") or "").strip()
+    if not cl_raw:
         return {}
-    # split headers/body
-    if b"\r\n\r\n" in raw:
-        _, _, body = raw.partition(b"\r\n\r\n")
-    else:
-        body = raw
-    try:
-        return json.loads(body.decode() or "{}")
-    except Exception:
+    if not cl_raw.isdigit():
+        raise ValueError("invalid Content-Length")
+    content_length = int(cl_raw)
+    if content_length > max_bytes:
+        raise OverflowError("request body too large")
+    if content_length == 0:
         return {}
+    body = await asyncio.wait_for(
+        reader.readexactly(content_length), timeout=_HEADER_TIMEOUT_S
+    )
+    parsed = json.loads(body.decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError("JSON body must be an object")
+    return parsed
 
 
 async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     try:
-        line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+        line = await asyncio.wait_for(reader.readline(), timeout=_HEADER_TIMEOUT_S)
         if not line:
             return
         parts = line.decode(errors="replace").split()
@@ -602,20 +752,50 @@ async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) ->
             await writer.drain()
             return
         method, path = parts[0], parts[1]
-        # drain headers
-        while True:
-            h = await reader.readline()
-            if h in (b"\r\n", b"\n", b""):
-                break
+        try:
+            headers = await _read_headers(reader)
+        except ValueError as e:
+            writer.write(_json_resp(400, {"error": str(e)}))
+            await writer.drain()
+            return
+        # Reject DNS rebinding / cross-origin browser requests.
+        if not _is_allowed_host_header(headers.get("host", "")):
+            writer.write(_json_resp(403, {"error": "forbidden host"}))
+            await writer.drain()
+            return
+        if "origin" in headers:
+            writer.write(_json_resp(403, {"error": "cross-origin requests forbidden"}))
+            await writer.drain()
+            return
+        if path != "/health" and not _token_ok(headers):
+            writer.write(_json_resp(401, {"error": "unauthorized"}))
+            await writer.drain()
+            return
         if path == "/health":
             writer.write(_json_resp(200, {"ok": True,
                                           "browser": "chromium" if _sidecar else "down"}))
         elif path == "/fetch" and method == "POST":
-            data = await _read_json(reader)
+            ctype = (headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                writer.write(_json_resp(415, {"error": "Content-Type must be application/json"}))
+                await writer.drain()
+                return
+            try:
+                data = await _read_json(reader, headers)
+            except OverflowError as e:
+                writer.write(_json_resp(413, {"error": str(e)}))
+                await writer.drain()
+                return
+            except (ValueError, asyncio.IncompleteReadError, json.JSONDecodeError) as e:
+                writer.write(_json_resp(400, {"error": f"invalid JSON body: {e}"}))
+                await writer.drain()
+                return
             url = (data.get("url") or "").strip()
-            if not url or not _sidecar:
-                writer.write(_json_resp(400, {"error": "missing url" if not url
-                                              else "sidecar not ready"}))
+            if not url or not _is_http_url(url) or not _sidecar:
+                err = ("missing url" if not url else
+                       "only http:// and https:// URLs are allowed" if not _is_http_url(url) else
+                       "sidecar not ready")
+                writer.write(_json_resp(400, {"error": err}))
                 await writer.drain()
                 return
             try:
@@ -627,11 +807,27 @@ async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) ->
             except Exception as e:  # noqa: BLE001
                 writer.write(_json_resp(500, {"error": f"{type(e).__name__}: {e}"}))
         elif path == "/crawl/start" and method == "POST":
-            data = await _read_json(reader)
+            ctype = (headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                writer.write(_json_resp(415, {"error": "Content-Type must be application/json"}))
+                await writer.drain()
+                return
+            try:
+                data = await _read_json(reader, headers)
+            except OverflowError as e:
+                writer.write(_json_resp(413, {"error": str(e)}))
+                await writer.drain()
+                return
+            except (ValueError, asyncio.IncompleteReadError, json.JSONDecodeError) as e:
+                writer.write(_json_resp(400, {"error": f"invalid JSON body: {e}"}))
+                await writer.drain()
+                return
             url = (data.get("url") or "").strip()
-            if not url or not _sidecar:
-                writer.write(_json_resp(400, {"error": "missing url" if not url
-                                              else "sidecar not ready"}))
+            if not url or not _is_http_url(url) or not _sidecar:
+                err = ("missing url" if not url else
+                       "only http:// and https:// URLs are allowed" if not _is_http_url(url) else
+                       "sidecar not ready")
+                writer.write(_json_resp(400, {"error": err}))
                 await writer.drain()
                 return
             jid = await _sidecar.crawl_start(
@@ -675,12 +871,16 @@ async def main() -> None:
     if not _HAS_PW:
         print("playwright not installed; sidecar cannot start", flush=True)
         return
+    _init_auth_token()
     _sidecar = Sidecar()
     await _sidecar.start()
-    server = await asyncio.start_server(_handle, _HOST, _PORT)
-    print(f"[+] playwright sidecar on http://{_HOST}:{_PORT}", flush=True)
-    async with server:
-        await server.serve_forever()
+    try:
+        server = await asyncio.start_server(_handle, _HOST, _PORT)
+        print(f"[+] playwright sidecar on http://{_HOST}:{_PORT}", flush=True)
+        async with server:
+            await server.serve_forever()
+    finally:
+        await _sidecar.stop()
 
 
 def run() -> None:

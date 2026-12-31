@@ -55,9 +55,33 @@ class SidecarError(Exception):
     """Raised when the sidecar is unreachable / returns an error envelope."""
 
 
+def _auth_headers() -> dict[str, str]:
+    import os
+
+    token = (os.getenv("PLAYWRIGHT_SIDECAR_TOKEN") or "").strip()
+    if not token:
+        tpath = (os.getenv("PLAYWRIGHT_SIDECAR_TOKEN_FILE") or "").strip()
+        if not tpath:
+            try:
+                from constants import resolve_workspace_root
+                tpath = str(resolve_workspace_root() / "run" / "playwright_sidecar.token")
+            except Exception:
+                import logging
+                logging.getLogger(__name__).debug("swallowed exception in _auth_headers", exc_info=True)
+                tpath = "/tmp/playwright_sidecar.token"
+        try:
+            with open(tpath, encoding="ascii") as fh:
+                token = fh.read().strip()
+        except OSError:
+            token = ""
+    return {"X-Playwright-Token": token} if token else {}
+
+
 def _post(path: str, payload: dict[str, Any]) -> dict[str, Any]:
     try:
-        r = requests.post(f"{_BASE}{path}", json=payload, timeout=_TIMEOUT)
+        r = requests.post(
+            f"{_BASE}{path}", json=payload, headers=_auth_headers(), timeout=_TIMEOUT
+        )
     except requests.exceptions.ConnectionError as e:
         raise SidecarError(
             "playwright sidecar not reachable — start it (bootstrap with "
@@ -77,7 +101,7 @@ def _post(path: str, payload: dict[str, Any]) -> dict[str, Any]:
 
 def _get(path: str) -> dict[str, Any]:
     try:
-        r = requests.get(f"{_BASE}{path}", timeout=_TIMEOUT)
+        r = requests.get(f"{_BASE}{path}", headers=_auth_headers(), timeout=_TIMEOUT)
     except requests.exceptions.ConnectionError as e:
         raise SidecarError(
             "playwright sidecar not reachable — start it (bootstrap with "
