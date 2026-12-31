@@ -170,6 +170,7 @@ _CHALLENGE_MARKERS = (
 # Scope-gated route handler
 # ---------------------------------------------------------------------------
 
+# BUG [ ]: Fail-open scope gate; also bypasses 3xx redirects, service workers, eventsource/ping, and file:// schemes.
 def _scope_ok(url: str) -> tuple[bool, str]:
     """Live scope verdict for a browser request URL (host-based)."""
     try:
@@ -574,6 +575,7 @@ def _json_resp(code: int, obj: Any) -> bytes:
             f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body
 
 
+# BUG [ ]: Unauthenticated control API (no token/Host/Origin/Content-Type check) and broken Content-Length framing in _read_json.
 async def _read_json(reader: asyncio.StreamReader, max_bytes: int = 1 << 20) -> dict[str, Any]:
     raw = await reader.read(max_bytes)
     if not raw:

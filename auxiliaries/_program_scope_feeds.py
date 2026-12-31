@@ -142,6 +142,7 @@ def _build_manifest(handle: str) -> tuple[dict[str, Any], str | None]:
             out_of_scope_assets.append(entry)
 
     # scope exclusions (excluded report *categories*)
+    # BUG [ ]: Discards fetch errors and caches empty exclusions/weaknesses on transient 429/500 (false reportable=True).
     _, exclusions, _ = _fetch_all_pages(f"/hackers/programs/{handle}/scope_exclusions")
     excluded_categories = [
         {
@@ -436,6 +437,7 @@ def _inti_map_domain(d: dict[str, Any]) -> dict[str, Any]:
 
     # IP range without a CIDR mask → treat as /32 (single host)
     if atype == "CIDR" and "/" not in endpoint:
+        # BUG [ ]: Appends /32 to bare IPv6 literals instead of /128 (use ipaddress.ip_address(endpoint).max_prefixlen).
         endpoint = f"{endpoint}/32"
 
     tier_lc = tier.lower()

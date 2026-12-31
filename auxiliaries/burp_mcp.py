@@ -145,6 +145,7 @@ class BurpMCPClient:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread: threading.Thread | None = None
         self._connected = False
+        # HACK [ ]: Dead lock — guard _ensure_loop() with this lock and run SSE session lifetime in one owner task (fixes cross-task anyio cancel-scope teardown).
         self._connect_lock = threading.Lock()  # guards get_instance-style reentry
         # Async connect serialization, created lazily on the background loop
         # (asyncio.Lock binds to the running loop on first use). Without this,
@@ -523,6 +524,7 @@ class BurpMCPClient:
         Returns a structured result dict so the ``burp_reconnect`` wrapper
         can surface it directly.
         """
+        # BUG [ ]: Bare TimeoutError from _submit() bypasses _burp_error_guard and reconnect(); also races _ensure_connected().
         try:
             self._submit(self._disconnect(), timeout=BURP_MCP_CONNECT_TIMEOUT + 5)
         except Exception:

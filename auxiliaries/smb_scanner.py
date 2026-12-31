@@ -4,6 +4,7 @@ from impacket.smbconnection import SMBConnection
 from constants import framework_tool, brain_socket_path
 from listeners.thebrain import pack_message
 
+# BUG [ ]: Prototype registered as live tool — report_to_brain targets empty EVENT_HANDLERS, run_smb_recon returns None & splits str targets char-by-char, leaks SMBConnection.
 class SMBScanner:
     def __init__(self, brain_socket=None):
         self.brain_socket = brain_socket or str(brain_socket_path())

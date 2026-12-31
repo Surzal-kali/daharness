@@ -904,6 +904,7 @@ def run_r2(
         os.close(tmp_fd)
         shutil.copy2(target, tmp_path)
         # Read-only on the copy too — belt and braces.
+        # BUG [ ]: World-readable temp binary copy in /tmp; restrict to 0o400 (owner read-only).
         os.chmod(tmp_path, 0o444)
 
         argv = [

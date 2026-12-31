@@ -281,6 +281,7 @@ def _host_from_raw_request(raw_request: str) -> str | None:
     return urlparse(targets[0]).hostname
 
 
+# BUG [ ]: Compares only armed-state mtime (misses manifest edits) and writes sidecar non-atomically without restricted mode.
 def drift_guard(zap: ZAPClient) -> dict[str, Any] | None:
     """Detect armed-scope drift and auto-repair the ZAP mirror.
 

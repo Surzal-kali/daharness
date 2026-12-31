@@ -125,6 +125,7 @@ def _parse_rows(rows: list[list[str]]) -> dict[str, Any]:
         "interesting_files": buckets["interesting_files"][:250],
         "param_urls": buckets["param_urls"][:250],
         "admin_ish": buckets["admin_ish"][:250],
+        # BUG [ ]: Slices to _DISPLAY_CAP before returning, so archived caps at 500 and truncated_display is always False.
         "all": buckets["all"][:_DISPLAY_CAP],
         "oldest": ordered[0] if ordered else None,
         "newest": ordered[-1] if ordered else None,

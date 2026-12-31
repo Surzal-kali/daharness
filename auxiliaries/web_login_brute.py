@@ -184,6 +184,7 @@ def web_login_probe(url: str, timeout: float = 8.0, insecure: bool = False,
         # redirect-locked (3xx = success oracle); this GET is discovery only.
         r = s.get(url, headers=_host_headers(host_header),
                   timeout=float(timeout), verify=not insecure,
+                  # BUG [ ]: Direct Session.get/post bypasses per-hop redirect and form-action scope-gate checks (use gated_get + _gate(post_url)).
                   allow_redirects=True)
         form = _extract_form(r.text)
         redirected = r.url != url
@@ -214,7 +215,8 @@ def web_login_brute(url: str, username: str,
                     wordlist: str = "", max_attempts: int = 500,
                     rate: float = 10.0, timeout: float = 8.0,
                     insecure: bool = False, success_marker: str = "",
-                    fail_marker: str = "",
+                    # BUG [ ]: fail_marker is accepted but never checked; any 3xx (even /login?err=1) triggers a false HIT; Origin ignores host_header.
+    fail_marker: str = "",
                     success_statuses: str = "301,302,303,307,308",
                     host_header: str = ""):
     """POST-brute a login form for one username.
@@ -259,6 +261,7 @@ def web_login_brute(url: str, username: str,
         # (3xx = success oracle); this GET is discovery only.
         r = s.get(url, headers=_host_headers(host_header),
                   timeout=float(timeout), verify=not insecure,
+                  # BUG [ ]: Direct Session.get/post bypasses per-hop redirect and form-action scope-gate checks (use gated_get + _gate(post_url)).
                   allow_redirects=True)
         form = _extract_form(r.text)
         if not form["hidden"] and not form["action"] and "<form" not in r.text.lower():
@@ -324,6 +327,7 @@ def web_login_brute(url: str, username: str,
                     )
         elapsed = time.monotonic() - started
         csrf_note = ""
+        # BUG [ ]: UnboundLocalError on `body` when the wordlist is empty/blank-only (initialize body = "" before loop).
         if "csrf" in body.lower() and fired > 1:
             csrf_note = (" NOTE: 'csrf' appears in failure bodies — if the app "
                          "rotates the token per request, v2 needs a form "
@@ -364,6 +368,7 @@ def web_login_test(url: str, username: str, password: str,
         s = requests.Session()
         r = s.get(url, headers=_host_headers(host_header),
                   timeout=float(timeout), verify=not insecure,
+                  # BUG [ ]: Direct Session.get/post bypasses per-hop redirect and form-action scope-gate checks (use gated_get + _gate(post_url)).
                   allow_redirects=True)
         form = _extract_form(r.text)
         if not form["hidden"]:

@@ -60,6 +60,7 @@ _GREP_MATCHES_CEILING: int = int(os.getenv("JADX_GREP_MATCHES_CEILING", "2000"))
 _GREP_FILES_CEILING: int = int(os.getenv("JADX_GREP_FILES_CEILING", "50000"))
 _TREE_LIST_CAP: int = int(os.getenv("JADX_TREE_LIST_CAP", "500"))
 _THREADS_MIN, _THREADS_MAX = 1, 16
+# BUG [ ]: Allows leading '-', enabling jadx option injection after --single-class (require ^[A-Za-z_$]).
 _CLASS_RE: re.Pattern = re.compile(r"^[A-Za-z0-9_.$-]{1,256}$")
 _GLOB_RE: re.Pattern = re.compile(r"^[A-Za-z0-9_*?.\-/]{1,256}$")
 

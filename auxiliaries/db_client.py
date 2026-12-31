@@ -161,6 +161,7 @@ class _MysqlConn:
 
     def query(self, sql: str) -> tuple[list[dict[str, Any]], str | None]:
         try:
+            # BUG [ ]: Cursor is never closed (use `with self._conn.cursor() as cur:`); Pg/MSSQL also fetch unbounded rows.
             cur = self._conn.cursor()
             cur.execute(sql)
             rows = [dict(r) for r in cur.fetchmany(self._fetch_cap)]
@@ -197,6 +198,7 @@ class _PgConn:
             logging.getLogger(__name__).debug("swallowed exception in close", exc_info=True)
 
 
+# BUG [ ]: Socket leaks when ms.connect() succeeds and ms.login() raises (call ms.disconnect() in except/finally).
 def _open_mssql(host, port, username, password, database, domain, hashes, timeout):
     """impacket.tds path - works with the impacket already in the venv."""
     ms = MSSQL(host, port=int(port))
@@ -688,6 +690,7 @@ def db_schema_farm(
 
         databases: list[dict[str, Any]] = []
         tables_seen = 0
+        # BUG [ ]: Never reset per DB and doesn't stop querying subsequent DBs once caps are hit.
         tables_truncated = False
         columns_seen = 0
         columns_truncated = False

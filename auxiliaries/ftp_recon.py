@@ -204,6 +204,7 @@ def ftp_get(host: str, username: str, password: str, remote: str, local: str,
         guard = _transfer_guard(int(size) if size is not None else -1)
         if guard:
             return f"ftp_get refused: {guard}"
+        # BUG [ ]: Unclosed file handle, unclosed FTP connection on error/refusal, and SIZE-less servers bypass _transfer_guard (no streaming cap).
         f.retrbinary(f"RETR {remote}", open(local, "wb").write,
                      blocksize=8192)
         try:

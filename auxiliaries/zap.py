@@ -119,6 +119,7 @@ class ZAPClient:
     def _get(self, view: str, expect_json: bool = True, timeout: float = 120.0, **q: Any) -> Any:
         params = dict(q)
         if self.api_key:
+            # BUG [ ]: Sending ZAP_API_KEY via query param leaks it in requests exception strings; use X-ZAP-API-Key header.
             params["apikey"] = self.api_key
         # ZAP 2.17 requires the /JSON/ URL prefix for JSON responses. Without
         # it the request returns 400 Bad Format (the daemon's old path-based
@@ -281,6 +282,7 @@ class ZAPClient:
 
         return cleared
 
+    # BUG [ ]: Early return when cfg is None runs before clear_ri_rules(), leaking prior program RoE headers/rate limits.
     def configure_scan_config(self, target: str,
                               scope_handle: str,
                               scope_platform: str) -> dict[str, Any] | None:
@@ -578,6 +580,7 @@ class ZAPClient:
         parts[1] = f"https://{host}{parts[1]}"
         return " ".join(parts) + "\n" + rest
 
+    # BUG [ ]: max_depth != 5 skips setOptionMaxDepth, leaving lowered depth sticky globally on ZAP.
     def spider(self, url: str, max_depth: int = 5, recurse: bool = True) -> str:
         """Start the traditional crawler; returns the scan id (e.g. ``"0"``).
 
@@ -763,6 +766,7 @@ class ZAPClient:
         # actually corresponds to ``url`` before grepping it, or we'd silently
         # grep a different page and the model would never know.
         target = _canonical(url)
+        # BUG [ ]: Substring check matches /application and /app?x=1 for target /app; use == with Host header fallback.
         exact = [m for m in msgs if target in _canonical_from_envelope(m)]
         if not exact:
             return {
@@ -1253,6 +1257,7 @@ def zap_send_raw(raw_request: str,
         if not _sc_ok:
             raise ScopeGateError(f"scope gate: {_sc_reason}")
     # Model-written requests use \n; the wire needs \r\n. Normalize.
+    # BUG [ ]: Normalizes \n -> \r\n inside the HTTP body, corrupting Content-Length and LF-sensitive payloads.
     wire = raw_request.replace("\r\n", "\n").replace("\n", "\r\n")
     # Failures flow as ZAPAPIError -> _zap_error_guard structured dict.
     # Scheme-forced https probes of non-TLS origins are auto-retried once

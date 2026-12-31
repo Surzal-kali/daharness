@@ -778,6 +778,7 @@ def _run_jadx_digest(result: dict[str, Any]) -> dict[str, Any]:
         if matches:
             match_lines = "\n  ".join(
                 f"{m.get('file', '?')}:{m.get('line', '?')}: "
+                # BUG [ ]: _verb_grep emits key "text", not "match" — drops 100% of grep match previews.
                 f"{str(m.get('match', ''))[:80]}"
                 for m in matches[:10]
             )
@@ -806,6 +807,7 @@ def _run_jadx_digest(result: dict[str, Any]) -> dict[str, Any]:
             if next_offset:
                 parts.append(f"next_offset={next_offset}")
         # Include a small sample of paths.
+        # BUG [ ]: _verb_tree emits "files" (or "dirs"+"total_dirs"), not "listing"/"total_files"; also double-counts subtree totals in O(D^2).
         listing = result.get("listing", [])
         if listing:
             sample = "\n  ".join(str(p) for p in listing[:8])

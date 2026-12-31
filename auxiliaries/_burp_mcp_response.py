@@ -46,6 +46,7 @@ from typing import Any
 # is the codebase's first bs4 usage.  We import it lazily so the module
 # loads even if bs4 is somehow absent (degrading to a regex strip).
 
+# BUG [ ]: Non-greedy (.*?) truncates HTTP bodies containing literal ", messageAnnotations=".
 _BURP_RESPONSE_RE = re.compile(
     r"HttpRequestResponse\{httpRequest=(.*?),\s*httpResponse=(.*?),\s*messageAnnotations=",
     re.DOTALL,
@@ -172,6 +173,7 @@ def _parse_burp_response(raw: str) -> dict[str, Any]:
             k, v = ln.split(":", 1)
             k = k.strip()
             v = v.strip()
+            # BUG [ ]: Overwrites duplicate headers (e.g. multiple Set-Cookie headers collapse to the last one).
             response_headers[k] = v
             if k.lower() == "content-type":
                 content_type = v

@@ -44,6 +44,7 @@ import requests
 
 from constants import framework_tool
 
+# BUG [ ]: Hardcodes 127.0.0.1:8484 instead of reading PLAYWRIGHT_SIDECAR_HOST/PORT; job_id is also unquoted in query strings.
 _HOST = "127.0.0.1"
 _PORT = 8484
 _BASE = f"http://{_HOST}:{_PORT}"

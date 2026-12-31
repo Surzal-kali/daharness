@@ -598,6 +598,7 @@ def run_masscan(
                         f"requested rate {rate} clamped to MASSCAN_MAX_RATE={cap}"
                     )
                     rate = cap
+            # BUG [ ]: Malformed MASSCAN_MAX_RATE silently drops the rate cap (fail closed or clamp to safe default + warn).
             except ValueError:
                 pass
 
@@ -669,6 +670,7 @@ def run_masscan(
 
     # fixed, non-user-facing output + wait go LAST (belt + suspenders)
     wait = os.getenv("MASSCAN_WAIT", "10")
+    # BUG [ ]: Predictable /tmp JSON path isn't created with mkstemp/0o600 or cleaned up; fallback verdict parser searches log_text for -oJ which job_store never logs.
     out_path = os.path.join(
         os.getenv("BG_JOB_LOG_DIR", "/tmp"),
         f"masscan_out_{uuid.uuid4().hex[:8]}.json",

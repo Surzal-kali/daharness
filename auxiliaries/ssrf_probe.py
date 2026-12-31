@@ -129,6 +129,7 @@ _SCHEME_PAYLOADS: tuple[str, ...] = (
 _METADATA_PATTERNS: tuple[tuple[str, str], ...] = (
     ("aws_ami_id", r"\bami-[0-9a-f]{8,}\b"),
     ("aws_instance_id", r"\bi-[0-9a-f]{8,}\b"),
+    # BUG [ ]: Bare "Token" / "compute" regexes match normal pages without baseline diffing (false CRITICAL/HIGH alerts).
     ("aws_security_credentials", r"SecurityCredentials|AccessKeyId|SecretAccessKey|Token"),
     ("aws_account_id", r"\b\d{12}\b.*(?:aws|account|arn)"),
     ("gcp_project_id", r'"projectId"\s*:\s*"[a-z0-9-]+"'),
@@ -160,6 +161,7 @@ def _inject(url: str, payload: str, param: str | None, method: str,
     data = None
     json_body = None
     if _FUZZ in url:
+        # BUG [ ]: Unencoded FUZZ replacement breaks query params (esp. redirect_to URLs); string POST bodies lack default Content-Type.
         url = url.replace(_FUZZ, payload)
     elif param:
         parts = urlsplit(url)

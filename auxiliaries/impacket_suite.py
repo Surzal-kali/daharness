@@ -243,6 +243,7 @@ def smb_enum_shares(target, username="", password="", domain=""):
 
 
 @framework_tool("Read a file from an SMB share on a target (works against Samba and Windows).")
+# BUG [ ]: SMB handles/connections leak on error; max_bytes isn't clamped (negative skips loop, huge OOMs) and readFile over-reads by up to 8191 bytes.
 def smb_read_file(target, share, path, username="", password="", domain="", max_bytes=65536):
     """Read a single file from an SMB share.
 
@@ -570,6 +571,7 @@ def kerberoast(
     # lines so the secretary can pick up the hashes cleanly for cracking.
     lines = raw.splitlines() if raw else []
     hashes = [ln for ln in lines if ln.startswith("$krb5tgs$")]
+    # BUG [ ]: Keeps error/banner lines as spn_lines, returning status="Success" even on complete failure.
     spn_lines = [
         ln for ln in lines
         if ln.strip() and not ln.startswith("$") and not ln.startswith("[")

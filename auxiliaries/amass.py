@@ -566,6 +566,7 @@ def amass_status(job_id):
     poll = poll_job(job_id, tool_name="amass")
     status = poll.get("status", "unknown")
 
+    # BUG [ ]: job_store returns status="failed" on timeout/non-zero exit; gating on != "done" skips home-DB/CT retrieval.
     if status != "done":
         # Still running — return the poll result as-is.
         return poll
@@ -625,6 +626,7 @@ def amass_status(job_id):
 
     in_patterns, out_patterns = scope
     in_scope = [s for s in names if _in_scope(s, in_patterns, out_patterns)]
+    # TODO [ ]: Convert in_scope to a set to avoid O(N*M) list membership scans on large domains.
     out_of_scope = [s for s in names if s not in in_scope]
     return {
         "job_id": job_id,
@@ -941,6 +943,7 @@ def subdomain_enum_status(job_id):
     poll = poll_job(job_id, tool_name="amass")
     status = poll.get("status", "unknown")
 
+    # BUG [ ]: job_store returns status="failed" on timeout/non-zero exit; gating on != "done" skips home-DB/CT retrieval.
     if status != "done":
         # Still running — return the poll result as-is.
         return poll
@@ -991,6 +994,7 @@ def subdomain_enum_status(job_id):
     else:
         in_patterns, out_patterns = scope
         in_scope = [s for s in names if _in_scope(s, in_patterns, out_patterns)]
+        # TODO [ ]: Convert in_scope to a set to avoid O(N*M) list membership scans on large domains.
         out_of_scope = [s for s in names if s not in in_scope]
         scope_warning = None
 
@@ -1032,6 +1036,7 @@ def subdomain_enum_status(job_id):
         "elapsed": poll.get("elapsed"),
         "timed_out": poll.get("timed_out", False),
     }
+    # BUG [ ]: Unreachable dead code referencing undefined `result` — silently drops scope_warning from subdomain_enum_status.
     if scope_warning:
         result["warning"] = scope_warning
     return result

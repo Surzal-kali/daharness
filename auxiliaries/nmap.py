@@ -306,6 +306,7 @@ def _parse_nmap_verdict(log_text: str) -> dict[str, Any]:
     m = re.search(r"Host is (up|down)", log_text, re.IGNORECASE)
     if m:
         host_state = m.group(1).lower()
+    # BUG [ ]: Unassigned re.search() leaves `m` as None, so host_state is always None on this branch.
     elif re.search(r"Nmap scan report for .+ is (up|down)", log_text, re.IGNORECASE):
         host_state = m.group(1).lower() if m else None
 
@@ -318,6 +319,7 @@ def _parse_nmap_verdict(log_text: str) -> dict[str, Any]:
         )
         if pm:
             port, state, service = pm.groups()
+            # BUG [ ]: Appends closed/filtered ports to open_ports and misses open|filtered (regex uses \w+).
             open_ports.append(f"{port}/{state}/{service}")
 
     return {

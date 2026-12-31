@@ -350,6 +350,7 @@ def _check_r2() -> dict[str, Any]:
     return {**r2, "available": available, "reason": reason}
 
 
+# HACK [ ]: Calls _check_path("jadx") instead of reusing auxiliaries.jadx.resolve_jadx_bin() / _java_available().
 def _check_jadx() -> dict[str, Any]:
     """jadx + Java runtime + apk drop folder."""
     jadx = _check_path("jadx")
@@ -411,6 +412,7 @@ _CAP_NAMES = {
 }
 
 
+# BUG [ ]: Ignores words[3] (permitted_hi, caps 32-40) and skips blob length validation against revision sizes.
 def _parse_cap_xattr(blob: bytes) -> dict[str, Any]:
     """Decode a security.capability blob into exec-time-relevant facts.
 
@@ -857,6 +859,7 @@ def _check_registry() -> dict[str, Any]:
     return rec
 
 
+# HACK [ ]: Duplicates utils/engagement.py:_host_candidates(); also close open()/sqlite3 connections in context managers in this file.
 def _pg_host_candidates() -> list[str]:
     """Postgres endpoints to probe, ordered — mirrors utils.engagement's
     _host_candidates so the doctor and the engagement lane resolve the

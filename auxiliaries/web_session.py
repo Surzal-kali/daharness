@@ -111,6 +111,7 @@ def _normalize_header_pairs(value: Any) -> dict[str, str]:
         # raw-request header-block form the model copies out of a Burp unit.
         if ":" in v:
             out: dict[str, str] = {}
+            # BUG [ ]: Splits on ',' and ';', corrupting Cookie/Accept/User-Agent header values.
             for ln in re.split(r"[\n;,]+", v):
                 if ":" in ln:
                     k, _, val = ln.partition(":")
@@ -180,6 +181,7 @@ def _csrf_inject(
         headers.setdefault("X-CSRFToken", csrf["header_value"])
         headers.setdefault("X-CSRF-TOKEN", csrf["header_value"])
         injected["header"] = csrf["header_value"]
+    # BUG [ ]: Treats json_data={} as falsy; also sends duplicate CSRF headers and stores post-redirect tokens under initial host.
     if csrf.get("form_name") and csrf.get("form_value") and not json_data:
         name, value = csrf["form_name"], csrf["form_value"]
         if isinstance(data, dict):

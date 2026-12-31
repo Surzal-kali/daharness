@@ -262,6 +262,7 @@ def probe_web(
             "batch the run.",
         }
 
+    # BUG [ ]: Upfront check_scan(targets) treats space-separated URLs as one spec; validate each parsed entry individually.
     _sc_ok, _sc_reason = check_scan(targets)
     if not _sc_ok:
         raise ScopeGateError(f"scope gate: {_sc_reason}")
@@ -280,6 +281,7 @@ def probe_web(
     results: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     skipped_deadline = 0
+    # BUG [ ]: On wall_cap TimeoutError, context manager calls pool.shutdown(wait=True), stalling past wall_cap.
     with ThreadPoolExecutor(max_workers=max(1, min(threads, 96))) as pool:
         futs = {pool.submit(_fetch_one, u, timeout, insecure): u for u in jobs}
         try:

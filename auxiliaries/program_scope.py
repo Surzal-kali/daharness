@@ -250,6 +250,7 @@ def search_programs(query: str = "", platform: str = "all", limit: int = 10,
     "(from cache or live) if not already loaded.",
     next_hints=["run_nmap", "run_ffuf", "run_masscan", "zap_open_url"],
 )
+# BUG [ ]: Does not normalize platform case ("H1"/"Intigriti"), missing cache files and bypassing unsupported-platform guards.
 def check_scope(target: str, handle: str, platform: str = "h1") -> dict[str, Any]:
     """Test ``target`` against the loaded scope manifest for ``handle``.
 
@@ -332,6 +333,7 @@ def check_scope(target: str, handle: str, platform: str = "h1") -> dict[str, Any
     "exclusions/weaknesses; judge from prose).",
     next_hints=["report_finding", "program_hacktivity"],
 )
+# BUG [ ]: Does not normalize platform case and matches empty category_or_cwe against the first exclusion.
 def check_reportable(category_or_cwe: str, handle: str,
                      platform: str = "h1") -> dict[str, Any]:
     """Test a finding category/CWE against the program's exclusion + weakness rules.
