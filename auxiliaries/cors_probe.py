@@ -80,13 +80,14 @@ def _cors_verdict(acao: str | None, acac: str | None, origin_sent: str) -> tuple
 
 def _fetch(
     url: str, headers: dict[str, str], insecure: bool, timeout: float = 10.0
-) -> tuple[int, dict[str, str]]:
-    """Streaming GET via utils.gated_http — reads only status + headers.
+) -> tuple[int, str, dict[str, str]]:
+    """Streaming GET via utils.gated_http — reads only status, final URL, + headers.
 
     In-scope redirects are followed hop-by-hop with per-hop gate validation;
     a hop to an out-of-scope host raises ScopeGateError (hard fail for these
     single-URL tools).
     """
+    from requests.structures import CaseInsensitiveDict
     from utils.gated_http import gated_get_stream
 
     with gated_get_stream(
@@ -95,7 +96,7 @@ def _fetch(
         verify=not insecure,
         timeout=(5.0, max(1.0, float(timeout))),
     ) as (r, _hops):
-        return r.status_code, dict(r.headers)
+        return r.status_code, str(r.url), CaseInsensitiveDict(r.headers)
 
 
 @framework_tool(
@@ -132,7 +133,7 @@ def check_cors(
     probes: list[dict[str, Any]] = []
     for label, origin in (("evil-origin", _EVIL_ORIGIN), ("null-origin", "null")):
         try:
-            status_code, resp_headers = _fetch(url, {"Origin": origin}, insecure, timeout)
+            status_code, _final_url, resp_headers = _fetch(url, {"Origin": origin}, insecure, timeout)
         except requests.exceptions.SSLError:
             return {
                 "status": "Failed",
@@ -225,7 +226,7 @@ def check_security_headers(
 
     started = time.time()
     try:
-        r = _fetch(url, {}, insecure, timeout)
+        status_code, final_url, resp_headers = _fetch(url, {}, insecure, timeout)
     except requests.exceptions.SSLError:
         return {"status": "Failed", "error": "TLS verification failed — retry with insecure=True", "url": url}
     except requests.exceptions.RequestException as e:
@@ -234,7 +235,7 @@ def check_security_headers(
     present: dict[str, str] = {}
     missing: list[dict[str, str]] = []
     for header, why in _SECURITY_HEADERS:
-        value = r.headers.get(header)
+        value = resp_headers.get(header)
         if value is not None:
             present[header] = value[:200]
         else:
@@ -247,8 +248,8 @@ def check_security_headers(
     return {
         "status": "Success",
         "url": url,
-        "status_code": r.status_code,
-        "final_url": str(r.url),
+        "status_code": status_code,
+        "final_url": final_url,
         "present": present,
         "missing": missing,
         "missing_count": len(missing),

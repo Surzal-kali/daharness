@@ -330,13 +330,14 @@ def _check_r2() -> dict[str, Any]:
     if not r2["available"]:
         r2["remediation"] = "install radare2 (apt install radare2 / r2pm setup)"
         return r2
+    BINARY_TARGETS_ROOT: str | None = None
     try:
         from auxiliaries.radare2 import _r2ghidra_available, BINARY_TARGETS_ROOT
         plugin_ok = _r2ghidra_available()
     except Exception as exc:
         plugin_ok = False
         r2["extra"] = {"plugin_probe_error": str(exc)}
-    drop_ok = os.path.isdir(BINARY_TARGETS_ROOT)
+    drop_ok = bool(BINARY_TARGETS_ROOT) and os.path.isdir(BINARY_TARGETS_ROOT)
     available = plugin_ok and drop_ok
     if available:
         reason = f"r2 on PATH; r2ghidra plugin loadable; drop dir {BINARY_TARGETS_ROOT}"

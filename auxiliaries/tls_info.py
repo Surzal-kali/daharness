@@ -167,12 +167,12 @@ def tls_info(
     except OSError:
         ip = None
     try:
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         if insecure:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
         else:
-            ctx.verify_mode = ssl.CERT_REQUIRED
+            ctx = ssl.create_default_context()
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         with socket.create_connection(
             (target, int(port)), timeout=_HANDSHAKE_TIMEOUT

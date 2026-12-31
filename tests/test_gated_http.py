@@ -249,3 +249,31 @@ def test_cors_probe_never_reads_body(monkeypatch):
     assert fake_session.closed is True
     assert out["probes"][0]["acao"] == "https://evil.example.com"
     assert out["probes"][0]["acac"] == "true"
+
+
+def test_cors_probe_check_security_headers_case_insensitive(monkeypatch):
+    r = _FakeResponse(
+        "https://target.test/final",
+        status_code=200,
+        headers={
+            "content-security-policy": "default-src 'self'; frame-ancestors 'none'",
+            "strict-transport-security": "max-age=31536000",
+        },
+        chunks=[b"huge-body"],
+    )
+    fake_session = _FakeSession({"http://target.test/api": r})
+    monkeypatch.setattr("utils.scope_gate.check_scan", _allow_all)
+    monkeypatch.setattr(gated_http, "check_scan", _allow_all)
+    monkeypatch.setattr(gated_http.requests, "Session", lambda: fake_session)
+
+    out = cors_probe.check_security_headers("http://target.test/api")
+    assert out["status"] == "Success"
+    assert out["status_code"] == 200
+    assert out["final_url"] == "https://target.test/final"
+    assert "Content-Security-Policy" in out["present"]
+    assert "Strict-Transport-Security" in out["present"]
+    # frame-ancestors in CSP satisfies clickjacking check -> X-Frame-Options suppressed.
+    assert all(m["header"] != "X-Frame-Options" for m in out["missing"])
+    assert r.iter_calls == 0
+    assert r.closed is True
+    assert fake_session.closed is True

@@ -402,13 +402,14 @@ def scan_ssrf(
             _add("blind", url, pid=pid)
             blind_payloads.append((pid, url))
         if redirect_to:
-            rid = f"{collab_id}r"
-            r_url = (f"{collab_public_base}/r/{rid}?to={urlencode({'to': redirect_to})}"
+            # Use the minted collab_id (redirect_decision checks exact
+            # membership in active_ids) and a single-encoded query string.
+            r_url = (f"{collab_public_base}/r/{collab_id}?{urlencode({'to': redirect_to})}"
                      if collab_public_base else
-                     f"http://{rid}.{collab_domain}/r/{rid}"
-                     f"?to={urlencode({'to': redirect_to})}")
-            _add("redirect_oob", r_url, pid=rid)
-            blind_payloads.append((rid, r_url))
+                     f"http://{collab_id}.{collab_domain}/r/{collab_id}"
+                     f"?{urlencode({'to': redirect_to})}")
+            _add("redirect_oob", r_url, pid=collab_id)
+            blind_payloads.append((collab_id, r_url))
     collab_unavailable = collab is None
 
     for v in _LOCALHOST_PAYLOADS:

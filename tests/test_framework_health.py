@@ -76,3 +76,28 @@ def test_embed_endpoint_note_lives_in_the_probe(monkeypatch):
     note = _embed_env_note()
     assert "EMBED_URL set" in note
     assert "10.40.0.9" in note
+
+
+def test_check_r2_import_failure_does_not_unbound(monkeypatch):
+    """_check_r2 must degrade cleanly when auxiliaries.radare2 fails to import."""
+    import builtins
+
+    from auxiliaries import framework_status
+
+    monkeypatch.setattr(
+        framework_status,
+        "_check_path",
+        lambda name: {"available": True, "path": f"/usr/bin/{name}", "reason": "ok"},
+    )
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "auxiliaries.radare2":
+            raise ImportError("radare2-import-canary")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+
+    res = framework_status._check_r2()
+    assert res["available"] is False
+    assert "radare2-import-canary" in res["extra"]["plugin_probe_error"]

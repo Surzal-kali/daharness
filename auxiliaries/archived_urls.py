@@ -174,7 +174,7 @@ def archived_urls(
         raise ScopeGateError(f"scope gate: {_sc_reason}")
 
     limit = max(1, min(int(limit), _MAX_LIMIT))
-    url = f"{_CDX}?{urlencode(_build_params(d, limit, collapse, statuscode))}"
+    url = f"{_CDX_ENDPOINT}?{urlencode(_build_params(d, limit, collapse, statuscode))}"
 
     last_err = ""
     for _attempt, wait in enumerate((0, 2.0, 5.0)):
