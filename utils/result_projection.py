@@ -209,16 +209,21 @@ def project_result(
     provenance: dict[str, Any] | None = None
     if "result" in result and "status" in result:
         envelope_status = str(result.get("status", "")).lower()
+        outer_provenance = (
+            result["_provenance"] if isinstance(result.get("_provenance"), dict) else None
+        )
         result = result["result"]
         if not isinstance(result, dict):
+            if outer_provenance:
+                return {"result": result, "_provenance": outer_provenance}
             return result
         # The executor stamps _provenance on the inner result dict (dict
-        # results) or the envelope (bare-string results).  For dict results
-        # — the only path that reaches here — the stamp is on the inner dict
-        # we just unwrapped, so that's the one to carry.  Digest/page
-        # envelopes are fresh dicts and would otherwise drop it.
+        # results) or the envelope (bare-string/non-dict results).
+        # Digest/page envelopes are fresh dicts and would otherwise drop it.
         if result.get("_provenance"):
             provenance = result["_provenance"]
+        elif outer_provenance:
+            provenance = outer_provenance
 
     # Failed results are always returned in full — a digest of an error
     # loses the error text the model needs to self-correct.  This covers
@@ -351,9 +356,16 @@ def _project_large(
     envelope_status = ""
     if "result" in result and "status" in result:
         envelope_status = str(result.get("status", "")).lower()
+        outer_provenance = (
+            result["_provenance"] if isinstance(result.get("_provenance"), dict) else None
+        )
         result = result["result"]
         if not isinstance(result, dict):
+            if outer_provenance:
+                return {"result": result, "_provenance": outer_provenance}
             return result
+        if outer_provenance and not result.get("_provenance"):
+            result = {**result, "_provenance": outer_provenance}
 
     # Failed results: cap fields but don't store in scratch — the model
     # needs the error text, and errors are usually small.

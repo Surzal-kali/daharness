@@ -210,10 +210,7 @@ class FrameworkLoader:
         hold the degraded-registry lane.
         """
         from daharness import ToolRegistry, OllamaEmbeddingFunction
-        self.vector_registry = ToolRegistry(
-            embedding_model=OllamaEmbeddingFunction(),
-            rpc_servers={"metasploit": MCP_ENDPOINT}
-        )
+        self.vector_registry = ToolRegistry(embedding_model=OllamaEmbeddingFunction())
         logger.info("[+] Tool vector registry initialized.")
 
     async def _wait_for_rpc_port(self, host: str = "127.0.0.1", port: int = 55553, timeout: float = 30.0) -> bool:

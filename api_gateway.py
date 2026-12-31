@@ -33,7 +33,7 @@ except Exception:
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Any, Literal
 from starlette.routing import Route
 
@@ -551,10 +551,10 @@ class CodemodeExecuteRequest(BaseModel):
     turn_key: str | None = None
     cell_id: str | None = None
     scope_mode: Literal["pure", "scratch-only", "target-touching"] = "target-touching"
-    timeout_ms: int | None = None
-    max_output_tokens: int | None = None
-    memory_limit_mb: int | None = None
-    interrupt_budget: int | None = None
+    timeout_ms: int | None = Field(default=None, gt=0)
+    max_output_tokens: int | None = Field(default=None, gt=0)
+    memory_limit_mb: int | None = Field(default=None, gt=0)
+    interrupt_budget: int | None = Field(default=None, ge=0)
 
 
 # Input schemas advertised over MCP — kept in sync with the models above so a
@@ -2125,10 +2125,7 @@ async def run(loader, host="127.0.0.1", port=5000):
         try:
             logger.warning("[gateway] loader.vector_registry is None; constructing a standalone registry")
             embedding_function = OllamaEmbeddingFunction()
-            tool_registry = ToolRegistry(
-                embedding_model=embedding_function,
-                rpc_servers={"metasploit": os.getenv("MCP_ENDPOINT", "http://127.0.0.1:55553")},
-            )
+            tool_registry = ToolRegistry(embedding_model=embedding_function)
         except Exception as exc:
             logger.error(
                 "[gateway] registry unavailable (vector store failed to "

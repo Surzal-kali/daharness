@@ -9,8 +9,8 @@ import from the facade instead; nothing here is part of the public API.
 from __future__ import annotations
 
 import sqlite3
-from uuid import uuid4
 
+from ._findings_store import mint_sequential_row
 from .models import Unknown
 
 VALID_UNKNOWN_DOMAINS = {
@@ -105,15 +105,9 @@ def mint_unknown(
     opened_by: str,
     ts: str,
 ) -> Unknown:
-    """Insert a new unknown, recounting/retrying on a concurrent-ID collision."""
-    # Same lost-id race handling as findings.add: concurrent writers
-    # (gateway + secretary + MCP clients share ids.db) can compute the
-    # same U-id; the PRIMARY KEY turns that into a loud IntegrityError
-    # and we recount/retry.
-    last_exc: BaseException | None = None
-    for _attempt in range(10):
-        cur = conn.execute("SELECT COUNT(*) FROM unknowns")
-        unknown_id = f"U-{cur.fetchone()[0] + 1:03d}"
+    """Atomically allocate the next ``U-NNN`` ID and insert an unknown."""
+
+    def _build(unknown_id: str) -> tuple[Unknown, tuple]:
         unknown = Unknown(
             id=unknown_id,
             question=question,
@@ -123,28 +117,24 @@ def mint_unknown(
             opened_by=opened_by or "",
             ts=ts,
         )
-        try:
-            with conn:  # atomic INSERT + commit
-                conn.execute(
-                    UNKNOWNS_INSERT_SQL,
-                    (
-                        unknown.id,
-                        unknown.question,
-                        unknown.domain,
-                        unknown.asset,
-                        unknown.context,
-                        unknown.opened_by,
-                        unknown.ts,
-                    ),
-                )
-            return unknown
-        except sqlite3.IntegrityError:
-            unknown.id = f"U-{uuid4()}"  # lost the id race - retry
-        except sqlite3.OperationalError as exc:
-            last_exc = exc  # e.g. 'database is locked' after busy_timeout
-    if last_exc:
-        raise last_exc
-    raise RuntimeError("could not assign a unique unknown ID after retries")
+        params = (
+            unknown.id,
+            unknown.question,
+            unknown.domain,
+            unknown.asset,
+            unknown.context,
+            unknown.opened_by,
+            unknown.ts,
+        )
+        return unknown, params
+
+    return mint_sequential_row(
+        conn,
+        table="unknowns",
+        prefix="U",
+        insert_sql=UNKNOWNS_INSERT_SQL,
+        build_row=_build,
+    )
 
 
 def load_unknown(conn: sqlite3.Connection, unknown_id: str) -> Unknown | None:

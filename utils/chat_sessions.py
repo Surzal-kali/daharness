@@ -391,19 +391,23 @@ class ChatSessionStore:
         *,
         limit: int = 500,
         after_seq: int = 0,
+        tail: bool = False,
     ) -> list[dict[str, Any]]:
         limit = max(1, min(int(limit), 2000))
+        order = "DESC" if tail else "ASC"
         with self._lock:
             rows = self._conn.execute(
-                """
+                f"""
                 SELECT message_id, session_id, role, content, metadata, created_at, seq
                 FROM chat_messages
                 WHERE session_id = ? AND seq > ?
-                ORDER BY seq ASC
+                ORDER BY seq {order}
                 LIMIT ?
                 """,
                 (session_id, int(after_seq), limit),
             ).fetchall()
+        if tail:
+            rows = list(reversed(rows))
         return [self._row_to_message(row) for row in rows]
 
 

@@ -21,7 +21,7 @@ before editing that directory:
 
 | Directory | Agent Contract | Deep-Dive Docs |
 |---|---|---|
-| `daharness/` | [`daharness/AGENTS.md`](daharness/AGENTS.md) — registry, discovery, preflight, executor, embedding, `ExecutionEnvelope` | [`packaging/man/`](packaging/man/) |
+| `daharness/` | [`daharness/AGENTS.md`](daharness/AGENTS.md) — registry, discovery, preflight, executor, embedding | [`packaging/man/`](packaging/man/) |
 | `listeners/` | [`listeners/AGENTS.md`](listeners/AGENTS.md) — Brain sidecar protocol, instance caching, non-blocking services, Brain pitfalls | [`listeners/README.md`](listeners/README.md) |
 | `utils/` | [`utils/AGENTS.md`](utils/AGENTS.md) — result projection, findings/unknowns, engagement/journal/evidence, snapshot cache, tool budget, scratch, identity, jobs, fleet scheduler, worker queue, cookie jar, scope gate | [`utils/README.md`](utils/README.md) |
 | `payloads/` | [`payloads/AGENTS.md`](payloads/AGENTS.md) — Metasploit client, msfvenom upload lane, sqlmap/jadx/Burp fleet adapters | [`payloads/README.md`](payloads/README.md) |

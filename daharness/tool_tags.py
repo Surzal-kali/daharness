@@ -161,7 +161,6 @@ TOOL_TAGS: dict[str, tuple[str, ...]] = {
     "payloads.searchsploiting.search_exploit": ("exploit.msf",),
     # --- brute.crack -----------------------------------------------------------
     "payloads.hash_crack.suggest_crack_mode": ("brute.crack",),
-    "payloads.hash_crack.cracker_backends": ("brute.crack",),
     "payloads.hash_crack.run_john": ("brute.crack",),
     "payloads.hash_crack.john_status": ("brute.crack",),
     "payloads.hash_crack.john_show": ("brute.crack",),
@@ -200,10 +199,6 @@ TOOL_TAGS: dict[str, tuple[str, ...]] = {
     "utils.packetcraft.export_packet_hex": ("net.raw",),
     "utils.packetcraft.save_packet": ("net.raw",),
     "utils.packetcraft.load_packet": ("net.raw",),
-    "utils.packetcraft.save_pcap": ("net.raw",),
-    "utils.packetcraft.load_pcap": ("net.raw",),
-    "utils.packetcraft.sniff_to_pcap": ("net.raw",),
-    "utils.packetcraft.list_pcaps": ("net.raw",),
     "utils.packetcraft.wait_for_packet": ("net.raw",),
     "listeners.raw_scan.syn_scan": ("net.raw",),
     "auxiliaries.nmap.run_nmap": ("net.raw",),
@@ -212,32 +207,6 @@ TOOL_TAGS: dict[str, tuple[str, ...]] = {
     "auxiliaries.masscan.run_masscan": ("net.raw",),
     "auxiliaries.masscan.masscan_status": ("net.raw",),
     "auxiliaries.masscan.masscan_cancel": ("net.raw",),
-    # --- Burp Suite MCP integration (precision web testing via BApp) ---------
-    # Burp complements ZAP: ZAP is the autonomous spider/scan workhorse;
-    # Burp is the precision instrument for crafted requests, history grep,
-    # and Repeater/Intruder hand-off.  No active scan via MCP (use ZAP).
-    "auxiliaries.burp_mcp.burp_send_http1_request": ("web.probe",),
-    "auxiliaries.burp_mcp.burp_send_http2_request": ("web.probe",),
-    "auxiliaries.burp_mcp.burp_send_raw": ("web.probe",),
-    "auxiliaries.burp_mcp.burp_get_proxy_history": ("recon.web",),
-    "auxiliaries.burp_mcp.burp_get_proxy_history_regex": ("recon.web",),
-    "auxiliaries.burp_mcp.burp_get_proxy_websocket_history": ("recon.web",),
-    "auxiliaries.burp_mcp.burp_get_proxy_websocket_history_regex": ("recon.web",),
-    "auxiliaries.burp_mcp.burp_create_repeater_tab": ("web.probe",),
-    "auxiliaries.burp_mcp.burp_create_repeater_tab_http2": ("web.probe",),
-    "auxiliaries.burp_mcp.burp_send_to_intruder": ("web.fuzz",),
-    # infra (framework tooling + internals) ---------------------------------
-    "auxiliaries.burp_mcp.burp_set_proxy_intercept": ("infra",),
-    "auxiliaries.burp_mcp.burp_set_task_engine_state": ("infra",),
-    "auxiliaries.burp_mcp.burp_url_encode": ("infra",),
-    "auxiliaries.burp_mcp.burp_url_decode": ("infra",),
-    "auxiliaries.burp_mcp.burp_base64_encode": ("infra",),
-    "auxiliaries.burp_mcp.burp_base64_decode": ("infra",),
-    "auxiliaries.burp_mcp.burp_output_project_options": ("infra",),
-    "auxiliaries.burp_mcp.burp_output_user_options": ("infra",),
-    "auxiliaries.burp_mcp.burp_list_tools": ("infra",),
-    "auxiliaries.burp_mcp.burp_reconnect": ("infra",),
-    "auxiliaries.burp_mcp.burp_health": ("infra",),
     # --- infra (framework tooling + internals) ---------------------------------
     "auxiliaries.framework_status.framework_health": ("infra",),
     "auxiliaries.framework_status.framework_doctor": ("infra",),
@@ -288,10 +257,6 @@ TOOL_TAGS: dict[str, tuple[str, ...]] = {
     "auxiliaries.impacket_suite.psexec_exec": ("net.services",),
     "auxiliaries.impacket_suite.wmiexec_exec": ("net.services",),
     "auxiliaries.impacket_suite.atexec_exec": ("net.services",),
-    "auxiliaries.impacket_suite.kerberoast": ("net.services",),
-    "auxiliaries.impacket_suite.request_tgs": ("net.services",),
-    "auxiliaries.ldap_search.ldap_search": ("net.services",),
-    "auxiliaries.ldap_search.ldap_rootdse": ("net.services",),
     "auxiliaries.smb_scanner.SMBScanner.check_null_session": ("net.services",),
     "auxiliaries.smb_scanner.run_smb_recon": ("net.services",),
     "auxiliaries.ftp_recon.ftp_banner": ("net.services",),
@@ -346,8 +311,3 @@ def tagged_doc(doc: str, tags: Iterable[str]) -> str:
     if not tags:
         return doc
     return f"{doc}\n\nCategories: {', '.join(tags)}"
-
-
-def unknown_tags(tags: Iterable[str]) -> tuple[str, ...]:
-    """Tags not in CANONICAL_TAGS (empty tuple when all canonical)."""
-    return tuple(t for t in tags if t not in CANONICAL_TAGS)

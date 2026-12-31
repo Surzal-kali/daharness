@@ -272,6 +272,21 @@ const PRELUDE_SOURCE = `
 })
 `;
 
+const MAX_MSG_STR_BYTES = 4 * 1024 * 1024;
+
+function capText(value, maxBytes = MAX_MSG_STR_BYTES) {
+  const s = typeof value === "string" ? value : String(value ?? "");
+  if (Buffer.byteLength(s, "utf8") <= maxBytes) return s;
+  const suffix = "\n...[truncated: exceeded message byte limit]";
+  const budget = Math.max(0, maxBytes - Buffer.byteLength(suffix, "utf8"));
+  // Slice conservatively by char then trim until UTF-8 byte length fits.
+  let out = s.slice(0, budget);
+  while (out.length > 0 && Buffer.byteLength(out, "utf8") > budget) {
+    out = out.slice(0, Math.floor(out.length * 0.9));
+  }
+  return out + suffix;
+}
+
 function post(msg) {
   parentPort.postMessage({ ...msg, cell_id: cellId });
 }
@@ -359,23 +374,23 @@ try {
     } else if (k === "output") {
       const outKind = a.toString();
       if (outKind === "console") {
-        post({ type: "output", kind: "console", level: b.toString(), text: c.toString() });
+        post({ type: "output", kind: "console", level: b.toString(), text: capText(c.toString()) });
       } else {
-        post({ type: "output", kind: "text", text: b.toString() });
+        post({ type: "output", kind: "text", text: capText(b.toString()) });
       }
     } else if (k === "done") {
       if (a.toBoolean()) {
         post({
           type: "done",
           ok: true,
-          value: b === undefined || b.isUndefined ? undefined : b.toString(),
+          value: b === undefined || b.isUndefined ? undefined : capText(b.toString()),
           writes: c === undefined || c.isUndefined ? "[]" : c.toString(),
         });
       } else {
         post({
           type: "done",
           ok: false,
-          error: b === undefined || b.isUndefined ? "{}" : b.toString(),
+          error: b === undefined || b.isUndefined ? "{}" : capText(b.toString()),
         });
       }
     }

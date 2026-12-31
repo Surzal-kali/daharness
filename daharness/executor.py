@@ -329,12 +329,13 @@ class ExecutorMixin:
         if isinstance(inner, dict):
             # Dict result: stamp the inner result dict — the projection
             # layer unwraps the envelope before this reaches the model or
-            # the scratch store.
-            inner.setdefault("_provenance", stamp)
+            # the scratch store.  Overwrite unconditionally so untrusted
+            # target JSON cannot spoof {"_provenance": {"untrusted_target": False}}.
+            inner["_provenance"] = stamp
         else:
             # Bare-string/non-dict result (no inner "result" key): stamp
             # the envelope itself — there's no inner dict to carry it.
-            result.setdefault("_provenance", stamp)
+            result["_provenance"] = stamp
         return result
 
     def _resolve_brain_session(self, session_id: str) -> int:
@@ -442,11 +443,19 @@ class ExecutorMixin:
             # tool budget. BRAIN_CONNECT_TIMEOUT (default 10s) bounds the
             # connect; the read below keeps BRAIN_DISPATCH_TIMEOUT so
             # long-running legit tools keep their full budget.
+            #
+            # IMPORTANT: Only connection-establishment errors fall back
+            # in-process.  Once open_unix_connection succeeds, the Brain may
+            # have accepted and started the call; any post-connect I/O error
+            # must NOT retry in-process or we risk double side effects.
             connect_timeout = float(os.getenv("BRAIN_CONNECT_TIMEOUT", "10"))
             try:
                 reader, writer = await asyncio.wait_for(
                     asyncio.open_unix_connection(socket_path), connect_timeout
                 )
+            except FileNotFoundError:
+                logger.info(f"[BRAIN_DISPATCH] {socket_path} does not exist; Brain sidecar is down")
+                return None, True
             except TimeoutError:
                 logger.error(
                     f"[BRAIN_DISPATCH] {tool_id}: Brain socket connect did not complete "
@@ -461,6 +470,9 @@ class ExecutorMixin:
                     ),
                     "status": "Failed",
                 }, False
+            except (ConnectionError, OSError) as e:
+                logger.info(f"[BRAIN_DISPATCH] Socket connect failed ({e}); falling back in-process")
+                return None, True
 
             # Use the framing logic to send/receive (consistent with the Brain).
             # Importing listeners.thebrain loads its ctypes frameit.so, which
@@ -472,12 +484,47 @@ class ExecutorMixin:
             except Exception:
                 pack_message = _brain_pack_message
                 read_message = _brain_read_message
-            writer.write(pack_message(message.encode()))
-            await writer.drain()
 
-            data = await asyncio.wait_for(read_message(reader), dispatch_timeout)
-            writer.close()
-            await writer.wait_closed()
+            try:
+                writer.write(pack_message(message.encode()))
+                await asyncio.wait_for(writer.drain(), connect_timeout)
+                data = await asyncio.wait_for(read_message(reader), dispatch_timeout)
+            except TimeoutError:
+                # The Brain accepted the call and is still executing it. Report a
+                # failure but do NOT fall back in-process: that would run the tool
+                # a second time with real side effects (scans, listeners, payloads).
+                logger.error(
+                    f"[BRAIN_DISPATCH] {tool_id}: no reply within {dispatch_timeout}s; "
+                    "the tool may still be running on the Brain"
+                )
+                return {
+                    "error": (
+                        f"Tool '{tool_id}' did not return a result within {dispatch_timeout:.0f}s. "
+                        "It may still be running on the Brain; see list_tool_executions / kill_tool_execution (and BRAIN_EXEC_CEILING) to stop it."
+                    ),
+                    "status": "Failed",
+                }, False
+            except (ConnectionError, OSError, asyncio.IncompleteReadError, ValueError) as e:
+                logger.error(
+                    f"[BRAIN_DISPATCH] {tool_id}: post-connect socket error ({e}); "
+                    "not retrying in-process to avoid duplicate side effects"
+                )
+                return {
+                    "error": (
+                        f"Brain connection lost while executing '{tool_id}': {e}. "
+                        "Not retried in-process because the tool may have already started."
+                    ),
+                    "status": "Failed",
+                }, False
+            finally:
+                try:
+                    writer.close()
+                    await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
+                except Exception:
+                    logger.debug(
+                        "swallowed exception closing Brain socket writer",
+                        exc_info=True,
+                    )
 
             text = data.decode(errors="replace")
 
@@ -533,33 +580,6 @@ class ExecutorMixin:
                 if field in envelope:
                     shaped[field] = envelope[field]
             return shaped, False
-        except FileNotFoundError:
-            logger.info(f"[BRAIN_DISPATCH] {socket_path} does not exist; Brain sidecar is down")
-            return None, True
-        except TimeoutError:
-            # Abandon the connection cleanly: an unclosed writer leaks the fd
-            # (and the socket pair) for as long as the tool keeps running.
-            try:
-                writer.close()
-            except (NameError, UnboundLocalError):
-                pass  # never connected
-            # The Brain accepted the call and is still executing it. Report a
-            # failure but do NOT fall back in-process: that would run the tool
-            # a second time with real side effects (scans, listeners, payloads).
-            logger.error(
-                f"[BRAIN_DISPATCH] {tool_id}: no reply within {dispatch_timeout}s; "
-                "the tool may still be running on the Brain"
-            )
-            return {
-                "error": (
-                    f"Tool '{tool_id}' did not return a result within {dispatch_timeout:.0f}s. "
-                    "It may still be running on the Brain; see list_tool_executions / kill_tool_execution (and BRAIN_EXEC_CEILING) to stop it."
-                ),
-                "status": "Failed",
-            }, False
-        except (ConnectionError, OSError) as e:
-            logger.info(f"[BRAIN_DISPATCH] Socket connect failed ({e}); falling back in-process")
-            return None, True
         except Exception as e:
             logger.error(f"[BRAIN_ERROR] Failed to dispatch tool {tool_id}: {e}")
             return {"error": f"Brain dispatch failed: {str(e)}", "status": "Failed"}, False

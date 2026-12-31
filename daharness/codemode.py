@@ -443,6 +443,18 @@ class CodemodeService:
         finally:
             if self._proc is proc:
                 self._proc = None
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except (TimeoutError, ProcessLookupError, OSError):
+                    logger.debug(
+                        "codemode supervisor reap failed after _read_loop exit",
+                        exc_info=True,
+                    )
             await self._fail_all_active("Codemode supervisor exited unexpectedly")
 
     async def _fail_all_active(self, message: str) -> None:
@@ -725,25 +737,28 @@ class CodemodeService:
                 },
             }
 
-        opts, opt_err = parse_cell_options(
-            code,
-            default_timeout_ms=min(
-                int(timeout_ms) if timeout_ms else _env_int("CODEMODE_DEFAULT_TIMEOUT_MS", DEFAULT_TIMEOUT_MS, minimum=1),
-                MAX_TIMEOUT_MS,
-            ),
-            default_memory_mb=min(
-                int(memory_limit_mb) if memory_limit_mb else _env_int("CODEMODE_DEFAULT_MEMORY_MB", DEFAULT_MEMORY_MB, minimum=1),
-                MAX_MEMORY_MB,
-            ),
-            default_max_output_tokens=min(
-                int(max_output_tokens) if max_output_tokens else _env_int("CODEMODE_DEFAULT_MAX_OUTPUT_TOKENS", DEFAULT_MAX_OUTPUT_TOKENS, minimum=1),
-                MAX_OUTPUT_TOKENS,
-            ),
-            default_interrupt_budget=int(interrupt_budget)
-            if interrupt_budget is not None
-            else _env_int("CODEMODE_INTERRUPT_BUDGET", 0, minimum=0),
-        )
-        if opt_err is not None:
+        def _resolve_limit(
+            value: int | None,
+            *,
+            name: str,
+            env_key: str,
+            default: int,
+            minimum: int,
+            maximum: int | None = None,
+        ) -> tuple[int, str | None]:
+            if value is None:
+                resolved = _env_int(env_key, default, minimum=minimum)
+            elif isinstance(value, bool) or not isinstance(value, int):
+                return 0, f"Invalid {name}: expected an integer >= {minimum}."
+            elif value < minimum:
+                return 0, f"Invalid {name} ({value}): must be >= {minimum}."
+            else:
+                resolved = value
+            if maximum is not None:
+                resolved = min(resolved, maximum)
+            return resolved, None
+
+        def _error_envelope(err_name: str, err_msg: str) -> dict[str, Any]:
             return {
                 "cell_id": cell_id or f"cell-{uuid4().hex[:12]}",
                 "scope_mode": scope_mode,
@@ -752,11 +767,58 @@ class CodemodeService:
                 "outputs": [],
                 "console": [],
                 "truncated": False,
-                "error": {"name": "SyntaxError", "message": opt_err},
+                "error": {"name": err_name, "message": err_msg},
                 "tool_calls": 0,
                 "wall_ms": 0.0,
                 "events_count": 0,
             }
+
+        eff_timeout_ms, lim_err = _resolve_limit(
+            timeout_ms,
+            name="timeout_ms",
+            env_key="CODEMODE_DEFAULT_TIMEOUT_MS",
+            default=DEFAULT_TIMEOUT_MS,
+            minimum=1,
+            maximum=MAX_TIMEOUT_MS,
+        )
+        if lim_err is None:
+            eff_memory_mb, lim_err = _resolve_limit(
+                memory_limit_mb,
+                name="memory_limit_mb",
+                env_key="CODEMODE_DEFAULT_MEMORY_MB",
+                default=DEFAULT_MEMORY_MB,
+                minimum=1,
+                maximum=MAX_MEMORY_MB,
+            )
+        if lim_err is None:
+            eff_max_tokens, lim_err = _resolve_limit(
+                max_output_tokens,
+                name="max_output_tokens",
+                env_key="CODEMODE_DEFAULT_MAX_OUTPUT_TOKENS",
+                default=DEFAULT_MAX_OUTPUT_TOKENS,
+                minimum=1,
+                maximum=MAX_OUTPUT_TOKENS,
+            )
+        if lim_err is None:
+            eff_interrupt_budget, lim_err = _resolve_limit(
+                interrupt_budget,
+                name="interrupt_budget",
+                env_key="CODEMODE_INTERRUPT_BUDGET",
+                default=0,
+                minimum=0,
+            )
+        if lim_err is not None:
+            return _error_envelope("ValueError", lim_err)
+
+        opts, opt_err = parse_cell_options(
+            code,
+            default_timeout_ms=eff_timeout_ms,
+            default_memory_mb=eff_memory_mb,
+            default_max_output_tokens=eff_max_tokens,
+            default_interrupt_budget=eff_interrupt_budget,
+        )
+        if opt_err is not None:
+            return _error_envelope("SyntaxError", opt_err)
 
         cid = (cell_id or "").strip() or f"cell-{uuid4().hex[:12]}"
         if cid in self._active:

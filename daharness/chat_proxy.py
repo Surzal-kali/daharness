@@ -721,7 +721,7 @@ async def run_chat_tool_loop(
 ) -> AsyncIterator[dict[str, Any]]:
     """Run one user turn with streaming, thinking separation, and QuickJS + fallback tools."""
     try:
-        endpoint_base = validate_http_url(base_url, field_name="base_url")
+        endpoint_base = validate_http_url(base_url, field_name="base_url", for_base_url=True)
     except ValueError as exc:
         yield {"type": "error", "message": str(exc)}
         yield {"type": "done"}
@@ -762,7 +762,7 @@ async def run_chat_tool_loop(
 
     agent_id = normalize_model_agent_id(clean_model) or session.get("agent_id") or "0"
     turn_key = f"{session_id}:{user_msg['message_id']}"
-    history = store.list_messages(session_id, limit=200)
+    history = store.list_messages(session_id, limit=200, tail=True)
     messages = build_openai_messages(history)
     clean_sys = (system_prompt or "").strip()
     if clean_sys:

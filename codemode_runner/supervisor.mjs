@@ -51,8 +51,31 @@ const compiledWasm = await WebAssembly.compile(wasmBytes);
 /** @type {Map<string, { worker: Worker, interrupt: Int32Array, timer: NodeJS.Timeout | null, finished: boolean }>} */
 const active = new Map();
 
+const MAX_EMIT_BYTES = 8 * 1024 * 1024;
+
 function emit(obj) {
-  process.stdout.write(JSON.stringify(obj) + "\n");
+  let line = JSON.stringify(obj) + "\n";
+  if (Buffer.byteLength(line, "utf8") > MAX_EMIT_BYTES) {
+    const cellId = obj && typeof obj.cell_id === "string" ? obj.cell_id : "";
+    const msg = `Cell output exceeded ${MAX_EMIT_BYTES} byte transport limit`;
+    if (obj && obj.type === "done") {
+      line = JSON.stringify({
+        type: "done",
+        cell_id: cellId,
+        ok: false,
+        error: JSON.stringify({ name: "OutputLimitError", message: msg }),
+      }) + "\n";
+    } else {
+      line = JSON.stringify({
+        type: "output",
+        cell_id: cellId,
+        kind: obj?.kind === "console" ? "console" : "text",
+        level: obj?.level || "warn",
+        text: `[truncated: ${msg}]`,
+      }) + "\n";
+    }
+  }
+  process.stdout.write(line);
 }
 
 function stopCell(cellId, reason, emitCrash = false) {

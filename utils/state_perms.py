@@ -39,9 +39,9 @@ resolution must degrade, not break, on a mode they cannot fix.
 from __future__ import annotations
 
 import logging
-from pathlib import Path
-
 import os
+import stat
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -75,3 +75,44 @@ def reconcile_sqlite_modes(db_path: str | os.PathLike[str], *, group_rw: int = 0
             logger.debug(
                 "state_perms: could not reconcile modes on %s", f, exc_info=True
             )
+
+
+def repair_root_owned_sqlite(
+    db_path: str | os.PathLike[str],
+    *,
+    target_uid: int,
+    target_gid: int,
+) -> tuple[list[Path], list[Path]]:
+    """Chown root-owned regular SQLite DB files (``-wal``/``-shm``/``-journal``)
+    back to ``target_uid:target_gid`` without following symlinks.
+
+    Uses ``O_NOFOLLOW`` + ``fstat`` + ``fchown`` so group members in a shared
+    setgid state directory cannot redirect a root ``chown`` via a symlink or
+    TOCTOU swap.  Returns ``(repaired, failed)`` lists of paths.
+    """
+    repaired: list[Path] = []
+    failed: list[Path] = []
+    p = Path(db_path)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        f = p.with_name(p.name + suffix)
+        fd: int | None = None
+        try:
+            fd = os.open(f, os.O_RDONLY | o_nofollow)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != 0:
+                continue
+            os.fchown(fd, target_uid, target_gid)
+            repaired.append(f)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            # Includes ELOOP (symlink rejected by O_NOFOLLOW) and EPERM.
+            logger.debug(
+                "state_perms: could not repair ownership on %s", f, exc_info=True
+            )
+            failed.append(f)
+        finally:
+            if fd is not None:
+                os.close(fd)
+    return repaired, failed

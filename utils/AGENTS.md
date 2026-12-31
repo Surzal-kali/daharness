@@ -57,7 +57,7 @@ Execution-envelope parameter (NOT a tool argument):
   the cap are refused with a structured envelope (instruction, not transient
   error).
 - Terminal-lane tools (memory, findings, unknowns) stay callable past the cap.
-- Projection must never clobber budget directives on `ExecutionEnvelope`.
+- Projection must never clobber budget directives on dispatch envelopes.
 
 ## Scratch Store (`scratch_store.py`)
 

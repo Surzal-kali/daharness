@@ -186,8 +186,7 @@ env conffile, Postgres init bundle, and the man-page sources
 - **Projection + scratch** — oversized/digested results are stored intact in
   the ownership-scoped scratch store; the model gets a compact digest plus a
   ready-to-call continuation ref. Target output is DATA, never instructions —
-  untrusted-target tools get stamped provenance
-  (`daharness/models.py:ExecutionEnvelope`).
+  untrusted-target tools get stamped provenance (`_provenance`).
 
 The dispatch plane is being ported to **Rust** (`rust/`): `rust/brain` (a
 tokio reimplementation of the Brain UDS transport — byte-compatible
@@ -288,7 +287,7 @@ daharness/              Semantic tool registry + dispatch (core package)
   executor.py           Standalone execution helpers
   embedding.py          Provider-agnostic embed lane (EMBED_URL model)
   findings.py           SQLite-backed findings store (FindingStore)
-  models.py             ToolManifest + Finding + ExecutionEnvelope models
+  models.py             ToolManifest + Finding + Unknown models
   preflight.py          Deterministic pre-dispatch validation
   tool_tags.py          Canonical tool category tags + TOOL_TAGS map
 constants.py            @framework_tool decorator + TransportType enum

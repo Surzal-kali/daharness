@@ -55,8 +55,15 @@ def config_path() -> Path:
     return resolve_workspace_root() / "run" / "runtime_config.json"
 
 
-def validate_http_url(raw: str, *, field_name: str = "url") -> str:
-    """Normalize and validate an HTTP(S) URL (rejects file://, gopher://, etc.)."""
+def validate_http_url(
+    raw: str, *, field_name: str = "url", for_base_url: bool = False
+) -> str:
+    """Normalize and validate an HTTP(S) URL (rejects file://, gopher://, etc.).
+
+    When ``for_base_url=True``, also rejects userinfo, query strings, and
+    fragments so suffix concatenation (``f"{base}/chat/completions"``) cannot
+    be corrupted or smuggle credentials.
+    """
     clean = (raw or "").strip().rstrip("/")
     if not clean:
         return ""
@@ -65,6 +72,15 @@ def validate_http_url(raw: str, *, field_name: str = "url") -> str:
         raise ValueError(
             f"Invalid {field_name}: must be an http:// or https:// URL with a host."
         )
+    if for_base_url:
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError(
+                f"Invalid {field_name}: userinfo (user:pass@) is not allowed."
+            )
+        if parsed.query or parsed.fragment:
+            raise ValueError(
+                f"Invalid {field_name}: query strings and fragments are not allowed."
+            )
     return clean
 
 
@@ -199,16 +215,44 @@ def masked_view() -> dict[str, Any]:
     }
 
 
+def _url_origin(url: str) -> tuple[str, str]:
+    parsed = urlparse(url)
+    return parsed.scheme.lower(), parsed.netloc.lower()
+
+
 def resolve_model_connection(
     *,
     base_url: str | None = None,
     model: str | None = None,
     api_key: str | None = None,
 ) -> tuple[str, str, str]:
-    """Resolve ``(base_url, model, api_key)`` with request > override precedence."""
+    """Resolve ``(base_url, model, api_key)`` with request > override precedence.
+
+    Never forward the stored operator ``model_api_key`` to a caller-supplied
+    ``base_url`` whose origin differs from the stored ``model_base_url``.
+    """
     data = load_overrides()
-    raw_url = (base_url or "").strip() or data.get("model_base_url", "")
-    resolved_url = validate_http_url(raw_url, field_name="base_url") if raw_url else ""
+    stored_url_raw = data.get("model_base_url", "")
+    stored_url = (
+        validate_http_url(stored_url_raw, field_name="model_base_url", for_base_url=True)
+        if stored_url_raw
+        else ""
+    )
+    req_url_raw = (base_url or "").strip()
+    if req_url_raw:
+        resolved_url = validate_http_url(req_url_raw, field_name="base_url", for_base_url=True)
+    else:
+        resolved_url = stored_url
     resolved_model = (model or "").strip() or data.get("model_name", "")
-    resolved_key = (api_key or "").strip() or data.get("model_api_key", "")
+    explicit_key = (api_key or "").strip()
+    if explicit_key:
+        resolved_key = explicit_key
+    elif (
+        resolved_url
+        and stored_url
+        and _url_origin(resolved_url) == _url_origin(stored_url)
+    ):
+        resolved_key = data.get("model_api_key", "")
+    else:
+        resolved_key = ""
     return resolved_url, resolved_model, resolved_key

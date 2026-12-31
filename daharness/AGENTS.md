@@ -10,8 +10,7 @@ and [`../packaging/man/`](../packaging/man/).
 - `daharness.registry` — `ToolRegistry`, `OllamaEmbeddingFunction`, discovery.
 - `daharness.preflight` — argument preflight (manifest-schema validation +
   `_coerce_arg_value` type coercion).
-- `daharness.models` — `ToolManifest` and `ExecutionEnvelope` (pins the
-  dispatch-result shape; projection can never clobber budget directives).
+- `daharness.models` — `ToolManifest`, `Finding`, and `Unknown` data models.
 - `daharness._param_docs` — parameter introspection for `@framework_tool`
   discovery (Google/NumPy-style docstring `Args:` sections + type annotations
   feed the manifest's parameter schema).

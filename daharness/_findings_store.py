@@ -12,12 +12,17 @@ import json
 import logging
 import os
 import sqlite3
+import time
+from collections.abc import Callable
 from pathlib import Path
-from uuid import uuid4
+from typing import TypeVar
 
 from constants import resolve_workspace_root
+from utils.state_perms import repair_root_owned_sqlite
 
 from .models import Finding
+
+_RowT = TypeVar("_RowT")
 
 logger = logging.getLogger(__name__)
 
@@ -156,16 +161,19 @@ def repair_db_ownership(db_path: str) -> None:
         db_p,
         db_p.with_name(db_p.name + "-wal"),
         db_p.with_name(db_p.name + "-shm"),
+        db_p.with_name(db_p.name + "-journal"),
     ]
 
     needs_repair = False
     for f in files_to_check:
         try:
+            if f.is_symlink():
+                continue
             if f.exists() and f.stat().st_uid == 0:
                 needs_repair = True
                 break
         except OSError:
-            pass
+            continue
 
     if not needs_repair:
         return
@@ -174,7 +182,7 @@ def repair_db_ownership(db_path: str) -> None:
         logger.warning(
             "[findings] %s and/or WAL/SHM files are root-owned but "
             "the framework is running as non-root (uid=%d). SQLite WAL "
-            "mode needs write access to all three DB files. The findings "
+            "mode needs write access to all DB sidecars. The findings "
             "store will fail with 'database is locked' on writes. Fix: "
             "run once as root to trigger the auto-repair, or run: "
             "sudo chown %d:%d %s %s-wal %s-shm",
@@ -182,24 +190,74 @@ def repair_db_ownership(db_path: str) -> None:
         )
         return
 
-    import subprocess
-    chown_spec = f"{target_uid}:{target_gid}"
-    for f in files_to_check:
-        if f.exists():
-            try:
-                subprocess.run(
-                    ["chown", chown_spec, str(f)],
-                    check=False, capture_output=True, timeout=5,
-                )
-            except Exception:
-                logging.getLogger(__name__).debug(
-                    "swallowed exception in repair_db_ownership", exc_info=True)
-    logger.info(
-        "[findings] Root guard: chowned ids.db + WAL + SHM back to "
-        "uid=%d (workspace owner). A prior root run had root-owned "
-        "these files, which would make the next non-root run fail with "
-        "'database is locked'.",
-        target_uid,
+    repaired, failed = repair_root_owned_sqlite(
+        db_p, target_uid=target_uid, target_gid=target_gid
+    )
+    if repaired:
+        logger.info(
+            "[findings] Root guard: chowned %s back to uid=%d (workspace owner).",
+            ", ".join(p.name for p in repaired),
+            target_uid,
+        )
+    if failed:
+        logger.warning(
+            "[findings] Root guard: failed to repair ownership on %s.",
+            ", ".join(p.name for p in failed),
+        )
+
+
+def mint_sequential_row(
+    conn: sqlite3.Connection,
+    *,
+    table: str,
+    prefix: str,
+    insert_sql: str,
+    build_row: Callable[[str], tuple[_RowT, tuple]],
+    max_attempts: int = 5,
+) -> _RowT:
+    """Atomically allocate the next ``<prefix>-NNN`` ID and insert one row.
+
+    Acquires ``BEGIN IMMEDIATE`` before reading ``MAX(numeric suffix) + 1`` so
+    concurrent writers serialize cleanly and deleted rows never cause a
+    ``COUNT(*) + 1`` livelock.  Retries only transient lock/busy errors with
+    bounded exponential backoff.
+    """
+    if table not in ("findings", "unknowns"):
+        raise ValueError(f"Unsupported sequential table: {table!r}")
+    last_exc: BaseException | None = None
+    for attempt in range(max_attempts):
+        started_tx = False
+        try:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+                started_tx = True
+            cur = conn.execute(
+                f"SELECT COALESCE(MAX(CAST(SUBSTR(id, {len(prefix) + 2}) AS INTEGER)), 0) FROM {table}"
+            )
+            next_num = int(cur.fetchone()[0]) + 1
+            row_id = f"{prefix}-{next_num:03d}"
+            row_obj, params = build_row(row_id)
+            conn.execute(insert_sql, params)
+            if started_tx:
+                conn.commit()
+            return row_obj
+        except sqlite3.IntegrityError as exc:
+            if started_tx and conn.in_transaction:
+                conn.rollback()
+            last_exc = exc
+        except sqlite3.OperationalError as exc:
+            if started_tx and conn.in_transaction:
+                conn.rollback()
+            msg = str(exc).lower()
+            if "locked" not in msg and "busy" not in msg:
+                raise
+            last_exc = exc
+            if attempt + 1 < max_attempts:
+                time.sleep(min(0.05 * (2**attempt), 0.5))
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError(
+        f"could not assign a unique {prefix} ID after {max_attempts} attempts"
     )
 
 
@@ -216,15 +274,9 @@ def mint_finding(
     memory_ref: str | None,
     ts: str,
 ) -> Finding:
-    """Insert a finding, recounting/retrying on a concurrent-ID collision."""
-    # Concurrent adds (gateway + secretary + MCP clients all share
-    # ids.db) can compute the same F-id; the PRIMARY KEY turns that
-    # into a loud IntegrityError instead of a duplicate. Recount and
-    # retry so the caller just gets their finding, slightly later.
-    last_exc: BaseException | None = None
-    for _attempt in range(10):
-        cur = conn.execute("SELECT COUNT(*) FROM findings")
-        finding_id = f"F-{cur.fetchone()[0] + 1:03d}"
+    """Atomically allocate the next ``F-NNN`` ID and insert a finding."""
+
+    def _build(finding_id: str) -> tuple[Finding, tuple]:
         finding = Finding(
             id=finding_id,
             title=title,
@@ -237,31 +289,27 @@ def mint_finding(
             memory_ref=memory_ref,
             ts=ts,
         )
-        try:
-            with conn:  # atomic INSERT + commit
-                conn.execute(
-                    FINDING_INSERT_SQL,
-                    (
-                        finding.id,
-                        finding.title,
-                        finding.severity,
-                        finding.cwe,
-                        finding.asset,
-                        json.dumps(finding.evidence),
-                        json.dumps(finding.repro),
-                        json.dumps(finding.tool_chain),
-                        finding.memory_ref,
-                        finding.ts,
-                    ),
-                )
-            return finding
-        except sqlite3.IntegrityError:
-            finding.id = f"F-{uuid4()}"  # lost the id race - generate a new one and retry
-        except sqlite3.OperationalError as exc:
-            last_exc = exc  # e.g. 'database is locked' after busy_timeout
-    if last_exc:
-        raise last_exc
-    raise RuntimeError("could not assign a unique finding ID after 3 attempts")
+        params = (
+            finding.id,
+            finding.title,
+            finding.severity,
+            finding.cwe,
+            finding.asset,
+            json.dumps(finding.evidence),
+            json.dumps(finding.repro),
+            json.dumps(finding.tool_chain),
+            finding.memory_ref,
+            finding.ts,
+        )
+        return finding, params
+
+    return mint_sequential_row(
+        conn,
+        table="findings",
+        prefix="F",
+        insert_sql=FINDING_INSERT_SQL,
+        build_row=_build,
+    )
 
 
 def row_to_finding(row: sqlite3.Row) -> Finding:

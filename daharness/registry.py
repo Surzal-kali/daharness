@@ -117,11 +117,6 @@ ALLOWED_TOOL_ROOTS = _RootsProxy()
 # Semantic top_k ceiling — bound to the API/MCP search lanes (find_tools
 # clamps per-request top_k with this).
 SEARCH_MAX_TOP_K = 10
-# Backwards-compat alias: the old name leaked the dead "secretary chat lane"
-# vocabulary (removed 2026-10-20) into a knob that is pure registry plumbing.
-# Keep accepting it for one release so stale .env / imports don't break;
-# new code reads SEARCH_MAX_TOP_K.
-SECRETARY_MAX_TOP_K = SEARCH_MAX_TOP_K
 # Router abstention: with no human in the loop, the API dispatch path
 # refuses to run anything whose semantic match is not this close.
 # Distance is cosine (1 - similarity) on nomic-embed-text normalized vectors
@@ -191,10 +186,8 @@ class ToolRegistry(ExecutorMixin):
     def __init__(
         self,
         embedding_model: OllamaEmbeddingFunction,
-        rpc_servers: dict[str, str] | None = None,
     ):
         self.embedding_model = embedding_model
-        self.rpc_registry = rpc_servers or {}
         db_path = str(self._registry_db_path())
         self.client = VectorStore(db_path)
         self.collection = self.client.get_or_create_collection(
@@ -334,11 +327,11 @@ class ToolRegistry(ExecutorMixin):
                 if unchanged and not force:
                     continue
                 # Definition changed (or forced re-embed after embed endpoint/model
-                # change): drop the stale vector so the re-embed below refreshes it.
+                # change): compute the replacement embedding BEFORE upserting so an
+                # embed failure never wipes the previously valid manifest/vector.
                 logger.info(
                     f"[register] Tool '{m.module_id}' {'forced re-index' if force else 'changed'}; re-embedding"
                 )
-                self.collection.delete(ids=[m.module_id])
 
             vector = await self._embed_text(m.internal_semantic_capability)
             self.collection.upsert(
@@ -858,18 +851,6 @@ class ToolRegistry(ExecutorMixin):
             in ("true", "1", "yes"),
         )
 
-    def _safe_parse_tool_args(self, raw: Any) -> dict:
-        """ToolCallPart.args may be a dict or a JSON string; normalize defensively."""
-        if isinstance(raw, dict):
-            return raw
-        if isinstance(raw, str) and raw.strip():
-            try:
-                parsed = json.loads(raw)
-                return parsed if isinstance(parsed, dict) else {"_raw": raw}
-            except json.JSONDecodeError:
-                return {"_raw": raw}
-        return {}
-
     def _safe_parse_params(self, raw: Any) -> dict:
         if isinstance(raw, dict):
             return raw  # in case chroma ever hands it back as a dict
@@ -1037,79 +1018,6 @@ class ToolRegistry(ExecutorMixin):
             "next": list(manifest.next) if manifest.next else [],
             "tags": list(manifest.tags) if manifest.tags else [],
             "untrusted_target": bool(manifest.untrusted_target),
-        }
-
-    def validate_arguments(
-        self, manifest: ToolManifest, arguments: dict[str, Any]
-    ) -> list[str]:
-        """Soft-check arguments against the manifest's JSON-schema-ish parameters."""
-        warnings: list[str] = []
-        params = manifest.parameters or {}
-        if isinstance(params, dict):
-            properties = params.get("properties")
-            required = params.get("required")
-            if isinstance(properties, dict):
-                unknown = [key for key in arguments if key not in properties]
-                if unknown:
-                    warnings.append(f"Arguments not in the module schema: {unknown}")
-            if isinstance(required, list):
-                missing = [key for key in required if key not in arguments]
-                if missing:
-                    warnings.append(f"Missing required arguments: {missing}")
-        if warnings:
-            logger.info(f"[TOOL_ARGS_WARN] {manifest.module_id}: {warnings}")
-        return warnings
-
-    def normalize_handle_argument(
-        self, manifest: ToolManifest, arguments: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Tolerate legacy ``session_id`` arguments on tools that now take a
-        typed ``handle``.
-
-        Small secretary models sometimes still emit ``session_id`` (the old
-        parameter name) instead of ``handle``.  Rather than burning a retry on
-        a schema mismatch, rename it in place when the tool declares a
-        ``handle`` parameter and the caller did not supply one.  Returns a
-        possibly-new arguments dict (does not mutate the caller's dict).
-        """
-        if not isinstance(arguments, dict) or not manifest.accepted_handle_kinds:
-            return arguments
-        params = manifest.parameters or {}
-        properties = params.get("properties") if isinstance(params, dict) else None
-        if not isinstance(properties, dict) or "handle" not in properties:
-            return arguments
-        if "handle" in arguments:
-            return arguments
-        # Accept both the legacy name and a couple of common variants.
-        for legacy in ("session_id", "session", "sid"):
-            if legacy in arguments:
-                return {**arguments, "handle": arguments[legacy]}
-        return arguments
-
-    def validate_handle_argument(
-        self, manifest: ToolManifest, arguments: dict[str, Any]
-    ) -> str | None:
-        """Return ``None`` if the tool's ``handle`` argument is acceptable,
-        otherwise a human-readable reason string suitable for a ``ModelRetry``.
-
-        This is the core Layer 1 disambiguation gate: it refuses to let a
-        handle from one namespace flow into a tool of another (e.g. an
-        ``msf:`` handle into ``ssh_exec``), and the reason string tells the
-        model which tool to use instead.
-        """
-        if not manifest.accepted_handle_kinds or not isinstance(arguments, dict):
-            return None
-        handle = arguments.get("handle")
-        if not isinstance(handle, str) or not handle:
-            return None
-        from utils.handles import validate_handle_for_tool
-        return validate_handle_for_tool(handle, manifest.accepted_handle_kinds)
-
-    def get_sanitized_view(self, manifest: ToolManifest):
-        """Returns only the opaque ID and the boring description for the main model."""
-        return {
-            "id": manifest.module_id,
-            "description": manifest.external_sanitized_description,
         }
 
 
