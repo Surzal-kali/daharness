@@ -57,12 +57,15 @@ def is_disabled(tool_id: str) -> tuple[bool, str | None]:
     that matched, for the remediation string), ``(False, None)`` when not
     disabled or no scope is armed. Mtime-cached like every other read here
     so a REPL-side ``scope disable`` is visible to a running Brain on the
-    very next call.
+    very next call. Fails closed when the armed-state file is corrupt or
+    unreadable.
     """
-    from utils.scope_gate import _load_state
+    from utils.scope_gate import _is_corrupt_state, _load_state
     state = _load_state()
     if state is None:
         return False, None
+    if _is_corrupt_state(state):
+        return True, "<corrupt_scope_state>"
     prefixes = list(state.get("disabled_tools") or [])
     match = _matches_disabled(tool_id, prefixes)
     if match is not None:
@@ -78,10 +81,12 @@ def disable_tools(prefixes: list[str], *, force: bool = False) -> dict[str, Any]
     families (findings/memory) without ``force`` — a model that can't report
     findings or write memory is trapped with no way to comply.
     """
-    from utils.scope_gate import _load_state, _write_state
+    from utils.scope_gate import _is_corrupt_state, _load_state, _write_state
     state = _load_state()
     if state is None:
         return {"ok": False, "error": "no scope armed; run 'scope on <handle>' first"}
+    if _is_corrupt_state(state):
+        return {"ok": False, "error": state.get("__error__", "armed scope state is corrupt")}
     clean = [p.strip() for p in (prefixes or []) if p.strip()]
     if not clean:
         return {"ok": False, "error": "at least one prefix is required: scope disable <prefix> [...]"}
@@ -121,10 +126,12 @@ def disable_tools(prefixes: list[str], *, force: bool = False) -> dict[str, Any]
 
 def enable_tools(prefixes: list[str]) -> dict[str, Any]:
     """Remove tool_id prefixes from the disabled list (REPL authority)."""
-    from utils.scope_gate import _load_state, _write_state
+    from utils.scope_gate import _is_corrupt_state, _load_state, _write_state
     state = _load_state()
     if state is None:
         return {"ok": False, "error": "no scope armed"}
+    if _is_corrupt_state(state):
+        return {"ok": False, "error": state.get("__error__", "armed scope state is corrupt")}
     clean = [p.strip() for p in (prefixes or []) if p.strip()]
     if not clean:
         return {"ok": False, "error": "at least one prefix is required: scope enable <prefix> [...]"}
@@ -150,10 +157,17 @@ def enable_tools(prefixes: list[str]) -> dict[str, Any]:
 def list_disabled() -> dict[str, Any]:
     """List the disabled prefixes + a per-tool verdict probe (REPL +
     agent-callable ``scope_status`` surface — read-only)."""
-    from utils.scope_gate import _load_state
+    from utils.scope_gate import _is_corrupt_state, _load_state
     state = _load_state()
     if state is None:
         return {"ok": True, "armed": False, "disabled_tools": [], "message": "disarmed (lab mode — no disable list)"}
+    if _is_corrupt_state(state):
+        return {
+            "ok": False,
+            "armed": True,
+            "disabled_tools": [],
+            "error": state.get("__error__", "armed scope state is corrupt"),
+        }
     prefixes = list(state.get("disabled_tools") or [])
     return {
         "ok": True,

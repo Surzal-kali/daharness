@@ -350,16 +350,19 @@ class CookieJarStore:
             return  # workspace is root-owned; consistent
 
         is_root = os.geteuid() == 0
+        import stat
         files_to_check = [
             db_p,
             db_p.with_name(db_p.name + "-wal"),
             db_p.with_name(db_p.name + "-shm"),
+            db_p.with_name(db_p.name + "-journal"),
         ]
 
         needs_repair = False
         for f in files_to_check:
             try:
-                if f.exists() and f.stat().st_uid == 0:
+                st = os.lstat(f)
+                if stat.S_ISREG(st.st_mode) and st.st_uid == 0:
                     needs_repair = True
                     break
             except OSError:
@@ -380,25 +383,18 @@ class CookieJarStore:
             )
             return
 
-        import subprocess
-        chown_spec = f"{target_uid}:{target_gid}"
-        for f in files_to_check:
-            if f.exists():
-                try:
-                    subprocess.run(
-                        ["chown", chown_spec, str(f)],
-                        check=False, capture_output=True, timeout=5,
-                    )
-                except Exception:
-                    logging.getLogger(__name__).debug(
-                        "swallowed exception in _repair_ownership_if_needed", exc_info=True)
-        log.info(
-            "[cookie_jar] Root guard: chowned cookie_jar DB + WAL + SHM "
-            "back to uid=%d (workspace owner). A prior root run had "
-            "root-owned these files, which would make the next non-root run "
-            "fail with 'database is locked'.",
-            target_uid,
+        from utils.state_perms import repair_root_owned_sqlite
+        repaired, _failed = repair_root_owned_sqlite(
+            db_p, target_uid=target_uid, target_gid=target_gid
         )
+        if repaired:
+            log.info(
+                "[cookie_jar] Root guard: chowned %d cookie_jar file(s) "
+                "back to uid=%d (workspace owner). A prior root run had "
+                "root-owned these files, which would make the next non-root run "
+                "fail with 'database is locked'.",
+                len(repaired), target_uid,
+            )
 
     # -- internals ----------------------------------------------------------
 

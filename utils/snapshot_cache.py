@@ -113,11 +113,14 @@ class SnapshotStore:
             return
         if target_uid == 0:
             return
+        import stat
         needs_repair = False
         for f in (db_p, db_p.with_name(db_p.name + "-wal"),
-                  db_p.with_name(db_p.name + "-shm")):
+                  db_p.with_name(db_p.name + "-shm"),
+                  db_p.with_name(db_p.name + "-journal")):
             try:
-                if f.exists() and f.stat().st_uid == 0:
+                st = os.lstat(f)
+                if stat.S_ISREG(st.st_mode) and st.st_uid == 0:
                     needs_repair = True
                     break
             except OSError:
@@ -125,18 +128,10 @@ class SnapshotStore:
         if not needs_repair:
             return
         if os.geteuid() == 0:
-            try:
-                import subprocess
-                for f in (db_p, db_p.with_name(db_p.name + "-wal"),
-                          db_p.with_name(db_p.name + "-shm")):
-                    if f.exists():
-                        subprocess.run(
-                            ["chown", f"{target_uid}:{target_gid}", str(f)],
-                            check=False, capture_output=True, timeout=5,
-                        )
-            except Exception:
-                logging.getLogger(__name__).debug(
-                    "swallowed exception in _repair_ownership_if_needed", exc_info=True)
+            from utils.state_perms import repair_root_owned_sqlite
+            repair_root_owned_sqlite(
+                db_p, target_uid=target_uid, target_gid=target_gid
+            )
         else:
             logger.warning(
                 "[snapshots] %s is root-owned but the framework runs as "

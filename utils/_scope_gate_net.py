@@ -185,6 +185,8 @@ def _range_endpoints(spec: str) -> tuple[Any, Any] | None:
         return None
     if lo.version != hi.version:
         return None
+    if isinstance(lo, ipaddress.IPv6Address) and lo.ipv4_mapped is not None and isinstance(hi, ipaddress.IPv6Address) and hi.ipv4_mapped is not None:
+        lo, hi = lo.ipv4_mapped, hi.ipv4_mapped
     return (lo, hi) if int(lo) <= int(hi) else (hi, lo)
 
 
@@ -219,7 +221,13 @@ def _spec_to_checkable(spec: str) -> tuple[str | None, bool]:
     """
     spec = spec.strip()
     if "://" in spec:
-        host = urlparse(spec).hostname
+        parsed = urlparse(spec)
+        # RFC 3986 vs WHATWG divergence: curl/browsers treat '\' in the
+        # authority as '/', so 'https://evil.com\@in-scope.example/' routes
+        # to evil.com while urlparse returns 'in-scope.example'. Fail closed.
+        if "\\" in parsed.netloc:
+            return (None, False)
+        host = parsed.hostname
         return (host, False) if host else (None, False)
     if _is_cidr(spec):
         try:

@@ -58,23 +58,33 @@ def reconcile_sqlite_modes(db_path: str | os.PathLike[str], *, group_rw: int = 0
     """
     _group_read = 0o040
     p = Path(db_path)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
     for suffix in ("", "-wal", "-shm", "-journal"):
         f = p.with_name(p.name + suffix)
+        fd: int | None = None
         try:
-            if f.is_symlink() or not f.exists():
+            fd = os.open(f, os.O_RDONLY | o_nofollow | o_nonblock)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
                 continue
-            mode = f.stat().st_mode & 0o777
+            mode = st.st_mode & 0o777
             target = (mode | group_rw | _group_read) & ~0o007
             if target != mode:
-                f.chmod(target)
+                os.fchmod(fd, target)
+        except FileNotFoundError:
+            continue
         except OSError:
             # Non-owner lane (deb: operator vs daharness service user),
-            # read-only mount, vanished sidecar — the owner lane's open
-            # or the postinst sweep is the layer that heals those; this
-            # call must never break the store it is hardening.
+            # read-only mount, vanished sidecar, symlink (ELOOP) — the owner
+            # lane's open or the postinst sweep is the layer that heals those;
+            # this call must never break the store it is hardening.
             logger.debug(
                 "state_perms: could not reconcile modes on %s", f, exc_info=True
             )
+        finally:
+            if fd is not None:
+                os.close(fd)
 
 
 def repair_root_owned_sqlite(
@@ -86,19 +96,21 @@ def repair_root_owned_sqlite(
     """Chown root-owned regular SQLite DB files (``-wal``/``-shm``/``-journal``)
     back to ``target_uid:target_gid`` without following symlinks.
 
-    Uses ``O_NOFOLLOW`` + ``fstat`` + ``fchown`` so group members in a shared
-    setgid state directory cannot redirect a root ``chown`` via a symlink or
-    TOCTOU swap.  Returns ``(repaired, failed)`` lists of paths.
+    Uses ``O_NOFOLLOW | O_NONBLOCK`` + ``fstat`` + ``fchown`` so group members
+    in a shared setgid state directory cannot redirect a root ``chown`` via a
+    symlink, TOCTOU swap, or named pipe.  Returns ``(repaired, failed)`` lists
+    of paths.
     """
     repaired: list[Path] = []
     failed: list[Path] = []
     p = Path(db_path)
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
     for suffix in ("", "-wal", "-shm", "-journal"):
         f = p.with_name(p.name + suffix)
         fd: int | None = None
         try:
-            fd = os.open(f, os.O_RDONLY | o_nofollow)
+            fd = os.open(f, os.O_RDONLY | o_nofollow | o_nonblock)
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_uid != 0:
                 continue

@@ -86,12 +86,15 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import os
 import re
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 from constants import framework_tool, resolve_workspace_root
 from utils._scope_gate_disabled import (
@@ -172,25 +175,89 @@ def _write_state(state: dict[str, Any]) -> None:
         except OSError:
             pass
         raise
-    _CACHE["mtime"] = p.stat().st_mtime
+    _CACHE["mtime"] = p.stat().st_mtime_ns
     _CACHE["state"] = state
+
+
+def _corrupt_state(reason: str) -> dict[str, Any]:
+    return {"__corrupt__": True, "__error__": reason}
+
+
+def _is_corrupt_state(state: Any) -> bool:
+    return isinstance(state, dict) and bool(state.get("__corrupt__"))
+
+
+def _unwrap_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Unwrap IPv4-mapped IPv6 addresses (e.g. ``::ffff:10.0.0.1``) to IPv4."""
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def _canonical_ip_str(value: str) -> str | None:
+    """Return canonical IP string (with IPv4-mapped IPv6 unwrapped), or None."""
+    try:
+        return str(_unwrap_ip(ipaddress.ip_address(value.strip())))
+    except ValueError:
+        return None
+
+
+def _ip_in_allowlist(ip_str: str, allowlist: dict[str, str]) -> tuple[bool, str]:
+    """Return ``(True, reason)`` if ``ip_str`` matches an exact or CIDR blessing."""
+    raw = ip_str.strip()
+    if raw in allowlist:
+        host = allowlist.get(raw) or ""
+        return True, f"in operator allowlist ({host})" if host else "in operator allowlist"
+    try:
+        addr = _unwrap_ip(ipaddress.ip_address(raw))
+    except ValueError:
+        return False, ""
+    canon = str(addr)
+    if canon in allowlist:
+        host = allowlist.get(canon) or ""
+        return True, f"in operator allowlist ({host})" if host else "in operator allowlist"
+    for net_str, net_host in allowlist.items():
+        if "/" not in net_str:
+            continue
+        try:
+            blessed = ipaddress.ip_network(net_str, strict=False)
+        except ValueError:
+            logger.debug("scope_gate: ignoring malformed allowlist CIDR %r", net_str)
+            continue
+        if addr in blessed:
+            return True, (
+                f"in operator allowlist CIDR {net_str}"
+                + (f" ({net_host})" if net_host else "")
+            )
+    return False, ""
 
 
 def _load_state() -> dict[str, Any] | None:
     """Return the armed-state dict, or None when disarmed (no file).
 
+    When the state file exists but cannot be read or parsed, returns a
+    corrupt-state sentinel so callers fail CLOSED instead of silently
+    falling back to disarmed lab mode.
+
     Mtime-checked so a REPL write is picked up by a separate process (Brain)
     on the very next call without a stale in-memory copy.
     """
     p = _state_path()
-    if not p.is_file():
+    try:
+        st = p.stat()
+    except FileNotFoundError:
         _CACHE["mtime"] = None
         _CACHE["state"] = None
         return None
-    try:
-        mtime = p.stat().st_mtime
-    except OSError:
-        return None
+    except OSError as exc:
+        return _corrupt_state(
+            f"armed scope file {p} exists but could not be stated ({exc}); refusing fail-closed"
+        )
+    if not p.is_file():
+        return _corrupt_state(
+            f"armed scope path {p} is not a regular file; refusing fail-closed"
+        )
+    mtime = st.st_mtime_ns
     # .get(), not []: the cache may have been externally cleared (tests do
     # _CACHE.clear() in teardown). An empty cache must be a cache miss, not
     # a KeyError — the mtime check is an optimization, not an invariant
@@ -198,9 +265,16 @@ def _load_state() -> dict[str, Any] | None:
     if _CACHE.get("mtime") == mtime and _CACHE.get("state") is not None:
         return _CACHE["state"]
     try:
-        state = json.loads(p.read_text())
-    except (OSError, json.JSONDecodeError):
-        return None
+        state = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        return _corrupt_state(
+            f"armed scope file {p} is unreadable or contains invalid JSON ({exc}); "
+            "refusing fail-closed (repair or run 'scope off' to disarm)"
+        )
+    if not isinstance(state, dict):
+        return _corrupt_state(
+            f"armed scope file {p} did not contain a JSON object; refusing fail-closed"
+        )
     _CACHE["mtime"] = mtime
     _CACHE["state"] = state
     return state
@@ -250,25 +324,16 @@ def _check_one(
         return True, "unparseable target (non-strict); not gated"
 
     checkable = checkable.strip()
+    canon_ip = _canonical_ip_str(checkable)
+    if canon_ip is not None:
+        checkable = canon_ip
 
     ip_boundary = bool(state.get("ip_boundary"))
-    # Tier 1: operator-blessed allowlist (IPs; authoritative, CDN-safe).
+    # Tier 1: operator-blessed allowlist (exact IPs + CIDR lab subnets).
     allowlist: dict[str, str] = state.get("allowlist") or {}
-    if checkable in allowlist:
-        host = allowlist.get(checkable) or ""
-        return True, f"in operator allowlist ({host})" if host else "in operator allowlist"
-    # CIDR blessings (lab subnets): any blessed network containing the
-    # target IP counts as an allowlist hit.
-    try:
-        _check_ip = ipaddress.ip_address(checkable)
-        for _net_str, _net_host in allowlist.items():
-            if "/" in _net_str and _check_ip in ipaddress.ip_network(_net_str):
-                return True, (
-                    f"in operator allowlist CIDR {_net_str}"
-                    + (f" ({_net_host})" if _net_host else "")
-                )
-    except ValueError:
-        pass  # checkable isn't an IP; fall through to hostname tiers
+    allowed_hit, allowed_reason = _ip_in_allowlist(checkable, allowlist)
+    if allowed_hit:
+        return True, allowed_reason
 
     # Tier 1b: operator-blessed hostnames (vhost lanes).  The operator asserts
     # the hostname->IP mapping explicitly via add_host (REPL-only); the gate
@@ -324,7 +389,10 @@ def _check_one(
                     f"Bless the resolved IP with 'scope add-ip <ip> <hostname>' "
                     f"or re-arm without --ip-boundary.",
                 )
-            outside = [ip for ip in resolved if ip not in allowlist]
+            outside = [
+                ip for ip in resolved
+                if not _ip_in_allowlist(ip, allowlist)[0]
+            ]
             if outside:
                 return (
                     False,
@@ -417,24 +485,39 @@ def _check_broad(spec: str, state: dict[str, Any]) -> tuple[bool, str]:
             except TypeError:
                 continue  # mixed v4/v6
         manifest = _load_manifest(handle, platform)
-        if manifest is not None:
-            from auxiliaries.program_scope import _find_match
-            # First: is it explicitly OOS?
-            if _find_match(spec.strip(), manifest.get("out_of_scope_assets", [])):
-                return False, f"{spec} matches an explicitly out-of-scope asset; refused"
-            # Subnet of an in-scope CIDR asset?
-            for a in manifest.get("in_scope", []):
-                if (a.get("asset_type") or "").upper() in ("CIDR", "IP", "IP_ADDRESS"):
-                    ident = (a.get("asset_identifier") or "").strip()
-                    try:
-                        asset_net = ipaddress.ip_network(ident, strict=False)
-                    except ValueError:
-                        continue
-                    try:
-                        if net.subnet_of(asset_net):
-                            return True, f"{spec} is within in-scope CIDR asset {ident}"
-                    except TypeError:
-                        continue  # mixed v4/v6
+        if manifest is None:
+            return (
+                False,
+                f"scope armed for {handle!r}/{platform} but manifest not loadable; "
+                f"refusing. Run 'scope off' to disarm, or reload the program scope.",
+            )
+        from auxiliaries.program_scope import _find_match
+        out_assets = manifest.get("out_of_scope_assets", [])
+        # First: is it explicitly OOS (exact match or overlapping CIDR/IP)?
+        if _find_match(spec.strip(), out_assets):
+            return False, f"{spec} matches an explicitly out-of-scope asset; refused"
+        for a in out_assets:
+            if (a.get("asset_type") or "").upper() in ("CIDR", "IP", "IP_ADDRESS"):
+                ident = (a.get("asset_identifier") or "").strip()
+                try:
+                    oos_net = ipaddress.ip_network(ident, strict=False)
+                except ValueError:
+                    continue
+                if net.version == oos_net.version and net.overlaps(oos_net):
+                    return (
+                        False,
+                        f"{spec} overlaps explicitly out-of-scope asset {ident}; refused",
+                    )
+        # Subnet of an in-scope CIDR asset?
+        for a in manifest.get("in_scope", []):
+            if (a.get("asset_type") or "").upper() in ("CIDR", "IP", "IP_ADDRESS"):
+                ident = (a.get("asset_identifier") or "").strip()
+                try:
+                    asset_net = ipaddress.ip_network(ident, strict=False)
+                except ValueError:
+                    continue
+                if net.version == asset_net.version and net.subnet_of(asset_net):
+                    return True, f"{spec} is within in-scope CIDR asset {ident}"
         if strict:
             return (
                 False,
@@ -461,7 +544,8 @@ def _check_broad(spec: str, state: dict[str, Any]) -> tuple[bool, str]:
             except ValueError:
                 continue
             if (
-                int(lo) >= int(net.network_address)
+                lo.version == net.version
+                and int(lo) >= int(net.network_address)
                 and int(hi) <= int(net.broadcast_address)
             ):
                 return True, (
@@ -509,6 +593,8 @@ def check_send(dst_ip: str | None) -> tuple[bool, str]:
     state = _load_state()
     if state is None:
         return True, "no scope armed (lab mode)"
+    if _is_corrupt_state(state):
+        return False, state.get("__error__", "armed scope state is corrupt; refusing fail-closed")
     if dst_ip is None or not _is_gated_target(dst_ip):
         return True, "non-routable/local destination; not scope-gated"
     return _check_one(dst_ip, state)
@@ -525,6 +611,8 @@ def check_scan(target: str | None) -> tuple[bool, str]:
     state = _load_state()
     if state is None:
         return True, "no scope armed (lab mode)"
+    if _is_corrupt_state(state):
+        return False, state.get("__error__", "armed scope state is corrupt; refusing fail-closed")
 
     raw = (target or "").strip()
     if not raw:
@@ -538,18 +626,19 @@ def check_scan(target: str | None) -> tuple[bool, str]:
     # hosts/URLs, not '["cctv.htb"]' plumbing (cctv.htb incident 2026-10-31).
     raw = unwrap_list_shaped_target(raw)
 
-    # Keep a URL whole (it may contain characters that look like separators);
-    # otherwise split nmap/masscan-style "host1 host2,10.0.0.0/24" lists,
-    # first expanding octet-list commas ('a.b.c.d,e,f') to full IPs so
-    # shorthand lists validate like their fully-qualified equivalents.
-    if "://" in raw:
-        specs = [raw]
-    else:
-        specs = [
-            s.strip()
-            for s in re.split(r"[\s,]+", _expand_comma_shorthand(raw))
-            if s.strip()
-        ]
+    # Split on whitespace first so multi-URL or mixed lists ('10.0.0.1
+    # http://evil.com') always validate every target. Keep individual URLs
+    # whole (query strings may contain commas); for non-URL tokens, expand
+    # octet-list commas ('a.b.c.d,e,f') and split on commas.
+    specs: list[str] = []
+    for tok in raw.split():
+        if "://" in tok:
+            specs.append(tok)
+        else:
+            for part in re.split(r",+", _expand_comma_shorthand(tok)):
+                part = part.strip()
+                if part:
+                    specs.append(part)
 
     warnings: list[str] = []
     for spec in specs:
@@ -646,7 +735,7 @@ def arm(
     # PRE-arm state before _write_state clobbers it.
     prior_disabled: list[str] = []
     _prior = _load_state()
-    if isinstance(_prior, dict):
+    if isinstance(_prior, dict) and not _is_corrupt_state(_prior):
         prior_disabled = list(_prior.get("disabled_tools") or [])
 
     state = {
@@ -702,6 +791,8 @@ def add_ip(ip: str, hostname: str = "") -> dict[str, Any]:
     state = _load_state()
     if state is None:
         return {"ok": False, "error": "no scope armed; run 'scope on <handle>' first"}
+    if _is_corrupt_state(state):
+        return {"ok": False, "error": state.get("__error__", "armed scope state is corrupt")}
     ip = (ip or "").strip()
     if not ip:
         return {"ok": False, "error": "ip is required"}
@@ -715,7 +806,7 @@ def add_ip(ip: str, hostname: str = "") -> dict[str, Any]:
             return {"ok": False, "error": f"{ip!r} is not a valid CIDR network"}
     else:
         try:
-            ipaddress.ip_address(ip)
+            ip = str(_unwrap_ip(ipaddress.ip_address(ip)))
         except ValueError:
             return {
                 "ok": False,
@@ -749,6 +840,8 @@ def add_host(hostname: str, ip: str) -> dict[str, Any]:
     state = _load_state()
     if state is None:
         return {"ok": False, "error": "no scope armed; run 'scope on <handle>' first"}
+    if _is_corrupt_state(state):
+        return {"ok": False, "error": state.get("__error__", "armed scope state is corrupt")}
     hostname = (hostname or "").strip().lower().rstrip(".")
     ip = (ip or "").strip()
     if not hostname or not ip:
@@ -766,7 +859,7 @@ def add_host(hostname: str, ip: str) -> dict[str, Any]:
     ):
         return {"ok": False, "error": f"{hostname!r} does not look like a bare hostname"}
     try:
-        ipaddress.ip_address(ip)
+        ip = str(_unwrap_ip(ipaddress.ip_address(ip)))
     except ValueError:
         return {"ok": False, "error": f"{ip!r} is not a valid IP address"}
     if ip not in (state.get("allowlist") or {}):
@@ -793,6 +886,8 @@ def remove_host(hostname: str) -> dict[str, Any]:
     state = _load_state()
     if state is None:
         return {"ok": False, "error": "no scope armed"}
+    if _is_corrupt_state(state):
+        return {"ok": False, "error": state.get("__error__", "armed scope state is corrupt")}
     blessed = state.get("blessed_hosts") or {}
     key = (hostname or "").strip().lower().rstrip(".")
     if key not in blessed:
@@ -809,6 +904,18 @@ def remove_ip(ip: str) -> dict[str, Any]:
     state = _load_state()
     if state is None:
         return {"ok": False, "error": "no scope armed"}
+    if _is_corrupt_state(state):
+        return {"ok": False, "error": state.get("__error__", "armed scope state is corrupt")}
+    ip = (ip or "").strip()
+    if "/" in ip:
+        try:
+            ip = str(ipaddress.ip_network(ip, strict=False))
+        except ValueError:
+            pass
+    else:
+        canon = _canonical_ip_str(ip)
+        if canon is not None:
+            ip = canon
     allowlist = state.get("allowlist") or {}
     if ip not in allowlist:
         return {"ok": False, "error": f"{ip} not in allowlist"}
@@ -832,6 +939,8 @@ def list_ips() -> dict[str, Any]:
     state = _load_state()
     if state is None:
         return {"ok": True, "armed": False, "allowlist": {}}
+    if _is_corrupt_state(state):
+        return {"ok": False, "armed": True, "allowlist": {}, "error": state.get("__error__", "armed scope state is corrupt")}
     return {"ok": True, "armed": True, "allowlist": state.get("allowlist") or {}}
 
 
@@ -839,6 +948,8 @@ def status() -> dict[str, Any]:
     state = _load_state()
     if state is None:
         return {"ok": True, "armed": False, "message": "disarmed (lab mode — tools unrestricted)"}
+    if _is_corrupt_state(state):
+        return {"ok": False, "armed": True, "error": state.get("__error__", "armed scope state is corrupt")}
     out: dict[str, Any] = {
         "ok": True,
         "armed": True,

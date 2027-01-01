@@ -110,31 +110,91 @@ def _packet_to_hex(packet: scapy.Packet) -> str:
     return bytes(packet).hex()
 
 
+def _looks_like_valid_ether_frame(frame: scapy.Packet, raw: bytes) -> bool:
+    """Validate structural sanity of an ``Ether(raw)`` parse.
+
+    Prevents bare L3 IPv4 packets whose ``src_ip`` bytes at offsets 12-13
+    coincidentally match a real EtherType (e.g. ``8.0.x.x`` → ``0x0800``,
+    ``8.6.x.x`` → ``0x0806``, ``129.0.x.x`` → ``0x8100``, ``134.221.x.x`` →
+    ``0x86dd``) from being misparsed as Ethernet frames and bypassing the
+    destination-IP scope gate.
+    """
+    if len(raw) < 14:
+        return False
+    header_len = 14
+    layer: scapy.Packet | None = frame
+    eth_type = getattr(frame, "type", None)
+    vlan_hops = 0
+    while isinstance(layer, Ether) or isinstance(layer, Dot1Q):
+        nxt = layer.payload
+        if isinstance(nxt, Dot1Q):
+            vlan_hops += 1
+            if vlan_hops > 4:
+                return False
+            header_len += 4
+            eth_type = getattr(nxt, "type", None)
+            layer = nxt
+        else:
+            layer = nxt
+            break
+    payload_len = len(raw) - header_len
+    if payload_len <= 0:
+        return False
+    if isinstance(layer, IP):
+        ip_len = getattr(layer, "len", None)
+        ihl = getattr(layer, "ihl", None)
+        return (
+            eth_type == 0x0800
+            and getattr(layer, "version", None) == 4
+            and ihl is not None
+            and ihl >= 5
+            and payload_len >= ihl * 4
+            and ip_len is not None
+            and ip_len >= ihl * 4
+            and ip_len <= payload_len
+        )
+    if isinstance(layer, IPv6):
+        plen = getattr(layer, "plen", None)
+        return (
+            eth_type == 0x86DD
+            and getattr(layer, "version", None) == 6
+            and payload_len >= 40
+            and plen is not None
+            and 40 + plen <= payload_len
+        )
+    if isinstance(layer, ARP):
+        return (
+            eth_type == 0x0806
+            and payload_len >= 28
+            and getattr(layer, "hwlen", 0) in (6, 8)
+            and getattr(layer, "plen", 0) in (4, 16)
+            and getattr(layer, "op", 0) in (1, 2, 3, 4)
+        )
+    if DHCP in frame:
+        return eth_type == 0x0800
+    return False
+
+
 def _packet_from_hex(hex_string: str) -> scapy.Packet:
     """Reconstruct a packet from a hex string.
 
     Discriminates L2 (Ethernet frame) from L3 (bare IP) by attempting an
-    ``Ether`` parse and checking for a recognised network layer — NOT by the
-    first byte's nibble.  The high nibble of a destination MAC collides with
-    the IPv4 version nibble: Apple ``4c:…``, Cisco ``40:``/``48:`` OUIs all
-    start ``4x:``, so the old ``(raw[0] >> 4) == 4`` test silently misparsed
-    real frames as garbage IP (e.g. ``4c:1f:cc:…`` → ``8.0.69.0 > 0.47.0.1
-    ah frag:17``) with no exception, producing a packet that could never be
-    sent or dissected meaningfully.
+    ``Ether`` parse and checking for a recognised, structurally valid network
+    layer — NOT by the first byte's nibble.  The high nibble of a destination
+    MAC collides with the IPv4 version nibble: Apple ``4c:…``, Cisco
+    ``40:``/``48:`` OUIs all start ``4x:``, so the old ``(raw[0] >> 4) == 4``
+    test silently misparsed real frames as garbage IP (e.g. ``4c:1f:cc:…`` →
+    ``8.0.69.0 > 0.47.0.1 ah frag:17``) with no exception, producing a packet
+    that could never be sent or dissected meaningfully.
 
-    A bare L3 craft output (``IP()/…``, first byte ``0x45``) mis-parses
-    under ``Ether`` with a garbage EtherType, so none of the recognised
-    layers appear and we fall through to the ``IP`` parse (version nibble 6
-    routes to ``IPv6`` — a bare IPv6 packet fed to ``IP()`` silently misparses
-    as garbage IPv4).  An L2 frame carrying IP/IPv6/ARP/DHCP/VLAN parses
-    cleanly under ``Ether`` and is returned
-    as-is.  This keeps the round-trip consistent with
-    :meth:`PacketUtils.import_packet_hex`, which delegates here.
+    A bare L3 craft output (``IP()/…``, first byte ``0x45``) either lacks a
+    recognised layer or fails :func:`_looks_like_valid_ether_frame`, so we
+    fall through to the ``IP``/``IPv6`` parse.
     """
     raw = bytes.fromhex(hex_string.strip())
     try:
         frame = Ether(raw)
-        if IP in frame or IPv6 in frame or ARP in frame or DHCP in frame or Dot1Q in frame:
+        if _looks_like_valid_ether_frame(frame, raw):
             return frame
     except Exception:
         logging.getLogger(__name__).debug("swallowed exception in _packet_from_hex", exc_info=True)

@@ -893,18 +893,20 @@ class JobStore:
                 return {"deleted": 0, "skipped": "interval"}
             _LOG_GC_LAST = time.time()
         cutoff = time.time() - gc_hours * 3600
+        import stat as _stat
         deleted = 0
         try:
             for tool_dir in self.jobs_dir.iterdir():
                 try:
-                    if not tool_dir.is_dir():
-                        continue  # jobs.db / WAL sidecars
+                    tst = tool_dir.lstat()
+                    if not _stat.S_ISDIR(tst.st_mode):
+                        continue  # skip symlinks, jobs.db, WAL sidecars
                     for log in tool_dir.iterdir():
                         try:
-                            st = log.stat()
+                            st = log.lstat()
                         except OSError:
                             continue
-                        if not log.is_file() or st.st_mtime > cutoff:
+                        if not _stat.S_ISREG(st.st_mode) or st.st_mtime > cutoff:
                             continue
                         try:
                             log.unlink()

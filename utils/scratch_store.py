@@ -32,13 +32,17 @@ stated policy (the model is told what was dropped).
 from __future__ import annotations
 
 import gzip
+import hashlib
+import io
 import json
 import logging
 import os
 import re
 import secrets
 import sqlite3
+import stat
 import time
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -180,15 +184,17 @@ class ScratchStore:
         is_root = os.geteuid() == 0
         files_to_check = [
             db_p,
-            db_p.with_suffix(".db-wal"),
-            db_p.with_suffix(".db-shm"),
+            db_p.with_name(db_p.name + "-wal"),
+            db_p.with_name(db_p.name + "-shm"),
+            db_p.with_name(db_p.name + "-journal"),
             self.data_dir,
         ]
 
         needs_repair = False
         for f in files_to_check:
             try:
-                if f.exists() and f.stat().st_uid == 0:
+                st = os.lstat(f)
+                if (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)) and st.st_uid == 0:
                     needs_repair = True
                     break
             except OSError:
@@ -210,32 +216,47 @@ class ScratchStore:
             )
             return
 
-        # We're root and the files are root-owned but the workspace owner is
-        # non-root — chown everything back.
-        import subprocess
+        # We're root and the files are root-owned while the workspace owner is
+        # non-root — repair DB + sidecars with the canonical symlink-proof helper,
+        # then chown data_dir + regular payload files via O_NOFOLLOW + fchown.
+        from utils.state_perms import repair_root_owned_sqlite
 
-        chown_spec = f"{target_uid}:{target_gid}"
-        for f in files_to_check:
-            if f.exists():
-                try:
-                    subprocess.run(
-                        ["chown", chown_spec, str(f)],
-                        check=False, capture_output=True, timeout=5,
-                    )
-                except Exception:
-                    # best-effort; projection degrades gracefully
-                    logging.getLogger(__name__).debug(
-                        "swallowed exception in _repair_ownership_if_needed", exc_info=True)
-
-        # Also chown the data dir contents (compressed payloads).
+        repair_root_owned_sqlite(
+            db_p, target_uid=target_uid, target_gid=target_gid
+        )
+        o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+        o_nonblock = getattr(os, "O_NONBLOCK", 0)
         try:
-            subprocess.run(
-                ["chown", "-R", chown_spec, str(self.data_dir)],
-                check=False, capture_output=True, timeout=10,
+            dir_fd = os.open(self.data_dir, os.O_RDONLY | o_nofollow)
+            try:
+                dst = os.fstat(dir_fd)
+                if stat.S_ISDIR(dst.st_mode) and dst.st_uid == 0:
+                    os.fchown(dir_fd, target_uid, target_gid)
+            finally:
+                os.close(dir_fd)
+            for entry in os.scandir(self.data_dir):
+                fd: int | None = None
+                try:
+                    fd = os.open(entry.path, os.O_RDONLY | o_nofollow | o_nonblock)
+                    st = os.fstat(fd)
+                    if stat.S_ISREG(st.st_mode) and st.st_uid == 0:
+                        os.fchown(fd, target_uid, target_gid)
+                except OSError:
+                    # Includes ELOOP (symlink rejected by O_NOFOLLOW).
+                    log.debug(
+                        "swallowed exception in _repair_ownership_if_needed for %s",
+                        entry.path,
+                        exc_info=True,
+                    )
+                finally:
+                    if fd is not None:
+                        os.close(fd)
+        except OSError:
+            log.debug(
+                "swallowed exception in _repair_ownership_if_needed for %s",
+                self.data_dir,
+                exc_info=True,
             )
-        except Exception:
-            logging.getLogger(__name__).debug(
-                "swallowed exception in _repair_ownership_if_needed", exc_info=True)
 
         log.info(
             "[scratch] Root guard: chowned scratch DB + WAL + SHM + data dir "
@@ -465,20 +486,84 @@ class ScratchStore:
                 "error": f"scratch reference {scratch_ref!r} has expired",
             }
 
-        payload_path = Path(row["payload_path"])
-        if not payload_path.is_file():
+        payload_path = self._payload_path(row["id"])
+        if payload_path is None:
+            logging.warning(
+                "scratch row id %r rejected by payload path validator", row["id"]
+            )
+            return {
+                "status": "error",
+                "error": f"scratch payload corrupted for {scratch_ref!r}",
+            }
+
+        # Open without following symlinks or blocking on FIFOs, verify regular
+        # file, bound compressed read + gzip decode (bomb guard), and verify
+        # SHA-256 against the metadata row (mirrors rust/scratch).
+        o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+        o_nonblock = getattr(os, "O_NONBLOCK", 0)
+        max_compressed = max(_MAX_PAYLOAD_BYTES * 2, 1024 * 1024)
+        fd: int | None = None
+        try:
+            fd = os.open(payload_path, os.O_RDONLY | o_nofollow | o_nonblock)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return {
+                    "status": "error",
+                    "error": f"scratch payload corrupted for {scratch_ref!r}",
+                }
+            if st.st_size > max_compressed:
+                return {
+                    "status": "error",
+                    "error": f"scratch payload corrupted for {scratch_ref!r}",
+                }
+            with os.fdopen(fd, "rb") as fh:
+                fd = None
+                compressed = fh.read(max_compressed + 1)
+            if len(compressed) > max_compressed:
+                return {
+                    "status": "error",
+                    "error": f"scratch payload corrupted for {scratch_ref!r}",
+                }
+            expected_sha = (row["sha256"] or "").strip().lower()
+            actual_sha = hashlib.sha256(compressed).hexdigest()
+            if expected_sha and actual_sha != expected_sha:
+                logging.error(
+                    "scratch payload sha256 mismatch for ref %r (expected %s, got %s)",
+                    scratch_ref,
+                    expected_sha,
+                    actual_sha,
+                )
+                return {
+                    "status": "error",
+                    "error": f"scratch payload corrupted for {scratch_ref!r}",
+                }
+            with gzip.GzipFile(fileobj=io.BytesIO(compressed), mode="rb") as gz:
+                raw = gz.read(_MAX_PAYLOAD_BYTES + 1)
+            if len(raw) > _MAX_PAYLOAD_BYTES:
+                logging.error(
+                    "scratch payload exceeded uncompressed cap (%d bytes) for ref %r",
+                    _MAX_PAYLOAD_BYTES,
+                    scratch_ref,
+                )
+                return {
+                    "status": "error",
+                    "error": f"scratch payload corrupted for {scratch_ref!r}",
+                }
+            result = json.loads(raw.decode("utf-8"))
+        except FileNotFoundError:
             self._delete_entry(row)
             return {
                 "status": "error",
                 "error": f"scratch payload file missing for {scratch_ref!r}",
             }
-
-        # Decompress + deserialize.
-        try:
-            with gzip.open(payload_path, "rb") as fh:
-                raw = fh.read()
-            result = json.loads(raw.decode("utf-8"))
-        except (OSError, json.JSONDecodeError, gzip.BadGzipFile):
+        except (
+            OSError,
+            json.JSONDecodeError,
+            gzip.BadGzipFile,
+            EOFError,
+            zlib.error,
+            UnicodeDecodeError,
+        ):
             logging.exception(
                 "scratch payload corrupted for ref %r at %s",
                 scratch_ref,
@@ -488,6 +573,9 @@ class ScratchStore:
                 "status": "error",
                 "error": f"scratch payload corrupted for {scratch_ref!r}",
             }
+        finally:
+            if fd is not None:
+                os.close(fd)
 
         # Apply field selection first (reduces work for filter/regex).
         fields_note = None
@@ -593,12 +681,20 @@ class ScratchStore:
         self._harden_db_files()
         return len(rows)
 
+    def _payload_path(self, scratch_id: str) -> Path | None:
+        """Derive the on-disk payload path strictly from a validated hex id."""
+        if not isinstance(scratch_id, str) or not re.fullmatch(r"[0-9a-f]{8,64}", scratch_id):
+            return None
+        return self.data_dir / f"{scratch_id}.json.gz"
+
     def _delete_entry(self, row: sqlite3.Row) -> None:
-        """Delete one entry's metadata + payload file."""
+        """Delete one entry's metadata + payload file (never trusts DB path)."""
         try:
-            payload_path = Path(row["payload_path"])
-            if payload_path.is_file():
-                payload_path.unlink()
+            payload_path = self._payload_path(row["id"])
+            if payload_path is not None:
+                st = os.lstat(payload_path)
+                if stat.S_ISREG(st.st_mode):
+                    payload_path.unlink()
         except OSError:
             pass
         with self.conn:

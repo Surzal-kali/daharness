@@ -29,13 +29,64 @@ from contextlib import contextmanager
 from pathlib import Path
 import time
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import requests
 
 from utils.scope_gate import ScopeGateError, check_scan
 
 _REDIRECT_CODES = {301, 302, 303, 307, 308}
+_CROSS_ORIGIN_DROP_HEADERS = frozenset({
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "host",
+})
+
+
+def _origin_of(url: str) -> tuple[str, str, int | None]:
+    """Return normalized ``(scheme, hostname, effective_port)`` for origin checks."""
+    p = urlparse(url)
+    scheme = p.scheme.lower()
+    host = (p.hostname or "").lower()
+    port = p.port
+    if port is None:
+        if scheme == "http":
+            port = 80
+        elif scheme == "https":
+            port = 443
+    return scheme, host, port
+
+
+def _next_redirect_url(current: str, location: str, hop_num: int) -> str:
+    """Resolve and validate a redirect ``Location`` header fail-closed."""
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in location):
+        raise ScopeGateError(
+            f"scope gate: redirect Location contains control characters (redirect hop {hop_num})"
+        )
+    nxt = urljoin(current, location)
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in nxt):
+        raise ScopeGateError(
+            f"scope gate: resolved redirect URL contains control characters (redirect hop {hop_num})"
+        )
+    parsed = urlparse(nxt)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ScopeGateError(
+            f"scope gate: unsupported redirect scheme {parsed.scheme!r} (redirect hop {hop_num})"
+        )
+    return nxt
+
+
+def _strip_cross_origin_headers(
+    headers: dict[str, str] | None, current: str, nxt: str
+) -> dict[str, str] | None:
+    """Drop credential/routing headers when redirecting to a different origin."""
+    if not headers or _origin_of(current) == _origin_of(nxt):
+        return headers
+    return {
+        k: v for k, v in headers.items()
+        if k.lower() not in _CROSS_ORIGIN_DROP_HEADERS
+    }
 
 @contextmanager
 def gated_get_stream(
@@ -61,6 +112,7 @@ def gated_get_stream(
     current = (url or "").strip()
     if not current:
         raise ScopeGateError("scope gate: empty URL")
+    cur_headers = headers
     own_session = session is None
     if own_session:
         session = requests.Session()
@@ -73,7 +125,7 @@ def gated_get_stream(
                 raise ScopeGateError(f"scope gate: {reason} ({where})")
             resp = session.get(
                 current,
-                headers=headers,
+                headers=cur_headers,
                 verify=verify,
                 timeout=timeout,
                 allow_redirects=False,
@@ -87,10 +139,11 @@ def gated_get_stream(
             if not location:
                 yield resp, hops
                 return
-            nxt = urljoin(current, location)
+            nxt = _next_redirect_url(current, location, len(hops))
             if nxt == current:
                 yield resp, hops
                 return
+            cur_headers = _strip_cross_origin_headers(cur_headers, current, nxt)
             # Close the intermediate 3xx response before taking the next hop.
             resp.close()
             resp = None
@@ -137,6 +190,7 @@ def gated_get(
     current = (url or "").strip()
     if not current:
         raise ScopeGateError("scope gate: empty URL")
+    cur_headers = headers
     own_session = session is None
     if own_session:
         session = requests.Session()
@@ -148,7 +202,7 @@ def gated_get(
                 raise ScopeGateError(f"scope gate: {reason} ({where})")
             resp = session.get(
                 current,
-                headers=headers,
+                headers=cur_headers,
                 verify=verify,
                 timeout=timeout,
                 allow_redirects=False,
@@ -159,9 +213,10 @@ def gated_get(
             location = resp.headers.get("Location")
             if not location:
                 return resp, hops
-            nxt = urljoin(current, location)
+            nxt = _next_redirect_url(current, location, len(hops))
             if nxt == current:  # self-redirect guard
                 return resp, hops
+            cur_headers = _strip_cross_origin_headers(cur_headers, current, nxt)
             current = nxt
         # Hops exhausted while still in scope — stop, never fire past the cap.
         raise ScopeGateError(
@@ -310,6 +365,7 @@ def gated_request(
     if not current:
         raise ScopeGateError("scope gate: empty URL")
     cur_method = (method or "GET").upper()
+    cur_headers = headers
     cur_data, cur_json, cur_params, cur_files = data, json, params, files
     own_session = session is None
     if own_session:
@@ -323,7 +379,7 @@ def gated_request(
             resp = session.request(
                 cur_method,
                 current,
-                headers=headers,
+                headers=cur_headers,
                 params=cur_params,
                 data=cur_data,
                 json=cur_json,
@@ -338,14 +394,17 @@ def gated_request(
             location = resp.headers.get("Location")
             if not location:
                 return resp, hops
-            nxt = urljoin(current, location)
+            nxt = _next_redirect_url(current, location, len(hops))
             if nxt == current:
                 return resp, hops
+            cur_headers = _strip_cross_origin_headers(cur_headers, current, nxt)
             current = nxt
+            # Original query params belong only to the request that carried them.
+            cur_params = None
             # 303 -> GET + drop body (and files); 307/308 -> preserve; 301/302 -> preserve.
             if resp.status_code == 303:
                 cur_method = "GET"
-                cur_data, cur_json, cur_params, cur_files = None, None, None, None
+                cur_data, cur_json, cur_files = None, None, None
         raise ScopeGateError(
             f"scope gate: redirect chain exceeded {max_hops} hops; "
             "stopped (all hops so far were in-scope)"

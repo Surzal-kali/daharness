@@ -1,4 +1,6 @@
+import errno
 import os
+import stat
 from constants import framework_tool
 
 # Chunk size for the backward tail read. Bigger = fewer syscalls on a huge
@@ -6,6 +8,21 @@ from constants import framework_tool
 # are requested. 8 KiB is a good middle ground (a typical log line is ~100 B,
 # so one chunk already covers ~80 lines).
 _TAIL_CHUNK = 8192
+
+
+def _open_regular_nofollow(path: str):
+    """Open ``path`` read-only without following symlinks or blocking on FIFOs."""
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, os.O_RDONLY | o_nofollow | o_nonblock)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", path)
+        return os.fdopen(fd, "rb")
+    except Exception:
+        os.close(fd)
+        raise
 
 
 def _tail_lines(path: str, lines: int) -> str:
@@ -20,7 +37,7 @@ def _tail_lines(path: str, lines: int) -> str:
     hours of stale output -- into the interpreter just to throw all but the
     tail away.
     """
-    with open(path, "rb") as f:
+    with _open_regular_nofollow(path) as f:
         f.seek(0, os.SEEK_END)
         size = f.tell()
         if size == 0:
@@ -71,11 +88,14 @@ def read_logs(log_type: str, lines: int = 50):
     if not path:
         return f"Error: Invalid log_type '{log_type}'. Use 'brain' or 'msf'."
 
-    if not os.path.exists(path):
-        return f"Error: Log file {path} does not exist."
-
     try:
         return _tail_lines(path, lines)
+    except FileNotFoundError:
+        return f"Error: Log file {path} does not exist."
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.EINVAL):
+            return f"Error: Refusing to read symlink or non-regular file {path}."
+        return f"Error reading log file: {e}"
     except Exception as e:
         return f"Error reading log file: {e}"
 

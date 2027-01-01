@@ -19,10 +19,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 from constants import resolve_workspace_root
 
@@ -42,6 +43,7 @@ _URL_FIELDS = ("embed_url", "model_base_url")
 _SECRET_FIELDS = ("embed_api_key", "model_api_key")
 
 _cache_lock = threading.Lock()
+_write_lock = threading.Lock()
 _cache_path: Path | None = None
 _cache_mtime_ns: int = -1
 _cache_data: dict[str, str] = {}
@@ -126,6 +128,42 @@ def get_override(key: str) -> str:
     return load_overrides().get(key, "")
 
 
+def _read_overrides_strict(path: Path) -> dict[str, str]:
+    """Read overrides from disk; raises ``ValueError`` if an existing file is corrupt."""
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ValueError(
+            f"Refusing to update corrupt runtime config at {path}: {exc}"
+        ) from exc
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"Refusing to update runtime config at {path}: expected JSON object"
+        )
+    cleaned: dict[str, str] = {}
+    for key in _ALLOWED_FIELDS:
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            cleaned[key] = val.strip()
+    return cleaned
+
+
+def _redact_url_for_view(raw: str) -> str:
+    """Strip any userinfo/query/fragment from URLs returned in HTTP views."""
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    if parsed.username is None and parsed.password is None and not parsed.query and not parsed.fragment:
+        return raw
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+    return urlunparse((parsed.scheme, netloc, parsed.path, "", "", ""))
+
+
 def update_overrides(patch: dict[str, Any]) -> tuple[dict[str, str], bool]:
     """Atomically apply ``patch`` to runtime overrides.
 
@@ -133,59 +171,60 @@ def update_overrides(patch: dict[str, Any]) -> tuple[dict[str, str], bool]:
     to re-index when ``embed_url`` or ``embed_model`` changed.
     """
     global _cache_path, _cache_mtime_ns, _cache_data
-    current = load_overrides()
-    before_embed = (current.get("embed_url", ""), current.get("embed_model", ""))
+    with _write_lock:
+        path = config_path()
+        current = _read_overrides_strict(path)
+        before_embed = (current.get("embed_url", ""), current.get("embed_model", ""))
 
-    for key, value in patch.items():
-        if key not in _ALLOWED_FIELDS:
-            raise ValueError(f"Unsupported runtime config field: {key!r}")
-        if value is None:
-            current.pop(key, None)
-            continue
-        if not isinstance(value, str):
-            raise ValueError(f"Runtime config field {key!r} must be a string or null")
-        clean = value.strip()
-        if not clean:
-            current.pop(key, None)
-            continue
-        if key in _URL_FIELDS:
-            clean = validate_http_url(clean, field_name=key)
-        current[key] = clean
+        for key, value in patch.items():
+            if key not in _ALLOWED_FIELDS:
+                raise ValueError(f"Unsupported runtime config field: {key!r}")
+            if value is None:
+                current.pop(key, None)
+                continue
+            if not isinstance(value, str):
+                raise ValueError(f"Runtime config field {key!r} must be a string or null")
+            clean = value.strip()
+            if not clean:
+                current.pop(key, None)
+                continue
+            if key in _URL_FIELDS:
+                clean = validate_http_url(
+                    clean, field_name=key, for_base_url=True
+                )
+            current[key] = clean
 
-    path = config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(".json.tmp")
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(current, fh, indent=2, sort_keys=True)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
-    except Exception:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+        )
+        tmp_path = Path(tmp_name)
         try:
-            tmp_path.unlink(missing_ok=True)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                os.fchmod(fh.fileno(), 0o600)
+                json.dump(current, fh, indent=2, sort_keys=True)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+        try:
+            mtime_ns = path.stat().st_mtime_ns
         except OSError:
-            pass
-        raise
+            mtime_ns = -1
 
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+        with _cache_lock:
+            _cache_path = path
+            _cache_mtime_ns = mtime_ns
+            _cache_data = dict(current)
 
-    try:
-        mtime_ns = path.stat().st_mtime_ns
-    except OSError:
-        mtime_ns = -1
-
-    with _cache_lock:
-        _cache_path = path
-        _cache_mtime_ns = mtime_ns
-        _cache_data = dict(current)
-
-    after_embed = (current.get("embed_url", ""), current.get("embed_model", ""))
-    return dict(current), before_embed != after_embed
+        after_embed = (current.get("embed_url", ""), current.get("embed_model", ""))
+        return dict(current), before_embed != after_embed
 
 
 def masked_view() -> dict[str, Any]:
@@ -194,21 +233,23 @@ def masked_view() -> dict[str, Any]:
     embed_url_env = os.getenv("EMBED_URL", "").strip()
     embed_model_env = os.getenv("EMBED_MODEL", "").strip()
     embed_key_env = bool(os.getenv("EMBED_API_KEY", "").strip())
+    embed_url = _redact_url_for_view(data.get("embed_url", ""))
+    model_base_url = _redact_url_for_view(data.get("model_base_url", ""))
 
     return {
-        "embed_url": data.get("embed_url", ""),
+        "embed_url": embed_url,
         "embed_model": data.get("embed_model", ""),
         "embed_api_key_set": "embed_api_key" in data,
-        "embed_url_effective": data.get("embed_url") or embed_url_env or "http://localhost:11434/api/embed",
+        "embed_url_effective": embed_url or _redact_url_for_view(embed_url_env) or "http://localhost:11434/api/embed",
         "embed_model_effective": data.get("embed_model") or embed_model_env or "nomic-embed-text",
         "embed_api_key_effective": ("embed_api_key" in data) or embed_key_env,
         "embed_from_override": any(k in data for k in ("embed_url", "embed_model", "embed_api_key")),
-        "model_base_url": data.get("model_base_url", ""),
+        "model_base_url": model_base_url,
         "model_name": data.get("model_name", ""),
         "model_api_key_set": "model_api_key" in data,
         "system_prompt": data.get("system_prompt", ""),
         "env_defaults": {
-            "embed_url": embed_url_env,
+            "embed_url": _redact_url_for_view(embed_url_env),
             "embed_model": embed_model_env,
             "embed_api_key_set": embed_key_env,
         },
