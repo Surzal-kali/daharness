@@ -50,6 +50,20 @@ CREATE INDEX IF NOT EXISTS idx_journal_args_gin
 CREATE INDEX IF NOT EXISTS idx_journal_expiry
     ON journal.entries (expires_at) WHERE expires_at IS NOT NULL;
 
+CREATE OR REPLACE FUNCTION journal.default_ttl() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.expires_at IS NULL THEN
+        NEW.expires_at := now() + INTERVAL '24 hours';
+    END IF;
+    RETURN NEW;
+END $$;
+
+DROP TRIGGER IF EXISTS trg_journal_default_ttl ON journal.entries;
+CREATE TRIGGER trg_journal_default_ttl
+    BEFORE INSERT ON journal.entries
+    FOR EACH ROW EXECUTE FUNCTION journal.default_ttl();
+
 -- ─── evidence.schema ─────────────────────────────────────────────────────────
 -- The unknown ledger, promoted. A finding records a conclusion; an evidence
 -- entry records an observation/question with typed content.

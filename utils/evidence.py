@@ -32,6 +32,7 @@ import logging
 import os
 import secrets
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -88,6 +89,7 @@ class EvidenceStore:
 
     def __init__(self, db_path: str | None = None):
         self.db_path = db_path or _db_path()
+        self._lock = threading.RLock()
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
@@ -163,25 +165,37 @@ class EvidenceStore:
         return _OTHER_TTL_H
 
     def _sweep(self) -> int:
-        """Delete expired OPEN entries; leave resolved skeletons intact.
-        Best-effort — called on mutations (purge-on-mutation pattern)."""
+        """Delete expired OPEN entries + orphaned attempts; leave resolved
+        skeletons intact. Best-effort — called on mutations."""
         try:
-            with self.conn:
-                cur = self.conn.execute(
-                    "DELETE FROM evidence_entries "
-                    "WHERE status = 'open' AND expires_at IS NOT NULL "
-                    "AND expires_at < ?",
-                    (time.time(),),
-                )
-                return cur.rowcount
+            with self._lock:
+                with self.conn:
+                    now = time.time()
+                    self.conn.execute(
+                        "DELETE FROM evidence_attempts WHERE entry_id IN ("
+                        "    SELECT entry_id FROM evidence_entries "
+                        "    WHERE status = 'open' AND expires_at IS NOT NULL "
+                        "    AND expires_at < ?"
+                        ")",
+                        (now,),
+                    )
+                    cur = self.conn.execute(
+                        "DELETE FROM evidence_entries "
+                        "WHERE status = 'open' AND expires_at IS NOT NULL "
+                        "AND expires_at < ?",
+                        (now,),
+                    )
+                    return cur.rowcount
         except sqlite3.Error:
+            logger.debug("swallowed sqlite3.Error in EvidenceStore._sweep", exc_info=True)
             return 0
 
     def _get(self, entry_id: str) -> sqlite3.Row | None:
-        return self.conn.execute(
-            "SELECT * FROM evidence_entries WHERE entry_id = ?",
-            (entry_id,),
-        ).fetchone()
+        with self._lock:
+            return self.conn.execute(
+                "SELECT * FROM evidence_entries WHERE entry_id = ?",
+                (entry_id,),
+            ).fetchone()
 
     # -- record / attempt / resolve ------------------------------------------
 
@@ -236,21 +250,22 @@ class EvidenceStore:
         if not agent_id:
             agent_id = "secretary"
 
-        with self.conn:
-            self.conn.execute(
-                """
-                INSERT INTO evidence_entries
-                    (entry_id, ts, engagement, agent_id, kind, status, source,
-                     summary, content, scratch_ref, related_journal, expires_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
-                """,
-                (
-                    entry_id, now, engagement, agent_id, kind, "open",
-                    source, summary,
-                    json.dumps(content or {}, default=str),
-                    scratch_ref or None, related_journal or None, expires_at,
-                ),
-            )
+        with self._lock:
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT INTO evidence_entries
+                        (entry_id, ts, engagement, agent_id, kind, status, source,
+                         summary, content, scratch_ref, related_journal, expires_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        entry_id, now, engagement, agent_id, kind, "open",
+                        source, summary,
+                        json.dumps(content or {}, default=str),
+                        scratch_ref or None, related_journal or None, expires_at,
+                    ),
+                )
         self._sweep()
         entry = self._get(entry_id)
         if entry is None:
@@ -312,15 +327,33 @@ class EvidenceStore:
             )
 
         attempt_id = f"att:{secrets.token_hex(8)}"
-        with self.conn:
-            self.conn.execute(
-                """
-                INSERT INTO evidence_attempts
-                    (attempt_id, entry_id, service, target, outcome, note, ts)
-                VALUES (?,?,?,?,?,?,?)
-                """,
-                (attempt_id, entry_id, service, target, outcome, note or None, time.time()),
-            )
+        with self._lock:
+            try:
+                with self.conn:
+                    self.conn.execute(
+                        """
+                        INSERT INTO evidence_attempts
+                            (attempt_id, entry_id, service, target, outcome, note, ts)
+                        VALUES (?,?,?,?,?,?,?)
+                        """,
+                        (attempt_id, entry_id, service, target, outcome, note or None, time.time()),
+                    )
+            except sqlite3.IntegrityError as exc:
+                existing = self.conn.execute(
+                    "SELECT attempt_id, outcome FROM evidence_attempts "
+                    "WHERE entry_id = ? AND service = ? AND target = ?",
+                    (entry_id, service, target),
+                ).fetchone()
+                if existing is not None:
+                    raise EvidenceError(
+                        f"validation already attempted: {existing['attempt_id']} "
+                        f"({service}@{target} -> {existing['outcome']}). Runbook: ONE "
+                        "attempt per service — to re-test, re-mint a fresh evidence "
+                        "entry (re-acquisition is cheap); do not brute-force."
+                    ) from exc
+                raise EvidenceError(
+                    f"validation attempt rejected by DB constraint for {service}@{target}"
+                ) from exc
         return {
             "attempt_id": attempt_id,
             "entry_id": entry_id,
@@ -348,13 +381,14 @@ class EvidenceStore:
             raise EvidenceError(
                 "promoted requires resolved_by (the finding ID that answered it)"
             )
-        with self.conn:
-            self.conn.execute(
-                "UPDATE evidence_entries SET status = ?, resolution = ?, "
-                "resolved_by = ?, closed_ts = ? WHERE entry_id = ?",
-                (status, resolution or "", resolved_by or "", time.time(), entry_id),
-            )
-        return dict(self._get(entry_id))
+        with self._lock:
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE evidence_entries SET status = ?, resolution = ?, "
+                    "resolved_by = ?, closed_ts = ? WHERE entry_id = ?",
+                    (status, resolution or "", resolved_by or "", time.time(), entry_id),
+                )
+            return dict(self._get(entry_id))
 
     # -- queries --------------------------------------------------------------
 
@@ -375,26 +409,28 @@ class EvidenceStore:
             sql += " AND engagement = ?"
             params.append(engagement)
         sql += " ORDER BY ts DESC"
-        rows = [dict(r) for r in self.conn.execute(sql, params).fetchall()]
-        if not include_covered:
-            rows = [r for r in rows if not self._attempts(r["entry_id"])]
-        for r in rows:
-            for k in ("content",):
-                try:
-                    r[k] = json.loads(r[k] or "{}")
-                except json.JSONDecodeError:
-                    r[k] = {}
-            r["attempts"] = self._attempts(r["entry_id"])
-        return rows
+        with self._lock:
+            rows = [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+            if not include_covered:
+                rows = [r for r in rows if not self._attempts(r["entry_id"])]
+            for r in rows:
+                for k in ("content",):
+                    try:
+                        r[k] = json.loads(r[k] or "{}")
+                    except json.JSONDecodeError:
+                        r[k] = {}
+                r["attempts"] = self._attempts(r["entry_id"])
+            return rows
 
     def _attempts(self, entry_id: str) -> list[dict[str, Any]]:
-        return [
-            dict(r)
-            for r in self.conn.execute(
-                "SELECT * FROM evidence_attempts WHERE entry_id = ? ORDER BY ts",
-                (entry_id,),
-            ).fetchall()
-        ]
+        with self._lock:
+            return [
+                dict(r)
+                for r in self.conn.execute(
+                    "SELECT * FROM evidence_attempts WHERE entry_id = ? ORDER BY ts",
+                    (entry_id,),
+                ).fetchall()
+            ]
 
     def get(self, entry_id: str) -> dict[str, Any]:
         row = self._get(entry_id)
@@ -406,17 +442,18 @@ class EvidenceStore:
         return out
 
     def stats(self) -> dict[str, Any]:
-        by_kind: dict[str, int] = {}
-        for r in self.conn.execute(
-            "SELECT kind, count(*) AS n FROM evidence_entries "
-            "WHERE status = 'open' GROUP BY kind"
-        ):
-            by_kind[r["kind"]] = r["n"]
-        pending_attempts = self.conn.execute(
-            "SELECT count(*) AS n FROM evidence_entries e WHERE e.status='open' "
-            "AND e.kind='credential' AND NOT EXISTS "
-            "(SELECT 1 FROM evidence_attempts a WHERE a.entry_id = e.entry_id)"
-        ).fetchone()["n"]
+        with self._lock:
+            by_kind: dict[str, int] = {}
+            for r in self.conn.execute(
+                "SELECT kind, count(*) AS n FROM evidence_entries "
+                "WHERE status = 'open' GROUP BY kind"
+            ):
+                by_kind[r["kind"]] = r["n"]
+            pending_attempts = self.conn.execute(
+                "SELECT count(*) AS n FROM evidence_entries e WHERE e.status='open' "
+                "AND e.kind='credential' AND NOT EXISTS "
+                "(SELECT 1 FROM evidence_attempts a WHERE a.entry_id = e.entry_id)"
+            ).fetchone()["n"]
         return {
             "open_by_kind": by_kind,
             "credentials_without_any_attempt": pending_attempts,
@@ -426,22 +463,24 @@ class EvidenceStore:
     def purge_engagement(self, slug: str) -> int:
         """Operator-side cobweb pull for the SQLite phase-1 lane (the PG lane
         does this via engagement.purge() under the operator role)."""
-        with self.conn:
-            self.conn.execute(
-                "DELETE FROM evidence_attempts WHERE entry_id IN "
-                "(SELECT entry_id FROM evidence_entries WHERE engagement = ?)",
-                (slug,),
-            )
-            cur = self.conn.execute(
-                "DELETE FROM evidence_entries WHERE engagement = ?", (slug,)
-            )
-            return cur.rowcount
+        with self._lock:
+            with self.conn:
+                self.conn.execute(
+                    "DELETE FROM evidence_attempts WHERE entry_id IN "
+                    "(SELECT entry_id FROM evidence_entries WHERE engagement = ?)",
+                    (slug,),
+                )
+                cur = self.conn.execute(
+                    "DELETE FROM evidence_entries WHERE engagement = ?", (slug,)
+                )
+                return cur.rowcount
 
     def close(self) -> None:
-        try:
-            self.conn.close()
-        except sqlite3.Error:
-            pass
+        with self._lock:
+            try:
+                self.conn.close()
+            except sqlite3.Error:
+                logger.debug("swallowed sqlite3.Error in EvidenceStore.close", exc_info=True)
 
 
 _STORE: EvidenceStore | None = None

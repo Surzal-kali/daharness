@@ -232,7 +232,11 @@ def launch_job(
             from utils.fleet_scheduler import get_scheduler
 
             scheduler = get_scheduler()
-            scheduler.bind_job(acquired_unit, result["job_id"])
+            bound = scheduler.bind_job(acquired_unit, result["job_id"])
+            if not isinstance(bound, dict) or bound.get("status") != "ok":
+                raise RuntimeError(
+                    f"fleet bind_job failed for {acquired_unit!r}: {bound!r}"
+                )
             result["unit_key"] = acquired_unit
             if decision.get("warning"):
                 result["warning"] = decision["warning"]
@@ -248,7 +252,7 @@ def launch_job(
         if acquired_unit:
             if result is not None:
                 try:
-                    terminate_job(result["job_id"])
+                    terminate_job(result["job_id"], force=True)
                 except Exception:
                     logging.getLogger(__name__).debug(
                         "swallowed exception in launch_job", exc_info=True)

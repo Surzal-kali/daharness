@@ -67,17 +67,16 @@ class SessionManager:
     def __new__(cls) -> SessionManager:
         with cls._instance_lock:
             if cls._instance is None:
-                cls._instance = super().__new__(cls)
-                cls._instance._initialized = False
+                inst = super().__new__(cls)
+                inst._sessions = {}
+                inst._next_id = 1
+                inst._lock = threading.RLock()
+                inst._initialized = True
+                cls._instance = inst
             return cls._instance
 
     def __init__(self) -> None:
-        if getattr(self, "_initialized", False):
-            return
-        self._sessions: dict[str, Session] = {}
-        self._next_id = 1
-        self._lock = threading.RLock()
-        self._initialized = True
+        pass
 
     # -- public API --------------------------------------------------------
 

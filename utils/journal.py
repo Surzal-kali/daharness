@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import secrets
 import time
@@ -136,6 +137,30 @@ def write_dispatch(
     flushed by the next successful connect — the dispatch spine records
     the outage instead of silently dropping everything it covered.
     """
+    engagement_slug = engagement.current_slug()
+    redacted = _redact_args(args or {}, str(session_id))
+    digest = result_digest(result) if result is not None else None
+    identity = (envelope_meta or {}).get("identity") or {}
+    agent_id = str(identity.get("agent_id") or "0")
+    agent_provenance = identity.get("provenance") or None
+
+    row_payload = {
+        "engagement": engagement_slug,
+        "lane": lane,
+        "tool_id": tool_id,
+        "args": redacted,
+        "scope_verdict": scope_verdict,
+        "approval_path": approval_path,
+        "agent_id": agent_id,
+        "agent_provenance": agent_provenance,
+        "status": status,
+        "duration_s": duration_s,
+        "result_mode": result_mode,
+        "scratch_ref": scratch_ref,
+        "result_digest": digest,
+        "envelope_meta": envelope_meta,
+    }
+
     conn = engagement.connect()
     if conn is None:
         # Spool the full write-intent so the next connect replays it — but
@@ -144,50 +169,14 @@ def write_dispatch(
         # forever into ids.db under dead weight: skipping IS the honest
         # degrade there, as before.
         if engagement._db_spool_eligible():
-            engagement._spool_dispatch_row({
-                "engagement": engagement.current_slug(),
-                "lane": lane,
-                "tool_id": tool_id,
-                "args": _redact_args(args or {}, str(session_id)),
-                "scope_verdict": scope_verdict,
-                "approval_path": approval_path,
-                "agent_id": str(((envelope_meta or {}).get("identity") or {})
-                                .get("agent_id") or "0"),
-                "agent_provenance": ((envelope_meta or {}).get("identity") or {})
-                                    .get("provenance"),
-                "status": status,
-                "duration_s": duration_s,
-                "result_mode": result_mode,
-                "scratch_ref": scratch_ref,
-                "result_digest": result_digest(result) if result is not None else None,
-                "envelope_meta": envelope_meta,
-            })
+            engagement._spool_dispatch_row(row_payload)
         return None
 
-    engagement_slug = engagement.current_slug()
-    redacted = _redact_args(args or {}, str(session_id))
-    digest = result_digest(result) if result is not None else None
     entry_id: int | None = None
-
-    # Phase 0 identity: the executor stamps envelope_meta.identity with the
-    # resolved agent_id + provenance (announce-or-mint). Legacy callers that
-    # don't stamp it get the shared-session '0' — never 'unknown'.
-    identity = (envelope_meta or {}).get("identity") or {}
-    agent_id = str(identity.get("agent_id") or "0")
-    agent_provenance = identity.get("provenance") or None
-
     try:
         with conn.cursor() as cur:
             cur.execute(
-                """
-                INSERT INTO journal.entries
-                    (engagement, lane, tool_id, args, scope_verdict,
-                     approval_path, agent_id, agent_provenance, status,
-                     duration_s, result_mode,
-                     scratch_ref, result_digest, envelope_meta)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                RETURNING entry_id
-                """,
+                engagement._DISPATCH_INSERT_SQL + " RETURNING entry_id",
                 (
                     engagement_slug, lane, tool_id,
                     json.dumps(redacted, default=str),
@@ -206,12 +195,16 @@ def write_dispatch(
         except Exception:
             logging.getLogger(__name__).debug(
                 "swallowed exception in write_dispatch", exc_info=True)
+        # Mid-session PG drop: invalidate dead cached conn and spool the row
+        # so the dispatch spine does not silently drop it.
+        if getattr(conn, "closed", 0) or getattr(conn, "broken", False):
+            engagement._invalidate_conn(conn)
+            if engagement._db_spool_eligible():
+                engagement._spool_dispatch_row(row_payload)
         return None
 
     if _should_sweep():
-        gone = engagement.sweep()
-        if gone >= 0:
-            _last_sweep = time.monotonic()
+        engagement.sweep()
     return entry_id
 
 
@@ -223,6 +216,11 @@ def new_run_ref() -> str:
 
 
 from constants import framework_tool  # noqa: E402  (decorator for the read tool)
+
+
+def _escape_like(text: str) -> str:
+    """Escape LIKE/ILIKE metacharacters (``\\``, ``%``, ``_``)."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 @framework_tool(
@@ -241,16 +239,16 @@ def what_touched(
     limit: int = 100,
 ) -> str:
     """Every journal row whose args mention ``target`` — the scope-compliance
-    query. GIN-indexed containment search over args — the journal is the
-    append-only spine of every lane's dispatches. Read-only + best-effort:
-    returns a prose-formatted listing (empty string when the DB lane is
-    down).
+    query. Case-insensitive substring search over serialized ``args`` (note:
+    substring ILIKE scans text; it does not use the JSONB path GIN index).
+    Read-only + best-effort: returns a prose-formatted listing (message when
+    the DB lane is down).
 
     Args:
         target: Host/IP/path/domain substring to search for, e.g.
             "10.10.10.50" or "/admin" or "blue.htb".
         since_hours: Optional recency window (e.g. 24 = last 24h only).
-        limit: Max rows to return (default 100).
+        limit: Max rows to return (clamped to 1..500; default 100).
     """
     conn = engagement.connect()
     if conn is None:
@@ -258,19 +256,23 @@ def what_touched(
             "Journal lane unavailable (Postgres down) — cannot answer "
             f"what_touched({target!r}) right now."
         )
-    q = f"%{target}%"
+    capped_limit = max(1, min(int(limit), 500))
+    q = f"%{_escape_like(str(target))}%"
     sql = (
         "SELECT entry_id, ts, lane, tool_id, status, duration_s, "
         "       result_digest, engagement "
         "FROM journal.entries "
-        "WHERE args::text ILIKE %s"
+        "WHERE args::text ILIKE %s ESCAPE '\\'"
     )
     params: list = [q]
     if since_hours is not None:
+        hrs = float(since_hours)
+        if not math.isfinite(hrs) or hrs <= 0:
+            return f"Invalid since_hours={since_hours!r}: must be a finite positive number."
         sql += " AND ts > now() - (%s || ' hours')::interval"
-        params.append(str(since_hours))
+        params.append(str(hrs))
     sql += " ORDER BY ts DESC LIMIT %s"
-    params.append(limit)
+    params.append(capped_limit)
     try:
         with conn.cursor() as cur:
             cur.execute(sql, params)

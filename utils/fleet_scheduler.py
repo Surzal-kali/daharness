@@ -178,7 +178,10 @@ def _numeric_span(target: str) -> tuple[int, int] | None:
             return None
         if not _IPV4_RE.match(host):
             return None
-        n = int(ipaddress.IPv4Address(host))
+        try:
+            n = int(ipaddress.IPv4Address(host))
+        except (ValueError, ipaddress.AddressValueError):
+            return None
         return (n, n)
     body = t.split("?", 1)[0].split("#", 1)[0]
     if ":" in body:
@@ -186,7 +189,10 @@ def _numeric_span(target: str) -> tuple[int, int] | None:
         if tail.isdigit():
             body = head
     if _IPV4_RE.match(body):
-        n = int(ipaddress.IPv4Address(body))
+        try:
+            n = int(ipaddress.IPv4Address(body))
+        except (ValueError, ipaddress.AddressValueError):
+            return None
         return (n, n)
     m = re.fullmatch(r"(\d{1,3}(?:\.\d{1,3}){3})/(\d{1,3})", body)
     if m:
@@ -289,10 +295,12 @@ def canonical_unit_key(tool: str, target: str, *, body: str = "") -> str:
             except (json.JSONDecodeError, ValueError):
                 body_names = []
         if not body_names:
-            try:
-                pairs = parse_qsl(b, keep_blank_values=True)
-            except ValueError:
-                pairs = []
+            pairs = []
+            if "=" in b:
+                try:
+                    pairs = parse_qsl(b, keep_blank_values=True)
+                except ValueError:
+                    pairs = []
             if pairs:
                 body_names = sorted(name for name, _v in pairs)
             else:
@@ -673,6 +681,10 @@ class FleetScheduler:
                          auth_adjacent, started, note)
                     VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?)
                     ON CONFLICT(unit_key) DO UPDATE SET
+                        tool = excluded.tool,
+                        target = excluded.target,
+                        host = excluded.host,
+                        auth_adjacent = excluded.auth_adjacent,
                         status = 'running',
                         agent_id = excluded.agent_id,
                         job_id = NULL,
@@ -1034,8 +1046,9 @@ class FleetScheduler:
                 for r in suspects:
                     cur = self.conn.execute(
                         "UPDATE fleet_units SET status = 'stale', finished = ? "
-                        "WHERE unit_key = ? AND status = 'running'",
-                        (now, r["unit_key"]),
+                        "WHERE unit_key = ? AND status = 'running' "
+                        "  AND started = ? AND job_id IS ?",
+                        (now, r["unit_key"], r["started"], r["job_id"]),
                     )
                     if cur.rowcount:
                         reclaimed.append(r["unit_key"])
@@ -1078,24 +1091,30 @@ class FleetScheduler:
 # --- Module-level singleton (lazy, scratch-store pattern) ----------------------
 
 _sched: FleetScheduler | None = None
+_sched_key: str | None = None
+_sched_lock = threading.Lock()
 
 
 def get_scheduler() -> FleetScheduler:
     """Process-wide scheduler singleton. ``FLEET_STORE_DIR`` re-points the
-    store (tests use it + ``reset_scheduler`` for isolation)."""
-    global _sched
+    store (tests use it + ``reset_scheduler`` for isolation). Cached by
+    resolved store directory so repeated calls never leak SQLite FDs."""
+    global _sched, _sched_key
     override = os.getenv("FLEET_STORE_DIR", "").strip()
-    if override:
-        return FleetScheduler(store_dir=override)
-    if _sched is None:
-        _sched = FleetScheduler()
-    return _sched
+    key = override or "__default__"
+    with _sched_lock:
+        if _sched is None or _sched_key != key:
+            _sched = FleetScheduler(store_dir=override) if override else FleetScheduler()
+            _sched_key = key
+        return _sched
 
 
 def reset_scheduler() -> None:
     """Test hook: forget the singleton (next get_scheduler() re-reads env)."""
-    global _sched
-    _sched = None
+    global _sched, _sched_key
+    with _sched_lock:
+        _sched = None
+        _sched_key = None
 
 
 def release_units_for_job(job_id: str) -> int:

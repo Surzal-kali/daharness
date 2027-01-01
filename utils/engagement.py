@@ -35,6 +35,7 @@ import logging
 import os
 import sqlite3
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -147,6 +148,9 @@ _INFERRED_LANE: str | None = None
 # ─── Journal spool (ids.db, flushed on next successful connect) ──────────────
 
 _SPOOL_CONN: sqlite3.Connection | None = None
+_SPOOL_LOCK = threading.RLock()
+_SPOOL_MAX_ROWS = int(os.getenv("JOURNAL_SPOOL_MAX_ROWS", "2000"))
+_SPOOL_TTL_HOURS = float(os.getenv("JOURNAL_SPOOL_TTL_HOURS", "24"))
 _SPOOL_DDL = (
     "CREATE TABLE IF NOT EXISTS journal_spool ("
     "    spool_id   INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -158,8 +162,8 @@ _DISPATCH_INSERT_SQL = (
     "INSERT INTO journal.entries "
     "(engagement, lane, tool_id, args, scope_verdict, approval_path, "
     " agent_id, agent_provenance, status, duration_s, result_mode, "
-    " scratch_ref, result_digest, envelope_meta) "
-    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
+    " scratch_ref, result_digest, envelope_meta, expires_at) "
+    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,now() + INTERVAL '24 hours')"
 )
 _SPOOL_KEYS = (
     "engagement", "lane", "tool_id", "args", "scope_verdict",
@@ -254,28 +258,9 @@ def _db_spool_eligible() -> bool:
     return _DB.get("driver_ok") is True
 
 
-def connect(*, role: str | None = None, force: bool = False):
-    """A live psycopg connection for the lane (or a named role), or None.
-
-    Postgres absent / down / psycopg not installed → None, warned at most a
-    few times per outage (then debug — see ``_warn_down``). Reconnects are
-    rate-limited by the backoff window so a down cluster never pins the
-    dispatch path, and a SUCCESS reconnect flushes the journal spool (see
-    ``_flush_spool``)."""
-    global _DB
+def _open_pg_connection(role: str):
+    """Open a fresh psycopg connection for ``role`` (or return None)."""
     now = time.monotonic()
-    if not force and db_down():
-        return None
-
-    role = role or _lane_role()
-    conn = _DB["conn"]
-    if conn is not None and _DB["connected_as"] == role:
-        try:
-            if conn.closed == 0:
-                return conn
-        except Exception:
-            conn = None  # broken cached conn — fall through to reconnect
-
     try:
         import psycopg  # optional dependency — absence degrades the lane
     except ImportError:
@@ -293,38 +278,84 @@ def connect(*, role: str | None = None, force: bool = False):
         return None
     _DB["driver_ok"] = True
 
-    user = role
-    password = _password_for(role)
-    # 5433 = the deb's dedicated 'daharness' cluster (daharness-pg); 5432 is
-    # canonically msfdb's 'main' cluster and must never be the fallthrough.
     port = os.getenv("HARNESS_DB_PORT", "5433")
     dbname = os.getenv("HARNESS_DB_NAME", "harness")
-    conn = None
     last_exc: Exception | None = None
     for host in _host_candidates():
         try:
             conn = psycopg.connect(
-                host=host, port=port, dbname=dbname, user=user, password=password,
-                connect_timeout=2, application_name=f"daharness_{role}",
+                host=host, port=port, dbname=dbname, user=role,
+                password=_password_for(role), connect_timeout=2,
+                application_name=f"daharness_{role}",
             )
             _DB["host"] = host
-            break
+            return conn
         except Exception as exc:
             last_exc = exc
-            conn = None
-    if conn is None:
-        _warn_down(
-            f"Postgres unavailable ({last_exc}) — journal/evidence DB lane "
-            f"stays optional; journal rows spool to ids.db and flush on "
-            f"next connect (retry window {_RECONNECT_BACKOFF_S:.0f}s)"
-        )
-        _DB["down_until"] = now + _RECONNECT_BACKOFF_S
+    _warn_down(
+        f"Postgres unavailable ({last_exc}) — journal/evidence DB lane "
+        f"stays optional; journal rows spool to ids.db and flush on "
+        f"next connect (retry window {_RECONNECT_BACKOFF_S:.0f}s)"
+    )
+    _DB["down_until"] = now + _RECONNECT_BACKOFF_S
+    _DB["last_error"] = (
+        f"cannot reach the lane's Postgres on {port} "
+        f"(tried {', '.join(_host_candidates())}): {last_exc}"
+    )
+    return None
+
+
+def _invalidate_conn(dead_conn=None) -> None:
+    """Close and drop the cached lane connection and enter reconnect backoff."""
+    cached = _DB.get("conn")
+    if dead_conn is None or cached is dead_conn:
         _DB["conn"] = None
-        _DB["last_error"] = (
-            f"cannot reach the lane's Postgres on {port} "
-            f"(tried {', '.join(_host_candidates())}): {last_exc}"
-        )
+        _DB["connected_as"] = None
+        _DB["down_until"] = time.monotonic() + _RECONNECT_BACKOFF_S
+    target = dead_conn if dead_conn is not None else cached
+    if target is not None:
+        try:
+            target.close()
+        except Exception:
+            logger.debug("swallowed exception closing PG conn", exc_info=True)
+
+
+def connect(*, role: str | None = None, force: bool = False):
+    """A live psycopg connection for the lane (or a named role), or None.
+
+    Connections opened for a non-lane role (e.g. ``harness_operator`` during
+    purge) are caller-owned: they are NEVER cached in ``_DB["conn"]`` and
+    NEVER trigger ``_flush_spool()`` (``harness_operator`` is SELECT-only on
+    ``journal.entries``).
+    """
+    global _DB
+    lane_role = _lane_role()
+    role = role or lane_role
+    is_lane_role = (role == lane_role)
+
+    if not force and is_lane_role and db_down():
         return None
+
+    if is_lane_role:
+        conn = _DB["conn"]
+        if conn is not None and _DB["connected_as"] == role:
+            try:
+                if conn.closed == 0:
+                    return conn
+            except Exception:
+                logger.debug("swallowed exception probing cached PG conn", exc_info=True)
+            _invalidate_conn(conn)
+        elif conn is not None:
+            _invalidate_conn(conn)
+
+    conn = _open_pg_connection(role)
+    if conn is None:
+        if is_lane_role:
+            _DB["conn"] = None
+        return None
+
+    if not is_lane_role:
+        return conn
 
     _DB["conn"] = conn
     _DB["connected_as"] = role
@@ -368,15 +399,31 @@ def _spool_conn() -> sqlite3.Connection:
 
 def _spool_dispatch_row(row: dict[str, Any]) -> None:
     """Best-effort insert of one journal row into ids.db while Postgres is
-    down. Never raises — a spool failure still must not break a tool."""
+    down. Bounded by ``_SPOOL_TTL_HOURS`` and ``_SPOOL_MAX_ROWS`` so an
+    extended outage cannot accumulate unbounded raw credentials."""
     try:
-        conn = _spool_conn()
-        conn.execute(_SPOOL_DDL)
-        conn.execute(
-            "INSERT INTO journal_spool (ts, payload) VALUES (?, ?)",
-            (time.time(), json.dumps(row, default=str)),
-        )
-        conn.commit()
+        with _SPOOL_LOCK:
+            conn = _spool_conn()
+            conn.execute(_SPOOL_DDL)
+            now = time.time()
+            if _SPOOL_TTL_HOURS > 0:
+                conn.execute(
+                    "DELETE FROM journal_spool WHERE ts < ?",
+                    (now - _SPOOL_TTL_HOURS * 3600.0,),
+                )
+            conn.execute(
+                "INSERT INTO journal_spool (ts, payload) VALUES (?, ?)",
+                (now, json.dumps(row, default=str)),
+            )
+            if _SPOOL_MAX_ROWS > 0:
+                conn.execute(
+                    "DELETE FROM journal_spool WHERE spool_id NOT IN ("
+                    "    SELECT spool_id FROM journal_spool "
+                    "    ORDER BY spool_id DESC LIMIT ?"
+                    ")",
+                    (_SPOOL_MAX_ROWS,),
+                )
+            conn.commit()
     except Exception:
         logging.getLogger(__name__).debug(
             "swallowed exception in _spool_dispatch_row", exc_info=True)
@@ -403,11 +450,12 @@ def _flush_spool(conn) -> int:
     """
     try:
         cur = conn.cursor()
-        rows = _spool_conn().execute(
-            "SELECT spool_id, payload, fail_count FROM journal_spool "
-            "ORDER BY spool_id LIMIT ?",
-            (_SPOOL_FLUSH_BATCH,),
-        ).fetchall()
+        with _SPOOL_LOCK:
+            rows = _spool_conn().execute(
+                "SELECT spool_id, payload, fail_count FROM journal_spool "
+                "ORDER BY spool_id LIMIT ?",
+                (_SPOOL_FLUSH_BATCH,),
+            ).fetchall()
         if not rows:
             return 0
         replayed = 0
@@ -453,6 +501,12 @@ def _flush_spool(conn) -> int:
                             logging.getLogger(__name__).debug(
                                 "swallowed park rollback in _flush_spool",
                                 exc_info=True)
+                        # If the PG connection itself died, stop looping
+                        # through the remaining backlog against a dead socket.
+                        if getattr(conn, "closed", 0):
+                            break
+                        if getattr(conn, "broken", False):
+                            break
                     continue
                 _bump_fail_count(spool_id)
                 break
@@ -471,10 +525,12 @@ def _flush_spool(conn) -> int:
 def _bump_fail_count(spool_id: int) -> None:
     """Record a failed replay attempt (poison-row budget: one free retry)."""
     try:
-        _spool_conn().execute(
-            "UPDATE journal_spool SET fail_count = fail_count + 1 "
-            "WHERE spool_id = ?", (spool_id,))
-        _spool_conn().commit()
+        with _SPOOL_LOCK:
+            conn = _spool_conn()
+            conn.execute(
+                "UPDATE journal_spool SET fail_count = fail_count + 1 "
+                "WHERE spool_id = ?", (spool_id,))
+            conn.commit()
     except Exception:
         logging.getLogger(__name__).debug(
             "swallowed exception in _bump_fail_count", exc_info=True)
@@ -483,9 +539,11 @@ def _bump_fail_count(spool_id: int) -> None:
 def _drop_spooled(spool_id: int) -> None:
     """Delete a successfully replayed spool row (after the PG commit)."""
     try:
-        _spool_conn().execute(
-            "DELETE FROM journal_spool WHERE spool_id = ?", (spool_id,))
-        _spool_conn().commit()
+        with _SPOOL_LOCK:
+            conn = _spool_conn()
+            conn.execute(
+                "DELETE FROM journal_spool WHERE spool_id = ?", (spool_id,))
+            conn.commit()
     except Exception:
         logging.getLogger(__name__).debug(
             "swallowed exception in _drop_spooled", exc_info=True)
@@ -583,20 +641,28 @@ def close_and_purge(slug: str) -> list[tuple[str, int]]:
     conn = connect(role="harness_operator", force=True)
     if conn is None:
         raise RuntimeError("Postgres unavailable — purge not performed")
-    with conn.cursor() as cur:
-        cur.execute(
-            "UPDATE engagement.engagements SET closed_at = now() "
-            "WHERE slug = %s AND closed_at IS NULL", (slug,)
-        )
-        if cur.rowcount == 0:
-            conn.rollback()
-            raise RuntimeError(
-                f"engagement {slug!r} unknown or already closed"
+    owns_conn = (conn is not _DB.get("conn"))
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE engagement.engagements SET closed_at = now() "
+                "WHERE slug = %s AND closed_at IS NULL", (slug,)
             )
-        cur.execute("SELECT store, deleted FROM engagement.purge(%s)", (slug,))
-        rows = [(r[0], int(r[1])) for r in cur.fetchall()]
-    conn.commit()
-    return rows
+            if cur.rowcount == 0:
+                conn.rollback()
+                raise RuntimeError(
+                    f"engagement {slug!r} unknown or already closed"
+                )
+            cur.execute("SELECT store, deleted FROM engagement.purge(%s)", (slug,))
+            rows = [(r[0], int(r[1])) for r in cur.fetchall()]
+        conn.commit()
+        return rows
+    finally:
+        if owns_conn:
+            try:
+                conn.close()
+            except Exception:
+                logger.debug("swallowed exception closing operator conn", exc_info=True)
 
 
 def sweep() -> int:

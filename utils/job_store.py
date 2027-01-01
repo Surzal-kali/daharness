@@ -64,6 +64,7 @@ from utils._jobstore_procs import (
     _pid_matches,
     _proc_start_ticks,
     _terminate_proc_tree,
+    _terminate_proc_tree_status,
 )
 
 _DEFAULT_ROOT = resolve_workspace_root()
@@ -635,8 +636,9 @@ class JobStore:
             "tool": row["tool"],
             # Live pid while running (row-stamped for cross-lane polls) —
             # /proc readers (worker-queue VmHWM sampling, watchers) need it
-            # without reaching into the raw row.
+            # plus pid_start to PID-reuse-fence /proc reads.
             "pid": row["pid"],
+            "pid_start": row["pid_start"],
         }
 
         parser = self._get_parser(row["tool"])
@@ -675,7 +677,24 @@ class JobStore:
                     "that is an operator-level action."
                 ),
             }
-        sent = _terminate_proc_tree(
+        if row["exit_code"] is not None:
+            return {
+                "status": "ok",
+                "job_id": job_id,
+                "agent_id": row["agent_id"],
+                "already_finished": True,
+                "exit_code": int(row["exit_code"]),
+            }
+        if row["pid"] is None:
+            self._mark_finished(job_id, exit_code=-1, timed_out=False)
+            return {
+                "status": "ok",
+                "job_id": job_id,
+                "agent_id": row["agent_id"],
+                "exit_code": -1,
+                "message": "job had no recorded pid; marked finished",
+            }
+        sent, reaped_rc = _terminate_proc_tree_status(
             int(row["pid"]),
             pid_start=row["pid_start"],
             started=row["started"],
@@ -695,17 +714,13 @@ class JobStore:
                     "row is marked finished"
                 ),
             }
-        # Live-child stop: reap for the REAL termination code (TERM-first
-        # means a fast death exits -15, and stamping the legacy -9 guess
-        # would lie); cross-process stops keep -9 (code unobservable here).
-        # waitpid FIRST and never touch Popen when the kernel entry is
-        # already gone: Popen.wait() on an externally-reaped child (the
-        # grace loop's own waitpid) reports the CPython-fabricated return
-        # code 0 — a lie that would stamp a killed job "done".
+        # Live-child stop: preserve the real termination code captured by the
+        # grace loop (TERM-first means a fast death exits -15, not -9); if the
+        # grace loop did not reap it, check waitpid on the live Popen entry.
         with _LIVE_CHILDREN_LOCK:
             proc = _LIVE_CHILD_PROCS.get(job_id)
-        exit_code = -9
-        if proc is not None:
+        exit_code = reaped_rc if reaped_rc is not None else -9
+        if reaped_rc is None and proc is not None:
             reaped_elsewhere = False
             try:
                 wpid, status = os.waitpid(proc.pid, os.WNOHANG)

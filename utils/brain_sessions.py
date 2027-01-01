@@ -97,6 +97,7 @@ class BrainSessionMap:
     def __init__(self, db_path: str = str(_DEFAULT_DB)):
         self.db_path = str(db_path)
         self._fallback_lock = threading.RLock()  # reentrant: resolve() holds it while minting a slot
+        self._db_lock = threading.RLock()
         self._fallback_map: dict[str, int] = {}
         self._fallback_next = 0
         self._fallback_failures = 0
@@ -148,6 +149,13 @@ class BrainSessionMap:
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_bs_last_seen ON brain_sessions(last_seen)"
         )
+        try:
+            self.conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_bs_ws_slot "
+                "ON brain_sessions(workspace, session_int)"
+            )
+        except sqlite3.IntegrityError:
+            pass  # pre-existing duplicate slot in legacy DB
         self.conn.commit()
 
     # -- resolution ----------------------------------------------------------
@@ -184,22 +192,37 @@ class BrainSessionMap:
 
     def _resolve_in_store(self, key: str) -> int:
         now = time.time()
-        for attempt in range(2):
-            row = self.conn.execute(
-                "SELECT session_int FROM brain_sessions "
-                "WHERE workspace = ? AND agent_id = ?",
-                (self.workspace, key),
-            ).fetchone()
-            if row is not None:
-                self.conn.execute(
-                    "UPDATE brain_sessions SET last_seen = ? "
+        with self._db_lock:
+            for _attempt in range(2):
+                row = self.conn.execute(
+                    "SELECT session_int FROM brain_sessions "
                     "WHERE workspace = ? AND agent_id = ?",
-                    (now, self.workspace, key),
-                )
-                self.conn.commit()
-                return int(row["session_int"])
-            try:
-                with self.conn:
+                    (self.workspace, key),
+                ).fetchone()
+                if row is not None:
+                    self.conn.execute(
+                        "UPDATE brain_sessions SET last_seen = ? "
+                        "WHERE workspace = ? AND agent_id = ?",
+                        (now, self.workspace, key),
+                    )
+                    self.conn.commit()
+                    return int(row["session_int"])
+                try:
+                    if not self.conn.in_transaction:
+                        self.conn.execute("BEGIN IMMEDIATE")
+                    row = self.conn.execute(
+                        "SELECT session_int FROM brain_sessions "
+                        "WHERE workspace = ? AND agent_id = ?",
+                        (self.workspace, key),
+                    ).fetchone()
+                    if row is not None:
+                        self.conn.execute(
+                            "UPDATE brain_sessions SET last_seen = ? "
+                            "WHERE workspace = ? AND agent_id = ?",
+                            (now, self.workspace, key),
+                        )
+                        self.conn.commit()
+                        return int(row["session_int"])
                     self.conn.execute(
                         "INSERT INTO brain_sessions "
                         "(agent_id, workspace, session_int, created_at, last_seen) "
@@ -208,20 +231,27 @@ class BrainSessionMap:
                         "WHERE workspace = ?), 0) + 1, ?, ?)",
                         (key, self.workspace, self.workspace, now, now),
                     )
-                row = self.conn.execute(
-                    "SELECT session_int FROM brain_sessions "
-                    "WHERE workspace = ? AND agent_id = ?",
-                    (self.workspace, key),
-                ).fetchone()
-                if row is not None:
-                    return int(row["session_int"])
-            except sqlite3.IntegrityError:
-                continue  # concurrent first-sight — retry the SELECT
-            except sqlite3.Error:
-                # e.g. read-only DB: the UPDATE above already raised; the
-                # outer loop retries once, then the caller degrades.
-                raise
-        raise sqlite3.InternalError("brain session slot assignment failed twice")
+                    self.conn.commit()
+                    row = self.conn.execute(
+                        "SELECT session_int FROM brain_sessions "
+                        "WHERE workspace = ? AND agent_id = ?",
+                        (self.workspace, key),
+                    ).fetchone()
+                    if row is not None:
+                        return int(row["session_int"])
+                except sqlite3.IntegrityError:
+                    try:
+                        self.conn.rollback()
+                    except sqlite3.Error:
+                        pass
+                    continue  # concurrent first-sight — retry the SELECT
+                except sqlite3.Error:
+                    try:
+                        self.conn.rollback()
+                    except sqlite3.Error:
+                        pass
+                    raise
+            raise sqlite3.InternalError("brain session slot assignment failed twice")
 
     def _fallback_next_slot(self) -> int:
         with self._fallback_lock:
@@ -248,11 +278,12 @@ class BrainSessionMap:
                 "fallback_band_base": _FALLBACK_BAND_BASE,
                 "agents": {k: v for k, v in sorted(self._fallback_map.items())},
             }
-        rows = self.conn.execute(
-            "SELECT agent_id, session_int, created_at, last_seen "
-            "FROM brain_sessions WHERE workspace = ? ORDER BY session_int",
-            (self.workspace,),
-        ).fetchall()
+        with self._db_lock:
+            rows = self.conn.execute(
+                "SELECT agent_id, session_int, created_at, last_seen "
+                "FROM brain_sessions WHERE workspace = ? ORDER BY session_int",
+                (self.workspace,),
+            ).fetchall()
         return {
             "degraded": False,
             "db": self.db_path,
@@ -269,25 +300,40 @@ class BrainSessionMap:
         }
 
     def close(self) -> None:
-        if self.conn is not None:
-            self.conn.close()
+        with self._db_lock:
+            if self.conn is not None:
+                self.conn.close()
 
 
 # --- Module-level singleton (lazy) -------------------------------------------
 
 _map: BrainSessionMap | None = None
+_map_key: str | None = None
+_map_lock = threading.Lock()
 
 
 def get_brain_session_map() -> BrainSessionMap:
     """Return the process-wide BrainSessionMap singleton.
 
     Env ``BRAIN_SESSIONS_DB`` overrides the path (tests use this to point
-    at a tmp file and to reset the singleton for isolation).
+    at a tmp file and to reset the singleton for isolation). Cached by
+    resolved path so repeated calls never leak SQLite FDs.
     """
-    global _map
+    global _map, _map_key
     override = os.getenv("BRAIN_SESSIONS_DB", "").strip()
-    if override:
-        return BrainSessionMap(db_path=override)
-    if _map is None:
-        _map = BrainSessionMap()
-    return _map
+    key = override or "__default__"
+    with _map_lock:
+        if _map is None or _map_key != key:
+            if _map is not None:
+                try:
+                    _map.close()
+                except Exception:
+                    import logging
+
+                    logging.getLogger(__name__).debug(
+                        "swallowed exception closing old BrainSessionMap",
+                        exc_info=True,
+                    )
+            _map = BrainSessionMap(db_path=override) if override else BrainSessionMap()
+            _map_key = key
+        return _map

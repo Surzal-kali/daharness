@@ -341,40 +341,50 @@ class ChatSessionStore:
         model_agent = normalize_model_agent_id(clean_model) if clean_model else None
         now = time.time()
         with self._lock:
-            sess = self._conn.execute(
-                "SELECT title, agent_id FROM chat_sessions WHERE session_id = ?",
-                (session_id,),
-            ).fetchone()
-            if sess is None:
-                return None
-            seq_row = self._conn.execute(
-                "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq "
-                "FROM chat_messages WHERE session_id = ?",
-                (session_id,),
-            ).fetchone()
-            seq = int(seq_row["next_seq"])
-            self._conn.execute(
-                """
-                INSERT INTO chat_messages
-                    (message_id, session_id, role, content, metadata, created_at, seq)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (msg_id, session_id, clean_role, content, meta_json, now, seq),
-            )
-            set_clauses = ["updated_at = ?"]
-            params: list[Any] = [now]
-            if clean_role == "user" and sess["title"] == _DEFAULT_TITLE:
-                set_clauses.append("title = ?")
-                params.append(_auto_title(content))
-            if model_agent and sess["agent_id"] == SHARED_AGENT_ID:
-                set_clauses.append("agent_id = ?")
-                params.append(model_agent)
-            params.append(session_id)
-            self._conn.execute(
-                f"UPDATE chat_sessions SET {', '.join(set_clauses)} WHERE session_id = ?",
-                params,
-            )
-            self._conn.commit()
+            try:
+                if not self._conn.in_transaction:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                sess = self._conn.execute(
+                    "SELECT title, agent_id FROM chat_sessions WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+                if sess is None:
+                    self._conn.rollback()
+                    return None
+                seq_row = self._conn.execute(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq "
+                    "FROM chat_messages WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+                seq = int(seq_row["next_seq"])
+                self._conn.execute(
+                    """
+                    INSERT INTO chat_messages
+                        (message_id, session_id, role, content, metadata, created_at, seq)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (msg_id, session_id, clean_role, content, meta_json, now, seq),
+                )
+                set_clauses = ["updated_at = ?"]
+                params: list[Any] = [now]
+                if clean_role == "user" and sess["title"] == _DEFAULT_TITLE:
+                    set_clauses.append("title = ?")
+                    params.append(_auto_title(content))
+                if model_agent and sess["agent_id"] == SHARED_AGENT_ID:
+                    set_clauses.append("agent_id = ?")
+                    params.append(model_agent)
+                params.append(session_id)
+                self._conn.execute(
+                    f"UPDATE chat_sessions SET {', '.join(set_clauses)} WHERE session_id = ?",
+                    params,
+                )
+                self._conn.commit()
+            except Exception:
+                try:
+                    self._conn.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
         return {
             "message_id": msg_id,
             "session_id": session_id,

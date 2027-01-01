@@ -366,7 +366,8 @@ class KernelSessionManager:
 
     def __init__(self, framework_root: Path | None = None) -> None:
         self._framework_root = framework_root or Path(__file__).resolve().parent.parent
-        self._lock = threading.RLock()
+        self._lock = threading.RLock()       # short state lock (_km, _client, counters)
+        self._exec_lock = threading.Lock()   # serializes execute() without blocking interrupt/stop
         self._km: Any = None
         self._client: Any = None
         self._started_at: float | None = None
@@ -442,9 +443,11 @@ class KernelSessionManager:
         t0 = time.monotonic()
         clean_code = code if isinstance(code, str) else ""
         if not clean_code.strip():
+            with self._lock:
+                count = self._execution_count
             return {
                 "ok": True,
-                "execution_count": self._execution_count,
+                "execution_count": count,
                 "stdout": "",
                 "stderr": "",
                 "result": "",
@@ -452,20 +455,20 @@ class KernelSessionManager:
                 "duration_ms": 0.0,
             }
 
-        with self._lock:
-            if not self._is_alive_locked():
-                self.start()
-
-            client = self._client
-            if client is None:
-                raise RuntimeError("Kernel client unavailable after start.")
+        with self._exec_lock:
+            with self._lock:
+                if not self._is_alive_locked():
+                    self.start()
+                client = self._client
+                if client is None:
+                    raise RuntimeError("Kernel client unavailable after start.")
+                exec_count = self._execution_count + 1
 
             msg_id = client.execute(clean_code, store_history=True, allow_stdin=False)
             stdout_parts: list[str] = []
             stderr_parts: list[str] = []
             result_parts: list[str] = []
             error_info: dict[str, Any] | None = None
-            exec_count = self._execution_count + 1
             deadline = time.monotonic() + max(1.0, float(timeout))
 
             while True:
@@ -506,7 +509,8 @@ class KernelSessionManager:
                 elif msg_type == "status" and content.get("execution_state") == "idle":
                     break
 
-            self._execution_count = exec_count
+            with self._lock:
+                self._execution_count = exec_count
             return {
                 "ok": error_info is None,
                 "execution_count": exec_count,

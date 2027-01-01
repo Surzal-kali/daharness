@@ -41,6 +41,7 @@ import re
 import secrets
 import sqlite3
 import stat
+import threading
 import time
 import zlib
 from pathlib import Path
@@ -96,6 +97,7 @@ class ScratchStore:
     ):
         self.db_path = db_path
         self.data_dir = Path(data_dir)
+        self._lock = threading.RLock()
         self.data_dir.mkdir(parents=True, exist_ok=True)
 
         # --- Root guard: repair ownership corrupted by a prior root run. ---
@@ -348,36 +350,35 @@ class ScratchStore:
         os.replace(tmp_path, payload_path)
 
         # Compute sha256 for integrity verification.
-        import hashlib
         sha = hashlib.sha256(compressed).hexdigest()
 
         now = time.time()
         expires_at = now + _TTL_HOURS * 3600
 
-        with self.conn:
-            self.conn.execute(
-                """
-                INSERT INTO scratch_entries
-                    (id, agent_id, chat_id, tool_id, created_at, expires_at,
-                     content_type, byte_count, sha256, payload_path, schema_version)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    scratch_id,
-                    agent_id,
-                    chat_id,
-                    tool_id,
-                    now,
-                    expires_at,
-                    "application/json+gzip",
-                    len(compressed),
-                    sha,
-                    str(payload_path),
-                    _SCHEMA_VERSION,
-                ),
-            )
-
-        self._harden_db_files()
+        with self._lock:
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT INTO scratch_entries
+                        (id, agent_id, chat_id, tool_id, created_at, expires_at,
+                         content_type, byte_count, sha256, payload_path, schema_version)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        scratch_id,
+                        agent_id,
+                        chat_id,
+                        tool_id,
+                        now,
+                        expires_at,
+                        "application/json+gzip",
+                        len(compressed),
+                        sha,
+                        str(payload_path),
+                        _SCHEMA_VERSION,
+                    ),
+                )
+            self._harden_db_files()
         return {
             "scratch_ref": ref,
             "stored_bytes": len(compressed),
@@ -430,17 +431,18 @@ class ScratchStore:
                 each grep match in string fields (``-A``/``-B`` combined,
                 like ``grep -C``).  Default 0 = matches only.
         """
-        result = self._retrieve(
-            scratch_ref,
-            agent_id=agent_id,
-            offset=offset,
-            limit=limit,
-            filter_pattern=filter_pattern,
-            regex_pattern=regex_pattern,
-            fields=fields,
-            context_lines=context_lines,
-        )
-        self._harden_db_files()
+        with self._lock:
+            result = self._retrieve(
+                scratch_ref,
+                agent_id=agent_id,
+                offset=offset,
+                limit=limit,
+                filter_pattern=filter_pattern,
+                regex_pattern=regex_pattern,
+                fields=fields,
+                context_lines=context_lines,
+            )
+            self._harden_db_files()
         return result
 
     def _retrieve(
@@ -624,13 +626,14 @@ class ScratchStore:
         self, agent_id: str, limit: int = 20
     ) -> list[dict[str, Any]]:
         """List recent scratch entries for an agent (metadata only, no payloads)."""
-        rows = self.conn.execute(
-            "SELECT id, tool_id, created_at, expires_at, byte_count "
-            "FROM scratch_entries WHERE agent_id = ? "
-            "ORDER BY created_at DESC LIMIT ?",
-            (agent_id, limit),
-        ).fetchall()
-        self._harden_db_files()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT id, tool_id, created_at, expires_at, byte_count "
+                "FROM scratch_entries WHERE agent_id = ? "
+                "ORDER BY created_at DESC LIMIT ?",
+                (agent_id, limit),
+            ).fetchall()
+            self._harden_db_files()
         return [
             {
                 "scratch_ref": f"scratch:{r['id']}",
@@ -644,18 +647,19 @@ class ScratchStore:
 
     def stats(self, agent_id: str | None = None) -> dict[str, Any]:
         """Return store statistics (global or per-agent)."""
-        if agent_id:
-            row = self.conn.execute(
-                "SELECT COUNT(*) as count, COALESCE(SUM(byte_count),0) as bytes "
-                "FROM scratch_entries WHERE agent_id = ?",
-                (agent_id,),
-            ).fetchone()
-        else:
-            row = self.conn.execute(
-                "SELECT COUNT(*) as count, COALESCE(SUM(byte_count),0) as bytes "
-                "FROM scratch_entries"
-            ).fetchone()
-        self._harden_db_files()
+        with self._lock:
+            if agent_id:
+                row = self.conn.execute(
+                    "SELECT COUNT(*) as count, COALESCE(SUM(byte_count),0) as bytes "
+                    "FROM scratch_entries WHERE agent_id = ?",
+                    (agent_id,),
+                ).fetchone()
+            else:
+                row = self.conn.execute(
+                    "SELECT COUNT(*) as count, COALESCE(SUM(byte_count),0) as bytes "
+                    "FROM scratch_entries"
+                ).fetchone()
+            self._harden_db_files()
         return {
             "entries": row["count"],
             "stored_bytes": row["bytes"],
@@ -672,13 +676,14 @@ class ScratchStore:
     def _cleanup_expired(self) -> int:
         """Delete entries past their expiry. Returns count removed."""
         now = time.time()
-        rows = self.conn.execute(
-            "SELECT * FROM scratch_entries WHERE expires_at < ?",
-            (now,),
-        ).fetchall()
-        for row in rows:
-            self._delete_entry(row)
-        self._harden_db_files()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM scratch_entries WHERE expires_at < ?",
+                (now,),
+            ).fetchall()
+            for row in rows:
+                self._delete_entry(row)
+            self._harden_db_files()
         return len(rows)
 
     def _payload_path(self, scratch_id: str) -> Path | None:
@@ -697,32 +702,34 @@ class ScratchStore:
                     payload_path.unlink()
         except OSError:
             pass
-        with self.conn:
-            self.conn.execute(
-                "DELETE FROM scratch_entries WHERE id = ?", (row["id"],)
-            )
+        with self._lock:
+            with self.conn:
+                self.conn.execute(
+                    "DELETE FROM scratch_entries WHERE id = ?", (row["id"],)
+                )
 
     def _enforce_agent_cap(self, agent_id: str) -> None:
         """Evict oldest entries for an agent until within the per-agent cap."""
-        row = self.conn.execute(
-            "SELECT COALESCE(SUM(byte_count),0) as total "
-            "FROM scratch_entries WHERE agent_id = ?",
-            (agent_id,),
-        ).fetchone()
-        total = row["total"] or 0
-        if total <= _MAX_AGENT_BYTES:
-            return
-        # Evict oldest until within budget.
-        rows = self.conn.execute(
-            "SELECT * FROM scratch_entries WHERE agent_id = ? "
-            "ORDER BY created_at ASC",
-            (agent_id,),
-        ).fetchall()
-        for row in rows:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT COALESCE(SUM(byte_count),0) as total "
+                "FROM scratch_entries WHERE agent_id = ?",
+                (agent_id,),
+            ).fetchone()
+            total = row["total"] or 0
             if total <= _MAX_AGENT_BYTES:
-                break
-            total -= row["byte_count"]
-            self._delete_entry(row)
+                return
+            # Evict oldest until within budget.
+            rows = self.conn.execute(
+                "SELECT * FROM scratch_entries WHERE agent_id = ? "
+                "ORDER BY created_at ASC",
+                (agent_id,),
+            ).fetchall()
+            for row in rows:
+                if total <= _MAX_AGENT_BYTES:
+                    break
+                total -= row["byte_count"]
+                self._delete_entry(row)
 
     # -- projection helpers -------------------------------------------------
 

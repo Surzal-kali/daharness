@@ -15,43 +15,33 @@ import time
 _TERMINATE_GRACE_S = 5.0
 
 
-def _terminate_proc_tree(
+def _terminate_proc_tree_status(
     pid: int, *, pid_start: float | None = None, started: float | None = None
-) -> bool:
-    """SIGTERM the process group (jobs spawn with start_new_session=True,
-    so the pgid == pid), grace-wait, then SIGKILL stragglers. Surgical:
-    never a global sweep, matching scale-doctrine rule 3.
+) -> tuple[bool, int | None]:
+    """Like :func:`_terminate_proc_tree`, returning ``(signalled, exit_code)``.
 
-    PID-fence: when the stored pid now belongs to a DIFFERENT process
-    (start mismatch against the row's recorded /proc starttime ticks —
-    legacy rows fall back to the ``started`` epoch estimate), nothing is
-    signalled and False is returned — killing an innocent process that
-    recycled the pid is the one unrecoverable outcome here.
-
-    Grace detection has a zombie trap: a dead-but-unreaped child answers
-    ``os.kill(pid, 0)`` successfully (the pid entry stays until waitpid).
-    So each grace tick ALSO tries a nonblocking waitpid — for our own
-    children that reaps the zombie instantly and ends the wait; for
-    foreign pids the EINVAL/ChildError is ignored and kill(pid,0) decides.
+    Preserves the real exit status (e.g. ``-15``) when the grace-loop's
+    nonblocking ``waitpid`` reaps a direct child before ``JobStore.stop()``
+    can call ``waitpid`` itself.
     """
     if _pid_matches(pid, pid_start, started) is False:
-        return False  # pid was recycled — refuse to signal the new occupant
+        return False, None  # pid was recycled — refuse to signal the new occupant
     try:
         os.killpg(pid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError, OSError):
         try:
             os.kill(pid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError, OSError):
-            return True
+            return True, None
     import errno
 
     deadline = time.monotonic() + _TERMINATE_GRACE_S
     while time.monotonic() < deadline:
         # Reap if it's our child (WNOHANG: 0 = still running, pid = reaped).
         try:
-            wpid, _status = os.waitpid(pid, os.WNOHANG)
+            wpid, status = os.waitpid(pid, os.WNOHANG)
             if wpid == pid:
-                return True  # reaped — fully dead, no zombie trap
+                return True, int(os.waitstatus_to_exitcode(status))
         except (ChildProcessError, OSError) as exc:
             if getattr(exc, "errno", None) == errno.ECHILD:
                 pass  # not our child — fall through to the pid probe
@@ -60,9 +50,9 @@ def _terminate_proc_tree(
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
-            return True  # exited (and someone else reaped it)
+            return True, None  # exited (and someone else reaped it)
         except (PermissionError, OSError):
-            return True  # alive but not signalable further
+            return True, None  # alive but not signalable further
         time.sleep(0.2)
     try:
         os.killpg(pid, signal.SIGKILL)
@@ -71,7 +61,17 @@ def _terminate_proc_tree(
             os.kill(pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError, OSError):
             pass
-    return True
+    return True, None
+
+
+def _terminate_proc_tree(
+    pid: int, *, pid_start: float | None = None, started: float | None = None
+) -> bool:
+    """SIGTERM the process group (jobs spawn with start_new_session=True,
+    so the pgid == pid), grace-wait, then SIGKILL stragglers. Surgical:
+    never a global sweep, matching scale-doctrine rule 3."""
+    sent, _rc = _terminate_proc_tree_status(pid, pid_start=pid_start, started=started)
+    return sent
 
 
 def _pid_alive(pid: int | None) -> bool | None:

@@ -33,11 +33,13 @@ idempotent schema init.  A per-target entry cap and TTL bound growth.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import json
 import logging
 import os
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -56,7 +58,8 @@ _MAX_ENTRIES_PER_TARGET = int(os.getenv("SNAPSHOT_MAX_ENTRIES", "200"))
 # sha256 fingerprint memo: (abs_path, mtime_ns, size) -> digest.  Hashing a
 # 40MB binary on every call would itself cost real time; this memo makes
 # repeat calls against an unchanged file O(1).
-_sha_memo: dict[tuple[str, int, int], str] = {}
+_sha_memo: OrderedDict[tuple[str, int, int], str] = OrderedDict()
+_sha_memo_lock = threading.Lock()
 _SHA_MEMO_MAX = 64
 
 
@@ -78,6 +81,7 @@ class SnapshotStore:
 
     def __init__(self, db_path: str | None = None):
         self.db_path = str(db_path or default_db_path())
+        self._lock = threading.RLock()
         self._repair_ownership_if_needed()
         self.conn = sqlite3.connect(self.db_path, timeout=10.0,
                                     check_same_thread=False)
@@ -169,20 +173,21 @@ class SnapshotStore:
         A hit bumps the ``hits`` counter (purely observational).  Returns a
         fresh dict each call — callers may mutate freely.
         """
-        row = self.conn.execute(
-            "SELECT id, result FROM snapshots WHERE cache_key = ?",
-            (cache_key,),
-        ).fetchone()
-        if row is None:
-            return None
-        try:
-            with self.conn:
-                self.conn.execute(
-                    "UPDATE snapshots SET hits = hits + 1 WHERE id = ?",
-                    (row["id"],),
-                )
-        except sqlite3.Error:
-            pass  # hit counting is observational, never fatal
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT id, result FROM snapshots WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                with self.conn:
+                    self.conn.execute(
+                        "UPDATE snapshots SET hits = hits + 1 WHERE id = ?",
+                        (row["id"],),
+                    )
+            except sqlite3.Error:
+                pass  # hit counting is observational, never fatal
         try:
             return json.loads(row["result"])
         except (ValueError, TypeError):
@@ -206,18 +211,19 @@ class SnapshotStore:
         """
         try:
             payload = json.dumps(result, default=str)
-            with self.conn:
-                self.conn.execute(
-                    """
-                    INSERT OR REPLACE INTO snapshots
+            with self._lock:
+                with self.conn:
+                    self.conn.execute(
+                        """
+                        INSERT OR REPLACE INTO snapshots
+                            (cache_key, content_key, op_key, target_sig,
+                             result, created_at, hits)
+                        VALUES (?, ?, ?, ?, ?, ?, 0)
+                        """,
                         (cache_key, content_key, op_key, target_sig,
-                         result, created_at, hits)
-                    VALUES (?, ?, ?, ?, ?, ?, 0)
-                    """,
-                    (cache_key, content_key, op_key, target_sig,
-                     payload, time.time()),
-                )
-                self._enforce_cap(content_key)
+                         payload, time.time()),
+                    )
+                    self._enforce_cap(content_key)
             return True
         except sqlite3.Error as exc:
             logger.warning("[snapshots] store failed for key=%s: %s",
@@ -246,27 +252,29 @@ class SnapshotStore:
         """Delete rows past TTL. Called opportunistically on put()/stats()."""
         cutoff = time.time() - _TTL_HOURS * 3600
         try:
-            with self.conn:
-                cur = self.conn.execute(
-                    "DELETE FROM snapshots WHERE created_at < ?", (cutoff,)
-                )
-                return cur.rowcount
+            with self._lock:
+                with self.conn:
+                    cur = self.conn.execute(
+                        "DELETE FROM snapshots WHERE created_at < ?", (cutoff,)
+                    )
+                    return cur.rowcount
         except sqlite3.Error:
             return 0
 
     def stats(self) -> dict[str, Any]:
         """Observed cache statistics (for the doctor/health surface)."""
         try:
-            row = self.conn.execute(
-                """
-                SELECT COUNT(*) AS entries,
-                       COALESCE(SUM(hits), 0) AS hits,
-                       COALESCE(SUM(CASE WHEN created_at < ? THEN 1 ELSE 0 END), 0)
-                           AS expired
-                FROM snapshots
-                """,
-                (time.time() - _TTL_HOURS * 3600,),
-            ).fetchone()
+            with self._lock:
+                row = self.conn.execute(
+                    """
+                    SELECT COUNT(*) AS entries,
+                           COALESCE(SUM(hits), 0) AS hits,
+                           COALESCE(SUM(CASE WHEN created_at < ? THEN 1 ELSE 0 END), 0)
+                               AS expired
+                    FROM snapshots
+                    """,
+                    (time.time() - _TTL_HOURS * 3600,),
+                ).fetchone()
             return {
                 "entries": row["entries"],
                 "hits": row["hits"],
@@ -280,30 +288,34 @@ class SnapshotStore:
     def clear(self) -> int:
         """Wipe all snapshots (operator/debug). Returns rows deleted."""
         try:
-            with self.conn:
-                cur = self.conn.execute("DELETE FROM snapshots")
-                return cur.rowcount
+            with self._lock:
+                with self.conn:
+                    cur = self.conn.execute("DELETE FROM snapshots")
+                    return cur.rowcount
         except sqlite3.Error:
             return 0
 
     def close(self) -> None:
-        try:
-            self.conn.close()
-        except sqlite3.Error:
-            pass
+        with self._lock:
+            try:
+                self.conn.close()
+            except sqlite3.Error:
+                pass
 
 
 # --- singleton -------------------------------------------------------------
 
 _store: SnapshotStore | None = None
+_store_lock = threading.Lock()
 
 
 def get_snapshot_store() -> SnapshotStore:
     """Process-wide singleton (mirrors scratch_store.get_store)."""
     global _store
-    if _store is None:
-        _store = SnapshotStore()
-    return _store
+    with _store_lock:
+        if _store is None:
+            _store = SnapshotStore()
+        return _store
 
 
 # --- key helpers -----------------------------------------------------------
@@ -319,17 +331,21 @@ def sha256_of_file(
     try:
         st = st if st is not None else os.stat(path)
         memo_key = (os.path.abspath(path), st.st_mtime_ns, st.st_size)
-        cached = _sha_memo.get(memo_key)
-        if cached is not None:
-            return cached
+        with _sha_memo_lock:
+            cached = _sha_memo.get(memo_key)
+            if cached is not None:
+                _sha_memo.move_to_end(memo_key)
+                return cached
         h = hashlib.sha256()
         with open(path, "rb") as fh:
             for chunk in iter(lambda: fh.read(1024 * 1024), b""):
                 h.update(chunk)
         digest = h.hexdigest()
-        if len(_sha_memo) >= _SHA_MEMO_MAX:
-            _sha_memo.clear()  # crude but bounded; re-hash cost is rare
-        _sha_memo[memo_key] = digest
+        with _sha_memo_lock:
+            _sha_memo[memo_key] = digest
+            _sha_memo.move_to_end(memo_key)
+            while len(_sha_memo) > _SHA_MEMO_MAX:
+                _sha_memo.popitem(last=False)
         return digest
     except OSError:
         return None

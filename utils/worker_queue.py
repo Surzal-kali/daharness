@@ -426,12 +426,29 @@ class WorkerQueue:
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def _sample_unit_peak(self, unit_key: str, pid: Any) -> float | None:
+    def _sample_unit_peak(
+        self,
+        unit_key: str,
+        pid: Any,
+        *,
+        pid_start: float | None = None,
+    ) -> float | None:
         """Raise a unit's `peak_rss_mib` to the kernel's current VmHWM.
         Monotonic-by-construction (VmHWM never regresses), the guarded
         UPDATE tolerates double samples. Autocommit single statement —
         safe inside poll paths that hold no transaction. Returns the peak
-        seen (None when the pid is gone — the LAST stored sample stands)."""
+        seen (None when the pid is gone or recycled — the LAST stored sample
+        stands)."""
+        if pid is None:
+            return None
+        if pid_start is not None:
+            from utils._jobstore_procs import _pid_matches
+
+            try:
+                if _pid_matches(int(pid), pid_start, None) is False:
+                    return None
+            except (TypeError, ValueError):
+                return None
         peak = _rss_hwm_mib(pid)
         if peak is None:
             return None
@@ -1033,10 +1050,15 @@ class WorkerQueue:
         from utils.job_store import get_store
 
         poll = get_store().poll(row["job_id"], tail=tail)
-        # Sample the unit's peak WHILE it runs — the kernel's VmHWM, read
-        # at this observation (and at every reaper pass), so a finished
-        # unit carries its measured worst footprint on the row.
-        peak_observed = self._sample_unit_peak(row["unit_key"], poll.get("pid"))
+        # Sample the unit's peak ONLY while it is still running (with
+        # pid_start fence) — never read /proc for a terminal/recycled PID.
+        peak_observed = None
+        if poll.get("status") not in ("done", "failed"):
+            peak_observed = self._sample_unit_peak(
+                row["unit_key"],
+                poll.get("pid"),
+                pid_start=poll.get("pid_start"),
+            )
         if peak_observed is not None:
             row = self.conn.execute(
                 "SELECT * FROM worker_units WHERE unit_key = ?", (unit_key,)
@@ -1227,26 +1249,26 @@ class WorkerQueue:
                 poll = jobs.poll(r["job_id"])
                 poll_status = poll.get("status")
                 if poll_status in ("done", "failed"):
-                    # Sample one last time (harmless when the pid is
-                    # already gone — the last live sample stands), then
-                    # record the unit's measured peak as evidence for
-                    # future admissions of the same content bytes. A
-                    # FAILED unit's peak is the OOM data the pool exists
-                    # to learn from — record it before release too.
-                    self._sample_unit_peak(r["unit_key"], poll.get("pid"))
-                    self._record_evidence(r["unit_key"])
+                    # Do NOT read /proc on a terminal job (PID may already be
+                    # recycled). Transition the row FIRST so concurrent
+                    # advance_queue() callers cannot double-count worker_rss.runs.
                     terminal = "finished" if poll_status == "done" else "failed"
                     cur = self.conn.execute(
                         "UPDATE worker_units SET status = ? "
                         "WHERE unit_key = ? AND status = 'launched'",
                         (terminal, r["unit_key"]),
                     )
-                    out["freed"] += cur.rowcount
+                    if cur.rowcount == 1:
+                        self._record_evidence(r["unit_key"])
+                        out["freed"] += 1
                 else:
                     # Running: raise the row's peak to the kernel's
-                    # current VmHWM before the process exits and takes
-                    # its /proc entry with it.
-                    self._sample_unit_peak(r["unit_key"], poll.get("pid"))
+                    # current VmHWM (PID-reuse-fenced) before exit.
+                    self._sample_unit_peak(
+                        r["unit_key"],
+                        poll.get("pid"),
+                        pid_start=poll.get("pid_start"),
+                    )
         except Exception:
             # job store down: promotions can still happen if slots free
             logging.getLogger(__name__).debug(
@@ -1324,8 +1346,13 @@ class WorkerQueue:
                         # recorded peak outruns capacity is cancelled the
                         # same way.
                         cap = acct["budget_capacity_mib"]
+                        head_pin = (
+                            int(head["budget_requested"])
+                            if head["budget_requested"] is not None
+                            else head["memory_budget"]
+                        )
                         head_effective, _evidence_peak = self._effective_claim(
-                            head["unit_key"], head["memory_budget"]
+                            head["unit_key"], head_pin
                         )
                         if cap is not None and head_effective > cap:
                             cur = self.conn.execute(

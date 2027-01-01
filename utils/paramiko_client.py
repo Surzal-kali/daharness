@@ -107,7 +107,10 @@ def _run_ssh_command(client, command: str, timeout: float = None,
     output_cap = (DEFAULT_SSH_EXEC_OUTPUT_CAP if output_cap is None
                   else int(output_cap))
 
-    chan = client.get_transport().open_session()
+    transport = client.get_transport()
+    if transport is None or not transport.is_active():
+        raise RuntimeError("SSH transport is closed or inactive")
+    chan = transport.open_session()
     try:
         chan.exec_command(command)
         # Nothing we run should wait on stdin: close it immediately. An
@@ -199,22 +202,14 @@ def _run_ssh_command(client, command: str, timeout: float = None,
         if out_len >= output_cap:
             envelope["stdout_truncated"] = True
         return envelope
-    except _SshExecTimeout:
-        # Terminate only the channel — the session (and its handle) survive.
-        # The remote process gets SIGHUP from the channel teardown.
+    finally:
+        # Always close the channel — even on normal return — so persistent
+        # sessions do not exhaust OpenSSH MaxSessions (default 10).
         try:
             chan.close()
         except Exception:
             logging.getLogger(__name__).debug(
                 "swallowed exception in _run_ssh_command", exc_info=True)
-        raise
-    except Exception:
-        try:
-            chan.close()
-        except Exception:
-            logging.getLogger(__name__).debug(
-                "swallowed exception in _run_ssh_command", exc_info=True)
-        raise
 
 
 def _format_ssh_result(env: dict) -> str:
@@ -363,30 +358,54 @@ def ssh_shell(handle: str, command: str, timeout: float = 10.0):
     if not _sc_ok:
         raise ScopeGateError(f"scope gate: {_sc_reason}")
 
+    channel = None
     try:
-        channel = session.client.get_transport().open_session()
+        transport = session.client.get_transport()
+        if transport is None or not transport.is_active():
+            return f"SSH session {handle} transport is closed."
+        channel = transport.open_session()
         channel.get_pty()
         channel.invoke_shell()
-        channel.settimeout(float(timeout))
-
-        import time
+        wait_s = max(0.5, float(timeout))
+        channel.settimeout(wait_s)
 
         # Drain any banner/motd the server sends on connect.
-        time.sleep(0.5)
-        if channel.recv_ready():
-            channel.recv(4096)
+        time.sleep(0.3)
+        while channel.recv_ready():
+            if not channel.recv(4096):
+                break
 
         channel.send(command + "\n")
-        time.sleep(1)
+        deadline = time.monotonic() + wait_s
+        idle_deadline = deadline
+        output = bytearray()
+        while time.monotonic() < deadline:
+            got = False
+            while channel.recv_ready():
+                chunk = channel.recv(4096)
+                if not chunk:
+                    got = False
+                    break
+                output.extend(chunk)
+                got = True
+            if got:
+                idle_deadline = min(deadline, time.monotonic() + 0.5)
+            elif channel.closed or channel.exit_status_ready() or (output and time.monotonic() >= idle_deadline):
+                break
+            time.sleep(0.05)
 
-        output = b""
-        while channel.recv_ready():
-            output += channel.recv(4096)
-
-        channel.close()
+        if hasattr(session, "touch"):
+            session.touch()
         return output.decode("utf-8", errors="replace")
     except Exception as e:
         return f"SSH shell error: {e}"
+    finally:
+        if channel is not None:
+            try:
+                channel.close()
+            except Exception:
+                logging.getLogger(__name__).debug(
+                    "swallowed exception in ssh_shell", exc_info=True)
 
 
 @framework_tool(
@@ -490,6 +509,7 @@ def paramiko_client(hostname: str, username: str, password: str, command: str):
     _sc_ok, _sc_reason = check_scan(hostname)
     if not _sc_ok:
         raise ScopeGateError(f"scope gate: {_sc_reason}")
+    client = None
     try:
         client = paramiko.SSHClient()
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
@@ -507,7 +527,13 @@ def paramiko_client(hostname: str, username: str, password: str, command: str):
                 f"{DEFAULT_SSH_EXEC_TIMEOUT:.0f}s cap (SSH_EXEC_TIMEOUT) and "
                 "was terminated."
             )
-        client.close()
         return _format_ssh_result(env)
     except Exception as e:
         return f"SSH Connection Error: {e}"
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                logging.getLogger(__name__).debug(
+                    "swallowed exception closing paramiko client", exc_info=True)

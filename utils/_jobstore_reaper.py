@@ -30,10 +30,10 @@ def register(store: "JobStore") -> None:
         _ACTIVE_STORES.add(store)
         if _REAPER_THREAD is not None and _REAPER_THREAD.is_alive():
             return
-    _REAPER_THREAD = threading.Thread(
-        target=_reaper_loop, name="job-store-reaper", daemon=True
-    )
-    _REAPER_THREAD.start()
+        _REAPER_THREAD = threading.Thread(
+            target=_reaper_loop, name="job-store-reaper", daemon=True
+        )
+        _REAPER_THREAD.start()
 
 
 def wake() -> None:
