@@ -63,6 +63,63 @@ def _json_or_none(res) -> str:
     return json.dumps(res, indent=2, default=str)
 
 
+def _run_scope_search(
+    query: str = "",
+    *,
+    platform: str = "all",
+    limit: int = 10,
+    with_assets: bool = False,
+    handle: str = "",
+    refresh: bool = False,
+    as_json: bool = False,
+) -> None:
+    """Execute and render a bug-bounty board search with typed arguments."""
+    if not query and not handle:
+        print("  Usage: scope search <query> [--platform all|h1|intigriti|bugcrowd] [--assets]")
+        print("                            [--handle <h>] [--refresh] [--limit N] [--json]")
+        return
+    from auxiliaries import program_scope
+    res = program_scope.search_programs(query=query, platform=platform, limit=limit,
+                                        with_assets=with_assets, handle=handle,
+                                        refresh=refresh)
+    if as_json:
+        print("  " + _json_or_none(res))
+        return
+    if not res.get("rows"):
+        err = res.get("error") or res.get("lane_errors") or "no match"
+        print("  scope search: " + (err if isinstance(err, str) else json.dumps(err)))
+        return
+    for r in res["rows"]:
+        bounty = r.get("bounty")
+        btxt = (("bounties=yes" if bounty else "bounties=no")
+                if isinstance(bounty, bool) else str(bounty or ""))
+        state = f" state={r['state']}" if r.get("state") else ""
+        name = r.get("name") or "?"
+        print(f"  {r['platform']:<9} | {str(r.get('handle') or '?'):<24} | {name} | {btxt}{state}")
+    for lane, err in (res.get("lane_errors") or {}).items():
+        print(f"  [{lane}] {err}")
+    if res.get("lane_truncated"):
+        print("  (index truncated at the page cap — refine the query)")
+    for key, a in (res.get("assets") or {}).items():
+        if not isinstance(a, dict) or a.get("error"):
+            print(f"  == {key}: {a.get('error') if isinstance(a, dict) else a}")
+            continue
+        counts = a.get("counts") or {}
+        bs = a.get("bounty_stats") or {}
+        print(f"  == {key} — {a.get('program_name') or ''}: "
+              f"{counts.get('in_scope', 0)} in-scope, "
+              f"{counts.get('out_of_scope_assets', 0)} OOS, "
+              f"bounty-eligible {bs.get('bounty_eligible_in_scope', 0)} / "
+              f"no-bounty {bs.get('no_bounty_in_scope', 0)}")
+        for row in a.get("assets") or []:
+            flag = "bounty" if row.get("eligible_for_bounty") else "no-bounty"
+            print(f"     {str(row.get('asset_type') or '?'):<9} "
+                  f"{str(row.get('asset_identifier') or ''):<44} {flag:<9} "
+                  f"{row.get('detail') or ''}")
+        if a.get("assets_truncated"):
+            print("     ... (asset rows truncated)")
+
+
 def _scope_command(rest: str):
     """Handle the ``scope`` REPL command — operator-only packet-scope gate.
     This is the ONLY control surface for the packet-scope gate; it is
@@ -192,50 +249,15 @@ def _scope_command(rest: str):
             else:
                 query = f"{query} {tok}"  # multi-word keyword
             i += 1
-        if not query and not handle:
-            print("  Usage: scope search <query> [--platform all|h1|intigriti|bugcrowd] [--assets]")
-            print("                            [--handle <h>] [--refresh] [--limit N] [--json]")
-            return
-        from auxiliaries import program_scope
-        res = program_scope.search_programs(query=query, platform=platform, limit=limit,
-                                            with_assets=with_assets, handle=handle,
-                                            refresh=refresh)
-        if as_json:
-            print("  " + _json_or_none(res))
-            return
-        if not res.get("rows"):
-            err = res.get("error") or res.get("lane_errors") or "no match"
-            print("  scope search: " + (err if isinstance(err, str) else json.dumps(err)))
-            return
-        for r in res["rows"]:
-            bounty = r.get("bounty")
-            btxt = (("bounties=yes" if bounty else "bounties=no")
-                    if isinstance(bounty, bool) else str(bounty or ""))
-            state = f" state={r['state']}" if r.get("state") else ""
-            name = r.get("name") or "?"
-            print(f"  {r['platform']:<9} | {str(r.get('handle') or '?'):<24} | {name} | {btxt}{state}")
-        for lane, err in (res.get("lane_errors") or {}).items():
-            print(f"  [{lane}] {err}")
-        if res.get("lane_truncated"):
-            print("  (index truncated at the page cap — refine the query)")
-        for key, a in (res.get("assets") or {}).items():
-            if not isinstance(a, dict) or a.get("error"):
-                print(f"  == {key}: {a.get('error') if isinstance(a, dict) else a}")
-                continue
-            counts = a.get("counts") or {}
-            bs = a.get("bounty_stats") or {}
-            print(f"  == {key} — {a.get('program_name') or ''}: "
-                  f"{counts.get('in_scope', 0)} in-scope, "
-                  f"{counts.get('out_of_scope_assets', 0)} OOS, "
-                  f"bounty-eligible {bs.get('bounty_eligible_in_scope', 0)} / "
-                  f"no-bounty {bs.get('no_bounty_in_scope', 0)}")
-            for row in a.get("assets") or []:
-                flag = "bounty" if row.get("eligible_for_bounty") else "no-bounty"
-                print(f"     {str(row.get('asset_type') or '?'):<9} "
-                      f"{str(row.get('asset_identifier') or ''):<44} {flag:<9} "
-                      f"{row.get('detail') or ''}")
-            if a.get("assets_truncated"):
-                print("     ... (asset rows truncated)")
+        _run_scope_search(
+            query=query,
+            platform=platform,
+            limit=limit,
+            with_assets=with_assets,
+            handle=handle,
+            refresh=refresh,
+            as_json=as_json,
+        )
         return
 
     elif sub in ("add-ip", "add_ip", "add"):

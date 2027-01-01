@@ -227,20 +227,26 @@ def parse_flag_args(tokens: list[str], manifest: ToolManifest | None = None) -> 
     # Fallback: entire arg string is JSON
     if tokens[0].startswith("{"):
         try:
-            return json.loads(" ".join(tokens))
+            parsed = json.loads(" ".join(tokens))
         except json.JSONDecodeError:
             pass
+        else:
+            if not isinstance(parsed, dict):
+                raise ValueError("JSON arguments must be a JSON object")
+            return parsed
 
     # --json marker: everything after it is JSON
     if tokens[0] == "--json":
         remainder = tokens[1:]
         if not remainder:
-            return {}
+            raise ValueError("--json requires a JSON object argument")
         try:
-            return json.loads(" ".join(remainder))
+            parsed = json.loads(" ".join(remainder))
         except json.JSONDecodeError as e:
-            print(f"  Invalid JSON after --json: {e}")
-            return {}
+            raise ValueError(f"Invalid JSON after --json: {e}") from e
+        if not isinstance(parsed, dict):
+            raise ValueError("--json argument must be a JSON object")
+        return parsed
 
     # Build type map from the manifest schema (the authoritative source)
     type_map: dict[str, str] = {}
@@ -347,6 +353,38 @@ def _anchor_pytest_arg(arg: str) -> str:
     return arg
 
 
+_PYTEST_VALUE_FLAGS = frozenset({
+    "-k", "-m", "-o", "-c", "-W", "-p", "-n",
+    "--ignore", "--ignore-glob", "--deselect", "--rootdir",
+    "--confcutdir", "--basetemp", "--junitxml", "--override-ini",
+    "--log-file", "--dist", "--maxfail", "--tb", "--durations",
+    "--color",
+})
+
+
+def _targets_test_path(anchored: list[str]) -> bool:
+    """Return True when passthrough args contain a positional test target."""
+    skip_next = False
+    for a in anchored:
+        if skip_next:
+            skip_next = False
+            continue
+        if a in _PYTEST_VALUE_FLAGS:
+            skip_next = True
+            continue
+        if a.startswith("-"):
+            continue
+        file_part = a.partition("::")[0]
+        if (
+            file_part == "tests"
+            or file_part.startswith("tests/")
+            or "/tests/" in file_part
+            or file_part.endswith(".py")
+        ):
+            return True
+    return False
+
+
 def _selftest_argv(extra_args: list[str] | None = None) -> list[str]:
     """Build the selftest macro's pytest argv (see :func:`run_selftest`).
 
@@ -364,8 +402,7 @@ def _selftest_argv(extra_args: list[str] | None = None) -> list[str]:
     """
     extra = [a for a in (extra_args or []) if a not in ("--force", "-f")]
     anchored = [_anchor_pytest_arg(a) for a in extra]
-    covers_suite = any(
-        "tests/" in a or a.endswith(".py") for a in anchored)
+    covers_suite = _targets_test_path(anchored)
     argv = list(_PYTEST_ARGS)
     if not covers_suite:
         argv.append(str(_REPO_ROOT / "tests"))

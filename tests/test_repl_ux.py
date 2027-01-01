@@ -143,3 +143,110 @@ class TestLazyPayloadsAndCompleter:
 
         assert {c["text"] for c in get_completions("engagement ")} == set(ENGAGEMENT_SUBCOMMANDS)
         assert {c["text"] for c in get_completions("scope ")} == set(SCOPE_SUBCOMMANDS)
+
+
+class TestReplBugFixes:
+    def test_parse_flag_args_rejects_bad_or_non_dict_json(self):
+        from replkit.core import parse_flag_args
+
+        with pytest.raises(ValueError, match="requires a JSON object"):
+            parse_flag_args(["--json"])
+        with pytest.raises(ValueError, match="Invalid JSON"):
+            parse_flag_args(["--json", "{bad"])
+        with pytest.raises(ValueError, match="must be a JSON object"):
+            parse_flag_args(["--json", "[1, 2]"])
+        assert parse_flag_args(["--json", '{"target": "127.0.0.1"}']) == {"target": "127.0.0.1"}
+
+    def test_oneshot_run_aborts_on_bad_json(self, capsys):
+        from replkit.commands import oneshot_run
+
+        m = _sample_manifest()
+        with (
+            patch("replkit.commands.discover_tools", return_value=[m]),
+            patch("replkit.commands.run_tool", new_callable=AsyncMock) as mock_run,
+        ):
+            rc = asyncio.run(oneshot_run(m.module_id, ["--json", "{bad"]))
+        assert rc == 1
+        mock_run.assert_not_called()
+        assert "Argument error" in capsys.readouterr().out
+
+    def test_scope_search_does_not_split_or_inject_flags(self):
+        from replkit.namespace import build_ipython_namespace
+
+        ns = build_ipython_namespace([_sample_manifest()])
+        with patch("auxiliaries.program_scope.search_programs", return_value={"rows": []}) as mock_search:
+            ns["scope_search"]("foo'bar --refresh", handle="a b", assets=True, limit=5)
+        mock_search.assert_called_once_with(
+            query="foo'bar --refresh",
+            platform="all",
+            limit=5,
+            with_assets=True,
+            handle="a b",
+            refresh=False,
+        )
+
+    def test_brain_socket_alive_uses_connect_not_exists(self, tmp_path):
+        import socket
+        import replkit.ipython_ui as ui
+
+        ui._brain_probe_cache = ("", 0.0, False)
+        stale = tmp_path / "stale.sock"
+        stale.write_text("")
+        assert ui._brain_socket_alive(str(stale), ttl_s=0.0) is False
+
+        live = tmp_path / "live.sock"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(live))
+        srv.listen(1)
+        try:
+            assert ui._brain_socket_alive(str(live), ttl_s=60.0) is True
+            # Cached hit while within TTL even after closing.
+            srv.close()
+            assert ui._brain_socket_alive(str(live), ttl_s=60.0) is True
+            assert ui._brain_socket_alive(str(live), ttl_s=0.0) is False
+        finally:
+            srv.close()
+
+    def test_bottom_toolbar_logs_instead_of_printing(self, capsys):
+        pytest.importorskip("prompt_toolkit")
+        import replkit.ipython_ui as ui
+
+        shell = MagicMock()
+        shell.pt_app.app.current_buffer.document.cursor_position_row = 0
+        shell.pt_app.app.current_buffer.document.cursor_position_col = 0
+        shell.pt_app.app.current_buffer.text = "x = 1"
+        shell.user_ns = {}
+
+        with (
+            patch.object(ui, "_cell_local_vars", side_effect=RuntimeError("boom")),
+            patch.object(ui, "_user_globals", side_effect=RuntimeError("boom")),
+            patch.object(ui, "_brain_socket_alive", side_effect=RuntimeError("boom")),
+            patch("utils.scope_gate.is_armed", side_effect=RuntimeError("boom")),
+        ):
+            ui._bottom_toolbar(shell)
+        assert capsys.readouterr().out == ""
+
+    def test_f3_binding_uses_workspace_root(self, monkeypatch, tmp_path):
+        pytest.importorskip("prompt_toolkit")
+        import replkit.ipython_ui as ui
+
+        monkeypatch.setattr(ui, "_IPYTHON_NVIM_ESCAPE", True)
+        monkeypatch.setattr(ui, "_IPYTHON_EDITOR", "nvim")
+        monkeypatch.setattr(ui, "resolve_workspace_root", lambda: tmp_path)
+
+        shell = MagicMock()
+        shell.pt_app.key_bindings = None
+        ui._install_toolbar_and_keybindings(shell)
+
+        f3_binding = next(b for b in shell.pt_app.key_bindings.bindings if b.keys == ("f3",))
+        calls = []
+
+        async def _fake_run_in_terminal(fn, in_executor=False):
+            fn()
+
+        with (
+            patch("prompt_toolkit.application.run_in_terminal.run_in_terminal", side_effect=_fake_run_in_terminal),
+            patch("subprocess.call", side_effect=lambda argv: calls.append(argv) or 0),
+        ):
+            asyncio.run(f3_binding.handler(MagicMock()))
+        assert calls == [["nvim", str(tmp_path)]]

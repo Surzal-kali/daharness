@@ -289,18 +289,16 @@ def build_ipython_namespace(
 
             scope_search("starbucks", assets=True)
         """
-        from replkit.operator_cli import _scope_command
-        flags = [f"--platform={platform}", f"--limit={limit}"]
-        if assets:
-            flags.append("--assets")
-        if handle:
-            flags.append(f"--handle={handle}")
-        if refresh:
-            flags.append("--refresh")
-        if as_json:
-            flags.append("--json")
-        rest = f"search {query} {' '.join(flags)}"
-        _scope_command(rest)
+        from replkit.operator_cli import _run_scope_search
+        _run_scope_search(
+            query=query,
+            platform=platform,
+            limit=limit,
+            with_assets=assets,
+            handle=handle,
+            refresh=refresh,
+            as_json=as_json,
+        )
     ns["scope_search"] = _scope_search
 
     return ns

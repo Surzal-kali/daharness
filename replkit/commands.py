@@ -261,7 +261,11 @@ async def repl_loop(manifests: list[ToolManifest]):
                 if arguments is None:
                     continue
             else:
-                arguments = parse_flag_args(arg_tokens, manifest=m)
+                try:
+                    arguments = parse_flag_args(arg_tokens, manifest=m)
+                except ValueError as e:
+                    print(f"  Argument error: {e}")
+                    continue
 
             result = await run_tool(tool_id, arguments, manifests)
             print_result(result)
@@ -339,7 +343,11 @@ async def oneshot_run(tool_id: str, arg_tokens: list[str]):
         if arguments is None:
             return 1
     else:
-        arguments = parse_flag_args(arg_tokens, manifest=m)
+        try:
+            arguments = parse_flag_args(arg_tokens, manifest=m)
+        except ValueError as e:
+            print(f"Argument error: {e}")
+            return 1
 
     result = await run_tool(tool_id, arguments, manifests)
     print_result(result)

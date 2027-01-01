@@ -50,6 +50,18 @@ def test_keyword_filter_keeps_anchor(core):
     assert any(a.endswith("/tests") for a in argv), argv
 
 
+def test_flag_value_ending_in_py_keeps_anchor(core):
+    argv = _argv(core, "-k", "test_foo.py")
+    assert any(a.endswith("/tests") for a in argv), argv
+    assert "-k" in argv and "test_foo.py" in argv
+
+
+def test_bare_tests_dir_skips_base_anchor(core):
+    argv = _argv(core, "tests")
+    assert "tests" in argv
+    assert not [a for a in argv if a.endswith("/tests")], argv
+
+
 def test_test_file_extra_skips_base_anchor(core):
     argv = _argv(core, "test_prelaunch_guard.py")
     assert "tests/test_prelaunch_guard.py" in argv

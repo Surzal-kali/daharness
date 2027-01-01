@@ -36,11 +36,44 @@ Env knobs (all optional):
   IPYTHON_NVIM_ESCAPE       1/0 — F3 full-nvim-session escape hatch.
 """
 
-from pathlib import Path
+import logging
 import os
 import shlex
+import socket
+import time
 
-from constants import brain_socket_path
+from constants import brain_socket_path, resolve_workspace_root
+
+logger = logging.getLogger(__name__)
+
+_BRAIN_PROBE_TTL_S = 2.0
+_brain_probe_cache: tuple[str, float, bool] = ("", 0.0, False)
+
+
+def _brain_socket_alive(
+    sock_path: str | None = None,
+    *,
+    ttl_s: float = _BRAIN_PROBE_TTL_S,
+) -> bool:
+    """Probe the Brain Unix socket with connect() (never Path.exists()), TTL-cached."""
+    global _brain_probe_cache
+    path = sock_path if sock_path is not None else str(brain_socket_path())
+    now = time.monotonic()
+    cached_path, cached_at, cached_ok = _brain_probe_cache
+    if path == cached_path and (now - cached_at) < ttl_s:
+        return cached_ok
+    ok = False
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(0.05)
+        sock.connect(path)
+        ok = True
+    except OSError:
+        ok = False
+    finally:
+        sock.close()
+    _brain_probe_cache = (path, now, ok)
+    return ok
 
 # Env knobs for the toolbar / globals display.
 _IPYTHON_COLORS = os.getenv("IPYTHON_COLORS", "linux")  # linux|neutral|lightbg|nocolor|pride|gruvbox-dark
@@ -290,7 +323,7 @@ def _bottom_toolbar(shell):
                     preview_str += " …"
                 parts.append(("class:toolbar.cellpreview", f" {preview_str} "))
         except Exception:
-            print("[toolbar] cell-local vars skipped (IPython version may not support this)")
+            logger.debug("swallowed exception in _bottom_toolbar (cell-local vars)", exc_info=True)
 
     # ── Committed globals count + compact preview ──────────────────────
     try:
@@ -313,7 +346,7 @@ def _bottom_toolbar(shell):
                 preview_str += " …"
             parts.append(("class:toolbar.preview", f" {preview_str} "))
     except Exception:
-        print("[toolbar] committed globals preview skipped (IPython version may not support this)")
+        logger.debug("swallowed exception in _bottom_toolbar (globals preview)", exc_info=True)
 
     # ── Scope-armed marker ─────────────────────────────────────────────
     try:
@@ -321,17 +354,16 @@ def _bottom_toolbar(shell):
         if _is_armed():
             parts.append(("class:toolbar.scope", " [SCOPE ARMED] "))
     except Exception:
-        print("[toolbar] scope-armed check skipped (IPython version may not support this)")
+        logger.debug("swallowed exception in _bottom_toolbar (scope check)", exc_info=True)
 
     # ── Brain socket status ────────────────────────────────────────────
     try:
-        sock = Path(brain_socket_path())
-        if sock.exists():
+        if _brain_socket_alive():
             parts.append(("class:toolbar.brain", " brain:✓ "))
         else:
             parts.append(("class:toolbar.brain.down", " brain:✗ "))
     except Exception:
-        print("[toolbar] brain socket check skipped (IPython version may not support this)")
+        logger.debug("swallowed exception in _bottom_toolbar (brain socket check)", exc_info=True)
 
     return FormattedText(parts)
 
@@ -529,7 +561,7 @@ def _install_toolbar_and_keybindings(shell) -> None:
             from prompt_toolkit.application.run_in_terminal import run_in_terminal
             await run_in_terminal(
                 lambda: subprocess.call(
-                    shlex.split(_IPYTHON_EDITOR) + [str(Path(__file__).resolve().parent)]
+                    shlex.split(_IPYTHON_EDITOR) + [str(resolve_workspace_root())]
                 ),
                 in_executor=True,
             )
