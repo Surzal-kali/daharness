@@ -4,6 +4,7 @@ import asyncio
 import ipaddress
 import os
 import json
+import re
 import secrets
 import time as _time
 from typing import Any, Literal
@@ -14,24 +15,104 @@ from constants import framework_tool
 from pymetasploit3.msfrpc import MsfRpcClient
 from utils.handles import format_handle, parse_handle
 
-load_dotenv(override=True)
+logger = logging.getLogger(__name__)
+
+# Do not clobber pre-set runtime/test env vars on import (override=False).
+load_dotenv(override=False)
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning("invalid integer for %s=%r; using default %d", name, raw, default)
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        logger.warning("invalid float for %s=%r; using default %s", name, raw, default)
+        return default
+
+
+def _session_sort_key(sid: Any) -> tuple[int, Any]:
+    """Sort numeric session IDs numerically, falling back cleanly for non-ints."""
+    try:
+        return (0, int(sid))
+    except (TypeError, ValueError):
+        return (1, str(sid))
+
+
+def _coerce_option(opt_name: str, opt_val: Any, target_module: Any) -> Any:
+    """Coerce JSON-string option values using pymetasploit3 option metadata."""
+    if target_module is None or opt_name not in target_module.options:
+        return opt_val
+    mopt = getattr(target_module, "_moptions", {}).get(opt_name, {})
+    opt_type = mopt.get("type", "")
+    if opt_type == "bool":
+        if isinstance(opt_val, str):
+            return opt_val.lower() in ("true", "1", "yes")
+        return bool(opt_val)
+    if opt_type == "integer":
+        try:
+            return int(opt_val)
+        except (ValueError, TypeError):
+            return opt_val
+    return opt_val
+
+
+def _open_msf_log():
+    """Open the msfrpcd log file with O_NOFOLLOW (symlink-safe), 0600."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    for msf_path in (
+        "/tmp/msfconsole_mcp.log",
+        f"/tmp/msfconsole_mcp-{os.geteuid()}.log",
+    ):
+        try:
+            fd = os.open(msf_path, flags, 0o600)
+            return os.fdopen(fd, "ab")
+        except OSError:
+            continue
+    return None
+
+
+def _is_windows_session(info: dict[str, Any]) -> bool:
+    """Best-effort check for Windows cmd.exe shell sessions."""
+    haystack = " ".join(
+        str(info.get(k, "") or "") for k in ("platform", "desc", "arch", "info")
+    ).lower()
+    return "windows" in haystack or "cmd.exe" in haystack or "win32" in haystack
+
 
 MSGRPC_PASSWORD = os.getenv("MSGRPC_PASSWORD", "msfadmin")
-MSF_RPC_PORT = int(os.getenv("MSF_RPC_PORT", "55553"))
+MSF_RPC_PORT = _env_int("MSF_RPC_PORT", 55553)
 MSF_RPC_HOST = os.getenv("MSF_RPC_HOST", "127.0.0.1")
 
 # How long dispatch_metasploit polls for new sessions after firing the module.
 # ssh_login / similar auxiliaries take a few seconds to connect and create
 # a session; without polling, the tool returns before the session exists
 # and the caller never learns the session ID.
-MSF_SESSION_POLL_SECONDS = float(os.getenv("MSF_SESSION_POLL_SECONDS", "60"))
-MSF_SESSION_POLL_INTERVAL = float(os.getenv("MSF_SESSION_POLL_INTERVAL", "2"))
+MSF_SESSION_POLL_SECONDS = _env_float("MSF_SESSION_POLL_SECONDS", 60.0)
+MSF_SESSION_POLL_INTERVAL = _env_float("MSF_SESSION_POLL_INTERVAL", 2.0)
 
 # Hard cap on how much of a module's 'module.results' output we render into
 # the tool's return string.  A wide portscan or large cred dump can be many
 # KB; letting that flow straight into the model's context is wasteful and
 # noisy.  Truncate with a marker so the caller knows there's more.
-MSF_RESULT_RENDER_MAX = int(os.getenv("MSF_RESULT_RENDER_MAX", "2000"))
+MSF_RESULT_RENDER_MAX = _env_int("MSF_RESULT_RENDER_MAX", 2000)
+
+# Bounded read loop for interact_session (shell / meterpreter).
+MSF_INTERACT_INITIAL_WAIT = _env_float("MSF_INTERACT_INITIAL_WAIT", 1.5)
+MSF_INTERACT_POLL_INTERVAL = _env_float("MSF_INTERACT_POLL_INTERVAL", 0.5)
+MSF_INTERACT_MAX_WAIT = _env_float("MSF_INTERACT_MAX_WAIT", 15.0)
 
 
 def _render_module_result(result):
@@ -81,15 +162,15 @@ class MetasploitClient:
         which upstream used to report as 'Success'.
         """
         if not hasattr(self, 'client') or self.client is None:
-            print("[i] No MSF RPC client on this instance; attempting lazy start...")
+            logger.info("No MSF RPC client on this instance; attempting lazy start")
             await self.start_mcp()
             # start_mcp returns a Process or None (None when it reused an
             # already-running msfconsole, or on failure); success is signalled
             # by the client actually being populated, not by the return value.
             if not getattr(self, 'client', None):
-                print(
-                    "[!] Metasploit RPC could not be started (msfrpcd may "
-                    "not be running or failed to bind)."
+                logger.warning(
+                    "Metasploit RPC could not be started (msfrpcd may not be "
+                    "running or failed to bind)."
                 )
                 return False
         return True
@@ -106,42 +187,42 @@ class MetasploitClient:
         authentication.
         """
         import socket as _socket
-        deadline = _time.time() + timeout
-        while _time.time() < deadline:
+
+        def _probe() -> bool:
             try:
                 with _socket.create_connection((host, port), timeout=2):
                     return True
             except (ConnectionRefusedError, OSError, _socket.timeout):
-                pass
+                return False
+
+        deadline = _time.time() + timeout
+        while _time.time() < deadline:
+            if await asyncio.to_thread(_probe):
+                return True
             await asyncio.sleep(interval)
         return False
 
     async def _kill_orphan_msfrpcd(self) -> bool:
-        """Kill an already-running msfrpcd we didn't spawn.
+        """Kill an already-running msfrpcd owned by the current uid.
 
-        Returns True if a process was found and signalled.  Used by the
-        orphan-recovery path in start_mcp: when the reuse-path auth fails
-        (the daemon was launched with a different password — e.g. a
-        previous harness instance with a rotated token, or a stale
-        daemon from a crashed run), we kill the orphan and relaunch
-        fresh with a new rotated credential instead of slamming into an
-        auth-shaped brick wall.
+        Scoped with ``-u <euid>`` so orphan recovery never signals another
+        user's daemon. Returns True if a process was found and signalled.
         """
         try:
             proc = await asyncio.create_subprocess_exec(
-                "pkill", "-f", "[m]sfrpcd",
+                "pkill", "-u", str(os.geteuid()), "-f", "[m]sfrpcd",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
             await proc.communicate()
             killed = proc.returncode == 0
             if killed:
-                print("[i] killed orphan msfrpcd; waiting for port to clear...")
+                logger.info("killed orphan msfrpcd; waiting for port to clear")
                 # Give the OS a moment to release the TCP port.
                 await asyncio.sleep(2)
             return killed
-        except Exception as exc:
-            print(f"[!] failed to kill orphan msfrpcd: {exc}")
+        except Exception:
+            logger.debug("failed to kill orphan msfrpcd", exc_info=True)
             return False
 
     async def start_mcp(self):
@@ -164,14 +245,10 @@ class MetasploitClient:
         host = MSF_RPC_HOST
         port = MSF_RPC_PORT
         try:
-            # Check if msfrpcd is already running so we don't spawn a
-            # duplicate that would fail to bind the port.  Use -f (full
-            # cmdline match) and the '[m]sfrpcd' regex trick so pgrep
-            # cannot match its own command line or the shell running it.
-            # create_subprocess_exec (no shell) avoids an intermediate
-            # bash process whose argv could be matched.
+            # Check if msfrpcd is already running (scoped to current uid) so
+            # we don't spawn a duplicate or touch another user's daemon.
             proc = await asyncio.create_subprocess_exec(
-                "pgrep", "-f", "[m]sfrpcd",
+                "pgrep", "-u", str(os.geteuid()), "-f", "[m]sfrpcd",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -179,43 +256,16 @@ class MetasploitClient:
 
             launched_process = None
             if not stdout:
-                print("[i] msfrpcd is not running; launching it...")
-                # Rotate the RPC password on every fresh spawn so a
-                # daemon restarted by this harness never reuses the
-                # credential a previous (or killed) instance was
-                # launched with.  The token is random per-init and
-                # stored on the instance so the MsfRpcClient below
-                # connects with the SAME password we just passed to
-                # -P.  The env var (MSGRPC_PASSWORD) is only used on
-                # the reuse path below (a daemon we didn't spawn —
-                # we can't rotate its credential).
+                logger.info("msfrpcd is not running; launching it")
                 pwd = secrets.token_hex(16)
                 self._rpc_password = pwd
-                # Stream msfrpcd's output to a log file so models can read back
-                # the console stdout/stderr via the read_logs('msf') tool. The
-                # old code piped to PIPE, which was never drained, so the tool
-                # always reported the log missing. Append-mode keeps history
-                # across framework restarts (matches the Brain/ZAP pattern in
-                # bootstrap.start_brain_server / start_zap_daemon).
-                # Non-fatal: a poisoned/immutable /tmp/msfconsole_mcp.log must
-                # not kill the msfrpcd launch -- fall back to a uid-scoped path
-                # then DEVNULL (same pattern as bootstrap._open_child_log).
-                msf_log = None
-                for _msf_path in (f"/tmp/msfconsole_mcp.log",
-                                  f"/tmp/msfconsole_mcp-{os.geteuid()}.log"):
-                    try:
-                        msf_log = open(_msf_path, "ab")
-                        break
-                    except OSError:
-                        continue
+                msf_log = _open_msf_log()
                 if msf_log is None:
                     msf_log = asyncio.subprocess.DEVNULL
-                    print("[!] /tmp/msfconsole_mcp*.log unwritable; msfrpcd stdout -> DEVNULL")
-                # -f keeps the daemon in the foreground: without it msfrpcd
-                # self-daemonizes, the tracked launcher exits and the ruby
-                # daemon reparents to PID 1, escaping bootstrap.stop()'s reap
-                # (observed live on the packaging VM 2026-10-20: an msfrpcd
-                # per boot cycle, PPID 1, holding :55553).
+                    logger.warning(
+                        "/tmp/msfconsole_mcp*.log unwritable/unsafe; msfrpcd stdout -> DEVNULL"
+                    )
+                # -f keeps the daemon in the foreground so bootstrap can reap it.
                 launched_process = await asyncio.create_subprocess_exec(
                     self.mcp_path,
                     "-f",
@@ -229,58 +279,41 @@ class MetasploitClient:
                     stderr=asyncio.subprocess.STDOUT,
                     start_new_session=True,
                 )
-                # Track the log fd so bootstrap.stop() can close it when it
-                # reaps this process -- otherwise the fd leaks for the
-                # lifetime of the interpreter. bootstrap.register_child_log_fd
-                # picks this up via start_metasploit_mcp. Only track real file
-                # objects (DEVNULL is an int with no .close()).
                 self._msf_log_fd = msf_log if hasattr(msf_log, "close") else None
             else:
-                print("[i] msfrpcd already running; connecting to it...")
-                # Reuse path: we did not spawn this daemon, so we
-                # cannot rotate its credential.  Use the configured
-                # password (env var or default) — the same one a
-                # previous launch or a manually-started msfrpcd used.
+                logger.info("msfrpcd already running; connecting to it")
                 pwd = getattr(self, "_rpc_password", None) or MSGRPC_PASSWORD
 
-            # Poll for the RPC port to come up before attempting to connect.
             ready = await self._wait_for_port(host=host, port=port)
             if not ready:
-                print(
-                    f"[!] msfrpcd did not come up on {host}:{port} within "
-                    f"the timeout."
+                logger.warning(
+                    "msfrpcd did not come up on %s:%s within the timeout.", host, port
                 )
                 self.client = None
                 return launched_process
 
-            # Connect to the RPC interface now that the port is confirmed open.
-            # On the reuse path the daemon may have been spawned with a
-            # different credential (a previous harness instance's rotated
-            # token, or a stale daemon from a crash).  If auth fails we
-            # kill the orphan and relaunch fresh with a new rotated
-            # password — one recovery attempt, then we give up honestly.
             try:
-                self.client = MsfRpcClient(
-                    password=pwd, port=port, server=host, username=user
+                self.client = await asyncio.to_thread(
+                    MsfRpcClient,
+                    password=pwd, port=port, server=host, username=user,
                 )
             except Exception as auth_exc:
                 if not allow_recover:
                     raise
-                print(f"[!] MSF RPC auth failed against already-running msfrpcd: {auth_exc}")
-                print("[i] attempting orphan recovery: killing stale daemon and relaunching...")
+                logger.warning(
+                    "MSF RPC auth failed against already-running msfrpcd: %s; "
+                    "attempting orphan recovery",
+                    auth_exc,
+                )
                 killed = await self._kill_orphan_msfrpcd()
                 if not killed:
-                    print("[!] could not kill orphan msfrpcd; giving up.")
+                    logger.warning("could not kill orphan msfrpcd; giving up")
                     self.client = None
                     return None
-                # Relaunch fresh: _start_mcp_attempt with allow_recover=False
-                # so a second auth failure is surfaced, not buried in a loop.
                 return await self._start_mcp_attempt(allow_recover=False)
-            # Return the Process we own so bootstrap can reap it, or None if
-            # we reused an already-running msfrpcd (nothing for us to kill).
             return launched_process
-        except Exception as e:
-            print(f"An error occurred while trying to start MSF RPC: {e}")
+        except Exception:
+            logger.debug("swallowed exception in _start_mcp_attempt", exc_info=True)
             return None
 
     # This one goes through the Brain's logic
@@ -326,7 +359,7 @@ class MetasploitClient:
             else:
                 return "Please provide either a module_type or a module_name to search."
 
-            results = self.client.modules.search(query)
+            results = await asyncio.to_thread(self.client.modules.search, query)
 
             if not results:
                 return f"No modules found matching query: {query}"
@@ -445,8 +478,8 @@ class MetasploitClient:
                 "note": "Use the 'module_path' value verbatim as the module_path argument to dispatch_metasploit, and copy the 'category' field alongside it. Do not abbreviate.",
             }
         except Exception as e:
-            print(f"An error occurred while searching for the module: {e}")
-            return None
+            logger.debug("swallowed exception in index_modules", exc_info=True)
+            return {"status": "Failed", "error": f"MSF module search error: {e}"}
 
     # This one is tagged to use the direct RPC path
     @framework_tool(
@@ -475,6 +508,7 @@ class MetasploitClient:
         "meterpreter payloads may work on some setups but are less reliable "
         "through this pymetasploit3 RPC client.",
         transport=TransportType.MCP_RPC,
+        untrusted_target=True,
     )
     async def dispatch_metasploit(
         self,
@@ -532,20 +566,29 @@ class MetasploitClient:
         # Return a structured error dict (not a string) so the executor
         # surfaces this as status=Failed — the secretary then narrates it
         # correctly instead of treating it as a successful execution.
-        if "/" in module_path:
-            inferred = module_path.split("/", 1)[0]
-            if inferred != category:
-                return {
-                    "status": "Failed",
-                    "error": (
-                        f"Category mismatch: module_path '{module_path}' starts "
-                        f"with '{inferred}' but category='{category}' was passed. "
-                        f"These must agree (an exploit/... module requires "
-                        f"category='exploit', etc.). Copy the 'module_path' and "
-                        f"'category' fields together from the same index_modules "
-                        f"result row."
-                    ),
-                }
+        # Validate module_path shape and category match up front so malformed
+        # paths return a structured Failed envelope instead of a bare string.
+        if not isinstance(module_path, str) or "/" not in module_path:
+            return {
+                "status": "Failed",
+                "error": (
+                    f"Invalid module_path {module_path!r}. Expected 'type/name', "
+                    "e.g. 'auxiliary/scanner/ssh/ssh_login'."
+                ),
+            }
+        inferred = module_path.split("/", 1)[0]
+        if inferred != category:
+            return {
+                "status": "Failed",
+                "error": (
+                    f"Category mismatch: module_path '{module_path}' starts "
+                    f"with '{inferred}' but category='{category}' was passed. "
+                    f"These must agree (an exploit/... module requires "
+                    f"category='exploit', etc.). Copy the 'module_path' and "
+                    f"'category' fields together from the same index_modules "
+                    f"result row."
+                ),
+            }
 
         # Post modules need an existing session id. Validate up front so we
         # don't waste a 30s poll on a guaranteed-empty session list.
@@ -603,7 +646,8 @@ class MetasploitClient:
             # the payload's options itself — no non-scalar serialization.
             from pymetasploit3.msfrpc import MsfRpcMethod
             handler_runopts = {"PAYLOAD": payload_name, "LHOST": lhost, "LPORT": lport}
-            handler_result = self.client.call(
+            handler_result = await asyncio.to_thread(
+                self.client.call,
                 MsfRpcMethod.ModuleExecute,
                 ["exploit", "multi/handler", handler_runopts],
             )
@@ -646,7 +690,7 @@ class MetasploitClient:
         try:
             # Record sessions that exist BEFORE execution so we can detect
             # new ones created by this module run.
-            before = set(self.client.sessions.list.keys())
+            before = set((await asyncio.to_thread(lambda: self.client.sessions.list)).keys())
 
             # pymetasploit3 ModuleManager has use(mtype, mname), not load().
             # Split 'auxiliary/scanner/ssh/ssh_login' into type='auxiliary'
@@ -663,29 +707,16 @@ class MetasploitClient:
                     f"Internal category mismatch: module_path='{module_path}' "
                     f"has type '{mtype}' but caller passed category='{category}'."
                 )
-            module = self.client.modules.use(mtype, mname)
+            if start_handler and module_path == "exploit/multi/handler":
+                return (
+                    "start_handler=True cannot be combined with "
+                    "'exploit/multi/handler' (it would start a second listener "
+                    "on the same port). Call with start_handler=False."
+                )
+            module = await asyncio.to_thread(self.client.modules.use, mtype, mname)
 
-            # Type coercion: the secretary model passes all option values as
-            # strings (from JSON), but pymetasploit3 enforces types — boolean
-            # options raise TypeError if given "true"/"false" strings, and
-            # integer options may misbehave with string numbers.  Inspect each
-            # option against the module's option metadata and coerce.
-            def _coerce(opt_name, opt_val, target_module):
-                if opt_name not in target_module.options:
-                    return opt_val  # payload-level option, handle separately
-                # pymetasploit3 stores option metadata in _moptions
-                mopt = target_module._moptions.get(opt_name, {})
-                opt_type = mopt.get("type", "")
-                if opt_type == "bool":
-                    if isinstance(opt_val, str):
-                        return opt_val.lower() in ("true", "1", "yes")
-                    return bool(opt_val)
-                elif opt_type == "integer":
-                    try:
-                        return int(opt_val)
-                    except (ValueError, TypeError):
-                        return opt_val
-                return opt_val
+            # Type coercion delegated to module-level _coerce_option helper.
+            _coerce = _coerce_option
 
             # CRITICAL: pymetasploit3 exploit modules do NOT accept PAYLOAD,
             # LHOST, or LPORT as regular datastore options (module['PAYLOAD']
@@ -714,10 +745,9 @@ class MetasploitClient:
                 cleaned = payload_name.strip()
                 if cleaned.lower().startswith("payload/"):
                     fixed = cleaned[len("payload/"):]
-                    print(
-                        f"[i] Stripped hallucinated 'payload/' prefix from "
-                        f"PAYLOAD: {payload_name!r} -> {fixed!r} (MSF payload "
-                        f"names never carry the 'payload/' prefix)."
+                    logger.info(
+                        "Stripped hallucinated 'payload/' prefix from PAYLOAD: %r -> %r",
+                        payload_name, fixed,
                     )
                     payload_name = fixed
 
@@ -738,125 +768,87 @@ class MetasploitClient:
                 if payload_name != "cmd/unix/interact":
                     old = payload_name if payload_name else "(none)"
                     payload_name = "cmd/unix/interact"
-                    print(
-                        f"[i] Interact-class module guard: '{module_path}' "
-                        f"delivers NO payload — it triggers a shell ON the "
-                        f"target (vsftpd_234_backdoor binds root on port 6200 "
-                        f"after the ':)' username) and connects inbound. "
-                        f"Forcing PAYLOAD {old!r} -> 'cmd/unix/interact' "
-                        f"(no LHOST/LPORT needed; start_handler must be False)."
+                    logger.info(
+                        "Interact-class module guard: '%s' forcing PAYLOAD %r -> 'cmd/unix/interact'",
+                        module_path, old,
                     )
                 for dropped in ("LHOST", "LPORT", "ListenerBindAddress", "ListenerBindPort"):
                     if dropped in opts:
                         opts.pop(dropped)
-                        print(
-                            f"[i] Interact-class module guard: dropped "
-                            f"'{dropped}' from options (not used by "
-                            f"'{module_path}')."
+                        logger.info(
+                            "Interact-class module guard: dropped '%s' from options for '%s'",
+                            dropped, module_path,
                         )
 
-            # Route-affinity guard for reverse/bind callbacks. NON-FATAL:
-            # warns when the callback address (LHOST/SRVHOST/
-            # ListenerBindAddress) is not an IP of the interface the route
-            # to RHOSTS egresses from. Topology-agnostic — follows the
-            # actual kernel route instead of assuming subnet layout, so it
-            # works for same-host VM nets, LANs, and VPN tunnels alike.
+            # Route-affinity guard for reverse/bind callbacks. NON-FATAL.
             if mtype == "exploit":
                 _CB_KEYS = ("LHOST", "SRVHOST", "ListenerBindAddress")
                 cb_ip = next((opts[k] for k in _CB_KEYS if opts.get(k)), None)
                 rhost = opts.get("RHOSTS") or opts.get("RHOST")
                 if cb_ip and rhost and not str(cb_ip).startswith("127."):
-                    try:
+                    def _check_route_affinity():
                         _probe = subprocess.run(
                             ["ip", "route", "get", str(rhost).split("/")[0]],
                             capture_output=True, text=True, timeout=5,
                         )
                         toks = _probe.stdout.split()
                         iface = toks[toks.index("dev") + 1] if "dev" in toks else None
-                        if iface:
-                            _addr = subprocess.run(
-                                ["ip", "-4", "-o", "addr", "show", "dev", iface],
-                                capture_output=True, text=True, timeout=5,
-                            ).stdout
-                            iface_ips = [
-                                line.split()[3].split("/")[0]
-                                for line in _addr.splitlines()
-                                if len(line.split()) >= 4
-                            ]
-                            if iface_ips and str(cb_ip) not in iface_ips:
-                                cgnat = ""
-                                try:
-                                    if ipaddress.ip_address(str(cb_ip)) in ipaddress.ip_network("100.64.0.0/10"):
-                                        cgnat = (
-                                            " (inside 100.64.0.0/10 CGNAT range "
-                                            "- a tailnet address; unreachable "
-                                            "from targets that are not tailnet "
-                                            "nodes)"
-                                        )
-                                except ValueError:
-                                    pass
-                                print(
-                                    f"[!] Route-affinity WARNING: callback "
-                                    f"address {cb_ip}{cgnat} is NOT an IP of "
-                                    f"interface '{iface}' (own IPs: "
-                                    f"{iface_ips}), which is the egress toward "
-                                    f"{rhost}. The target likely cannot route a "
-                                    f"connection back to {cb_ip}. Prefer "
-                                    f"{iface_ips[0]} for LHOST, or use a bind "
-                                    f"payload with RHOST set to the target."
-                                )
-                    except Exception:
-                        # the guard must never block a launch
-                        logging.getLogger(__name__).debug(
-                            "swallowed exception in _execute_module_impl", exc_info=True)
+                        if not iface:
+                            return
+                        _addr = subprocess.run(
+                            ["ip", "-4", "-o", "addr", "show", "dev", iface],
+                            capture_output=True, text=True, timeout=5,
+                        ).stdout
+                        iface_ips = [
+                            line.split()[3].split("/")[0]
+                            for line in _addr.splitlines()
+                            if len(line.split()) >= 4
+                        ]
+                        if iface_ips and str(cb_ip) not in iface_ips:
+                            cgnat = ""
+                            try:
+                                if ipaddress.ip_address(str(cb_ip)) in ipaddress.ip_network("100.64.0.0/10"):
+                                    cgnat = (
+                                        " (inside 100.64.0.0/10 CGNAT range "
+                                        "- a tailnet address; unreachable "
+                                        "from targets that are not tailnet nodes)"
+                                    )
+                            except ValueError:
+                                pass
+                            logger.warning(
+                                "Route-affinity WARNING: callback address %s%s is NOT "
+                                "an IP of interface '%s' (own IPs: %s) toward %s. "
+                                "Prefer %s for LHOST, or use a bind payload.",
+                                cb_ip, cgnat, iface, iface_ips, rhost, iface_ips[0],
+                            )
 
-            # The secretary model occasionally drops top-level arguments into
-            # the `options` dict because the schema is permissive (additionalProperties
-            # is implicit). Strip our own framework-level parameters that are
-            # NOT valid MSF datastore keys so they don't get forwarded to MSF
-            # and rejected as "Invalid option". Each stripped key is logged
-            # so the model can self-correct on retry.
+                    try:
+                        await asyncio.to_thread(_check_route_affinity)
+                    except Exception:
+                        logger.debug(
+                            "swallowed exception in _execute_module_impl route-affinity check",
+                            exc_info=True,
+                        )
+
             for framework_only in ("start_handler",):
                 if framework_only in opts:
                     val = opts.pop(framework_only)
-                    print(
-                        f"[i] Stripped framework-only key '{framework_only}' "
-                        f"from options dict (value={val!r}); it must be a "
-                        f"top-level argument to dispatch_metasploit, not nested "
-                        f"inside options."
+                    logger.info(
+                        "Stripped framework-only key '%s' from options dict (value=%r)",
+                        framework_only, val,
                     )
 
             # Validate the requested PAYLOAD against the module's compatible
-            # payloads BEFORE attempting to launch.  The single most common
-            # vsftpd_234_backdoor failure is "Unsupported Binary Selected": the
-            # caller picks a binary FTP-stager payload (cmd/linux/ftp/<arch>/*)
-            # whose ELF can't be staged through the backdoor's raw shell on
-            # port 6200.  Reject those up front and steer the caller at the
-            # pure-command cmd/unix/* payloads that run a one-liner on the
-            # shell.  Also note that meterpreter payloads are unusable through
-            # this pymetasploit3 client (it serializes AutoLoadExtensions as a
-            # non-scalar and MSF rejects it with "Invalid module option value
-            # for AutoLoadExtensions: must be a scalar").
-            # Interact-class exemption: module.payloads LIES for
-            # cmd_interact modules. vsftpd_234_backdoor declares PayloadType
-            # 'cmd_interact' and MSF's own docs set PAYLOAD cmd/unix/interact,
-            # yet msfrpc's compatible_payloads list omits it — so the generic
-            # compat check below false-negatives the ONE payload that works
-            # and makes the module unrunnable. The interact guard above has
-            # already sanitized/forced the correct payload for these modules,
-            # so skip the compat check entirely for them.
+            # payloads before launching (exempt cmd_interact modules where
+            # msfrpc's compatible_payloads omits cmd/unix/interact).
             if mtype == "exploit" and payload_name and module_path not in INTERACT_FORCE_MODULES:
-                # NOTE: the previous hard-block on meterpreter payloads was
-                # removed.  It was written for an older pymetasploit3/MSF combo
-                # where AutoLoadExtensions serialized as a non-scalar and MSF
-                # rejected the launch.  That bug no longer reproduces on current
-                # setups — cmd/linux/http/*/meterpreter/* payloads launch fine
-                # via msfrpcd (verified job_id non-null).  If a meterpreter
-                # payload DOES fail, MSF's own job_id=null response surfaces it
-                # through the launch-failure detection below with a clear error.
                 try:
-                    compatible = list(module.payloads)
+                    compatible = await asyncio.to_thread(lambda: list(module.payloads))
                 except Exception:
+                    logger.debug(
+                        "failed to fetch compatible payloads for %s", module_path,
+                        exc_info=True,
+                    )
                     compatible = []
                 if compatible and payload_name not in compatible:
                     # Group compatible payloads by stager family so the error
@@ -929,31 +921,13 @@ class MetasploitClient:
                 if "ForceExploit" in module.options and "ForceExploit" not in opts:
                     module["ForceExploit"] = True
 
-            # Build the payload argument for execute().
-            payload_arg = None
-            if payload_name:
-                # Load the payload as a PayloadModule so LHOST/LPORT can be
-                # set on it.  pymetasploit3's execute() only merges payload
-                # runoptions when it receives a PayloadModule, not a string.
-                payload_mod = self.client.modules.use("payload", payload_name)
-                # Set any payload-level options that the exploit module
-                # didn't accept (LHOST, LPORT, LURI, etc.).
-                for opt_name, opt_val in opts.items():
-                    if opt_name not in module.options and opt_name in payload_mod.options:
-                        coerced = _coerce(opt_name, opt_val, payload_mod)
-                        payload_mod[opt_name] = coerced
-                payload_arg = payload_mod
-
-            # Optional explicit listener: over msfrpcd an exploit module's
-            # *implicit* payload handler does NOT reliably bind a reverse/bind
-            # listener, so the payload's callback reaches nothing and no
-            # session is created.  A standalone 'exploit/multi/handler' job
-            # DOES bind and persist.  When start_handler=True (and the caller
-            # supplied PAYLOAD + LHOST + LPORT), start one now so there is a
-            # live listener for the callback.  Not every module needs this
-            # (auxiliaries, login scanners), so it is opt-in via the
-            # start_handler parameter rather than automatic.
+            # Load payload_mod only when start_handler needs default LHOST/LPORT
+            # (or to coerce payload-level options when already fetched); we no
+            # longer call module.execute(payload=payload_mod) because of
+            # pymetasploit3's DisablePayloadHandler/AutoLoadExtensions bugs.
+            payload_mod = None
             handler_job = None
+            resolved_handler_opts: dict[str, Any] = {}
             if start_handler:
                 if not payload_name:
                     return (
@@ -962,15 +936,16 @@ class MetasploitClient:
                         "set PAYLOAD/LHOST/LPORT and retry, or set "
                         "start_handler=False if this module needs no listener."
                     )
-                # Resolve LHOST/LPORT from options (case-sensitive key lookup;
-                # MSF option names are uppercase by convention).
                 lhost = opts.get("LHOST")
                 lport = opts.get("LPORT")
-                # Fall back to whatever the PayloadModule already has set.
-                if not lhost and payload_arg is not None and "LHOST" in payload_arg.options:
-                    lhost = payload_arg["LHOST"]
-                if not lport and payload_arg is not None and "LPORT" in payload_arg.options:
-                    lport = payload_arg["LPORT"]
+                if not lhost or not lport:
+                    payload_mod = await asyncio.to_thread(
+                        self.client.modules.use, "payload", payload_name
+                    )
+                    if not lhost and "LHOST" in payload_mod.options:
+                        lhost = payload_mod["LHOST"]
+                    if not lport and "LPORT" in payload_mod.options:
+                        lport = payload_mod["LPORT"]
                 if not lhost or not lport:
                     return (
                         "start_handler=True requires LHOST and LPORT in options "
@@ -978,66 +953,49 @@ class MetasploitClient:
                         "IP the TARGET can route a connection back to. Set "
                         "PAYLOAD, LHOST, LPORT and retry."
                     )
+                resolved_handler_opts["LHOST"] = lhost
+                resolved_handler_opts["LPORT"] = lport
+                if isinstance(lport, str):
+                    try:
+                        resolved_handler_opts["LPORT"] = int(lport)
+                    except ValueError:
+                        pass
                 handler_job, _handler_err = await self._start_handler_job(
-                    payload_name, lhost, lport
+                    payload_name, lhost, resolved_handler_opts["LPORT"]
                 )
                 if handler_job is None:
                     return _handler_err
 
-                # We are providing the listener ourselves, so the exploit
-                # module must NOT start its own implicit handler — otherwise
-                # both try to bind LHOST:LPORT and the exploit fails with
-                # Rex::BindFailed ("address already in use").  DisablePayloadHandler
-                # IS a regular datastore option on exploit modules, so it is
-                # settable via __setitem__ (unlike ExitOnSession).
                 if mtype == "exploit" and "DisablePayloadHandler" in module.options:
                     module["DisablePayloadHandler"] = True
 
-            # CRITICAL: bypass pymetasploit3's module.execute() for exploit
-            # modules with payloads.  execute() has two fatal bugs:
-            #
-            # 1. The DisablePayloadHandler `pass` branch (EternalBlue root
-            #    cause): when DisablePayloadHandler=True is set (our line above
-            #    for start_handler=True), execute() skips the PayloadModule
-            #    merge entirely — PAYLOAD/LHOST/LPORT never reach MSF.
-            #
-            # 2. The AutoLoadExtensions non-scalar bug: when execute() DOES
-            #    merge the PayloadModule (start_handler=False path), it copies
-            #    payload.runoptions verbatim into the RPC call.  Meterpreter
-            #    payloads have AutoLoadExtensions as a list/dict, and MSF
-            #    rejects it with "Invalid module option value for
-            #    AutoLoadExtensions: must be a scalar".
-            #
-            # Both bugs are avoided by calling the RPC directly: we build a
-            # flat dict of string/scalar values (PAYLOAD as a string, LHOST /
-            # LPORT as scalars) and pass it to c.call(ModuleExecute, ...).
-            # MSF resolves the payload's own options itself — we never
-            # serialize a PayloadModule.  This is exactly what msfconsole does
-            # when you `set PAYLOAD ...` and it works every time.
             from pymetasploit3.msfrpc import MsfRpcMethod
 
             if mtype == "exploit" and payload_name:
-                # Build the runopts from the module's datastore (RHOSTS, SSL,
-                # etc. set above) plus PAYLOAD and payload-level options as
-                # scalars.  Only copy scalar values — lists/dicts (like
-                # AutoLoadExtensions) are left for MSF to resolve itself.
                 runopts = dict(module.runoptions)
                 runopts["PAYLOAD"] = payload_name
                 runopts["TARGET"] = module.target
+                # Forward resolved handler defaults when opts omitted them.
+                for k, v in resolved_handler_opts.items():
+                    if k not in module.options and k not in opts:
+                        runopts[k] = v
                 for opt_name, opt_val in opts.items():
                     if opt_name not in module.options:
-                        # Payload-level option (LHOST, LPORT, etc.) — pass as
-                        # scalar if it's a simple type.
-                        if isinstance(opt_val, (str, int, float, bool)):
-                            runopts[opt_name] = opt_val
-                result = self.client.call(
+                        coerced_val = _coerce_option(opt_name, opt_val, payload_mod)
+                        if opt_name == "LPORT" and isinstance(coerced_val, str):
+                            try:
+                                coerced_val = int(coerced_val)
+                            except ValueError:
+                                pass
+                        if isinstance(coerced_val, (str, int, float, bool)):
+                            runopts[opt_name] = coerced_val
+                result = await asyncio.to_thread(
+                    self.client.call,
                     MsfRpcMethod.ModuleExecute,
                     [mtype, mname, runopts],
                 )
             else:
-                # Auxiliaries and payload-less exploits: the PayloadModule
-                # bugs don't apply, so module.execute() is fine.
-                result = module.execute()
+                result = await asyncio.to_thread(module.execute)
 
             # module.execute() normally returns {'job_id': <int>, 'uuid': <str>}
             # from the MSF RPC 'module.execute' endpoint.  Three failure shapes
@@ -1087,10 +1045,12 @@ class MetasploitClient:
                 # handler we started so it isn't left orphaned on LHOST:LPORT.
                 if handler_job is not None:
                     try:
-                        self.client.jobs.stop(str(handler_job))
+                        await asyncio.to_thread(self.client.jobs.stop, str(handler_job))
                     except Exception:
-                        logging.getLogger(__name__).debug(
-                            "swallowed exception in _execute_module_impl", exc_info=True)
+                        logger.debug(
+                            "swallowed exception stopping orphan handler job %s",
+                            handler_job, exc_info=True,
+                        )
                 hint = ""
                 if mtype == "exploit":
                     if not payload_name:
@@ -1154,25 +1114,24 @@ class MetasploitClient:
             deadline = _time.time() + MSF_SESSION_POLL_SECONDS
             while _time.time() < deadline:
                 await asyncio.sleep(MSF_SESSION_POLL_INTERVAL)
-                after = set(self.client.sessions.list.keys())
+                after = set((await asyncio.to_thread(lambda: self.client.sessions.list)).keys())
                 current_new = after - before
                 # Detect sessions that appeared since the last poll but are
                 # already gone — they were transient.
                 gone = seen_once - after
                 transient_sessions |= gone
                 seen_once |= current_new
-                new_sessions = sorted(current_new, key=int)
+                new_sessions = sorted(current_new, key=_session_sort_key)
 
-                # Poll module.results by uuid.  Returns e.g.
-                # {"status":"completed","result":...},
-                # {"status":"running"}, or
-                # {"status":"errored","error":...}.  MSF builds/versions
-                # without a job_status_tracker answer with an error dict
-                # (no "status" key); treat that as "no data yet".
                 if run_uuid is not None and module_result is None:
                     try:
-                        mr = self.client.jobs.info_by_uuid(run_uuid)
+                        mr = await asyncio.to_thread(
+                            self.client.jobs.info_by_uuid, run_uuid
+                        )
                     except Exception:
+                        logger.debug(
+                            "jobs.info_by_uuid(%s) failed", run_uuid, exc_info=True
+                        )
                         mr = None
                     if isinstance(mr, dict) and "status" in mr:
                         if mr["status"] in ("completed", "errored"):
@@ -1203,7 +1162,7 @@ class MetasploitClient:
             # looking arguments to the wrong tool.  The "msf:" prefix ties
             # the id to interact_session/close_msf_session unambiguously.
             session_summaries = []
-            all_sessions = self.client.sessions.list
+            all_sessions = await asyncio.to_thread(lambda: self.client.sessions.list)
             for sid in new_sessions:
                 info = all_sessions.get(sid, {})
                 handle = format_handle("msf", str(sid))
@@ -1224,7 +1183,7 @@ class MetasploitClient:
                     msg += (
                         f"\n\n[!] WARNING: {len(transient_sessions)} additional "
                         f"session(s) were created but died immediately (IDs: "
-                        f"{sorted(transient_sessions, key=int)}). This usually "
+                        f"{sorted(transient_sessions, key=_session_sort_key)}). This usually "
                         "means the staged payload's handler exited before the "
                         "stage transfer completed (ExitOnSession was true), or "
                         "the payload process was killed on the target (AV/EDR)."
@@ -1234,7 +1193,7 @@ class MetasploitClient:
                 return (
                     f"Module {module_path} executed (job_id={job_id}). "
                     f"{len(transient_sessions)} session(s) were created but "
-                    f"closed immediately (IDs: {sorted(transient_sessions, key=int)}). "
+                    f"closed immediately (IDs: {sorted(transient_sessions, key=_session_sort_key)}). "
                     "The payload likely connected back but the session died "
                     "before stabilizing. Common causes:\n"
                     "  - Handler exited before staging completed (ExitOnSession)\n"
@@ -1253,36 +1212,45 @@ class MetasploitClient:
                     + results_blurb
                 )
         except Exception as e:
-            print(f"An error occurred while executing the module: {e}")
-            return None
+            logger.debug("swallowed exception in _execute_module_impl", exc_info=True)
+            return {"status": "Failed", "error": f"MSF module execution error: {e}"}
 
     @framework_tool(
-        "Configure a Metasploit payload (e.g. cmd/unix/reverse, "
-        "windows/meterpreter/reverse_tcp) with options like LHOST and LPORT. "
-        "Use this to set up the payload before executing an exploit module."
+        "Validate options for a Metasploit payload (e.g. cmd/unix/reverse, "
+        "windows/meterpreter/reverse_tcp) and list its available options. "
+        "MSF RPC has no persistent global 'set PAYLOAD' state — pass the "
+        "payload name and options directly inside dispatch_metasploit(options=...) "
+        "when executing an exploit."
     )
     async def set_payload(self, payload_name: str, options: dict[str, Any]):
         """
-        Configure a Metasploit payload with specified options.
+        Validate payload options against a Metasploit payload module.
 
-        In the RPC model there is no global console 'set PAYLOAD' command;
-        instead we load the payload module and apply options to it.  The
-        configured payload can then be referenced by an exploit module via
-        its PAYLOAD option (see dispatch_metasploit).
+        In the RPC model there is no global console 'set PAYLOAD' state, so
+        this call does not persist options for subsequent dispatches; pass
+        ``PAYLOAD`` and its options directly to ``dispatch_metasploit``.
         """
         if not await self._ensure_running():
-            return None
+            return {"status": "Failed", "error": "MSF RPC is not running."}
 
         try:
-            # Load the payload module via RPC so we can set options on it.
-            # payload_name is expected as a path like 'cmd/unix/reverse_python'.
-            module = self.client.modules.use("payload", payload_name)
-            for option, value in options.items():
-                module[option] = value
-            return f"Payload '{payload_name}' configured with options: {options}\nAvailable options: {module.options}"
+            module = await asyncio.to_thread(
+                self.client.modules.use, "payload", payload_name
+            )
+            applied = {}
+            for option, value in (options or {}).items():
+                coerced = _coerce_option(option, value, module)
+                module[option] = coerced
+                applied[option] = coerced
+            return (
+                f"Payload '{payload_name}' options validated: {applied}\n"
+                "NOTE: MSF RPC is stateless — these options are NOT saved globally. "
+                "Pass PAYLOAD and these options inside dispatch_metasploit(..., options={...}).\n"
+                f"Available options: {module.options}"
+            )
         except Exception as e:
-            print(f"An error occurred while setting the payload: {e}")
-            return None
+            logger.debug("swallowed exception in set_payload", exc_info=True)
+            return {"status": "Failed", "error": f"MSF set_payload error: {e}"}
 
     @framework_tool(
         "Show the available options and required parameters for a specific "
@@ -1294,7 +1262,7 @@ class MetasploitClient:
         Retrieve the options for a given Metasploit module.
         """
         if not await self._ensure_running():
-            return None
+            return {"status": "Failed", "error": "MSF RPC is not running."}
 
         try:
             # pymetasploit3 ModuleManager has use(mtype, mname), not load().
@@ -1302,12 +1270,12 @@ class MetasploitClient:
             if len(parts) != 2:
                 return f"Invalid module_path '{module_path}'. Expected 'type/name', e.g. 'auxiliary/scanner/ssh/ssh_login'."
             mtype, mname = parts[0], parts[1]
-            module = self.client.modules.use(mtype, mname)
-            options = module.options
+            module = await asyncio.to_thread(self.client.modules.use, mtype, mname)
+            options = await asyncio.to_thread(lambda: module.options)
             return str(options)
         except Exception as e:
-            print(f"An error occurred while retrieving options: {e}")
-            return None
+            logger.debug("swallowed exception in get_options", exc_info=True)
+            return {"status": "Failed", "error": f"MSF get_options error: {e}"}
 
     @framework_tool(
         "Run a command on an active Metasploit session (shell or meterpreter). "
@@ -1327,64 +1295,68 @@ class MetasploitClient:
         call interact_session again with the same handle for follow-up
         commands.
 
-        For shell sessions, an exit-code marker is appended after the command
-        so the caller can tell whether a command that produced no stdout (like
-        'touch', 'mkdir', 'cp') actually succeeded.  The return string always
-        includes an explicit success/failure indicator.
+        For shell sessions, a unique per-command exit-code sentinel is
+        appended so echoed input cannot prematurely terminate draining and
+        commands with no stdout still report success/failure cleanly.
 
         Args:
             handle: The 'msf:' handle returned by dispatch_metasploit (e.g. 'msf:1').
             command: The command to execute within the session.
         """
         if not await self._ensure_running():
-            return None
+            return {"status": "Failed", "error": "MSF RPC is not running."}
 
         try:
             kind, sid = parse_handle(handle)
-            sessions = self.client.sessions.list
+            if kind != "msf":
+                return {
+                    "status": "Failed",
+                    "error": (
+                        f"Handle {handle!r} is a {kind!r} session, not an 'msf' "
+                        "session — pass an 'msf:<id>' handle from list_sessions."
+                    ),
+                }
+            sessions = await asyncio.to_thread(lambda: self.client.sessions.list)
             if sid not in sessions:
                 return f"MSF session {handle} not found. Call list_sessions to see active sessions."
 
-            session = self.client.sessions.session(sid)
-            session_type = sessions[sid].get("type", "")
+            session = await asyncio.to_thread(self.client.sessions.session, sid)
+            session_info = sessions[sid]
+            session_type = session_info.get("type", "")
 
-            # --- Shell sessions: append an exit-code sentinel ---
-            # A bare 'touch /tmp/foo' produces no stdout — read() returns just
-            # the next prompt, which the LLM cannot interpret as success or
-            # failure.  By echoing a unique sentinel with the exit code, we
-            # can parse a definitive result regardless of stdout volume.
             if "shell" in session_type:
-                sentinel = "__CMD_EXIT_CODE__"
-                full_cmd = f"{command}; echo {sentinel}_$?_"
-                session.write(full_cmd)
-                await asyncio.sleep(2.0)
+                # Unique per-command sentinel prevents matching stale output
+                # or the shell echoing the command itself ("echo <tok>_$?_").
+                sentinel = f"__CMD_EXIT_{secrets.token_hex(4)}__"
+                if _is_windows_session(session_info):
+                    full_cmd = f"{command} & echo {sentinel}_%ERRORLEVEL%_"
+                else:
+                    full_cmd = f"{command}; echo {sentinel}_$?_"
+                sentinel_re = re.compile(rf"{re.escape(sentinel)}_(-?\d+)_")
 
-                output = session.read()
-                if isinstance(output, bytes):
-                    output = output.decode("utf-8", errors="replace")
+                await asyncio.to_thread(session.write, full_cmd)
+                await asyncio.sleep(MSF_INTERACT_INITIAL_WAIT)
 
-                # Drain any remaining output (slow shells may still be writing).
-                if sentinel not in output:
-                    await asyncio.sleep(1.5)
-                    more = session.read()
-                    if isinstance(more, bytes):
-                        more = more.decode("utf-8", errors="replace")
-                    output += more
+                output = ""
+                deadline = _time.monotonic() + MSF_INTERACT_MAX_WAIT
+                while True:
+                    chunk = await asyncio.to_thread(session.read)
+                    if isinstance(chunk, bytes):
+                        chunk = chunk.decode("utf-8", errors="replace")
+                    if chunk:
+                        output += chunk
+                    m = sentinel_re.search(output)
+                    if m or _time.monotonic() >= deadline:
+                        break
+                    await asyncio.sleep(MSF_INTERACT_POLL_INTERVAL)
 
-                # Parse the exit code sentinel: __CMD_EXIT_CODE___0_
                 exit_code = None
                 clean_output = output
-                import re as _re
-                m = _re.search(r"__CMD_EXIT_CODE__(?:_)?(\d+)(?:_)?", output)
                 if m:
                     exit_code = int(m.group(1))
-                    # Strip the sentinel and everything after it from the
-                    # displayed output so the model sees only the command's
-                    # actual stdout.
                     clean_output = output[:m.start()].strip()
 
-                # Also strip a leading echo of the sentinel command if the
-                # shell echoed it back (common in raw shells).
+                # Strip the echoed command line even when the sentinel didn't match.
                 if full_cmd in clean_output:
                     clean_output = clean_output.replace(full_cmd, "").strip()
                 # Strip leading prompt artifacts.
@@ -1395,25 +1367,22 @@ class MetasploitClient:
                 if exit_code is not None and exit_code == 0:
                     if clean_output:
                         return f"[SUCCESS exit=0] {clean_output}"
-                    return f"[SUCCESS exit=0] Command completed with no stdout output (normal for touch/mkdir/cp/etc)."
+                    return "[SUCCESS exit=0] Command completed with no stdout output (normal for touch/mkdir/cp/etc)."
                 elif exit_code is not None:
                     return f"[FAILED exit={exit_code}] {clean_output or '(no stdout)'}"
                 else:
-                    # Sentinel not found — the command may still be running or
-                    # the shell is unresponsive.  Return what we have.
-                    return f"[UNKNOWN] Raw output: {output!r}"
+                    return f"[UNKNOWN] Raw output: {clean_output!r}"
             else:
-                # --- Meterpreter sessions: use write/read directly ---
-                session.write(command)
-                await asyncio.sleep(2.0)
+                await asyncio.to_thread(session.write, command)
+                await asyncio.sleep(MSF_INTERACT_INITIAL_WAIT)
 
-                output = session.read()
+                output = await asyncio.to_thread(session.read)
                 if isinstance(output, bytes):
                     output = output.decode("utf-8", errors="replace")
 
                 if not output or not output.strip():
-                    await asyncio.sleep(2.0)
-                    output = session.read()
+                    await asyncio.sleep(MSF_INTERACT_INITIAL_WAIT)
+                    output = await asyncio.to_thread(session.read)
                     if isinstance(output, bytes):
                         output = output.decode("utf-8", errors="replace")
 
@@ -1421,7 +1390,7 @@ class MetasploitClient:
                     return f"[OUTPUT] {output.strip()}"
                 return f"[NO OUTPUT] Command sent to meterpreter session {handle}; no stdout returned (may be normal for this command type)."
         except Exception as e:
-            print(f"An error occurred while interacting with session {handle}: {e}")
+            logger.debug("swallowed exception in interact_session(%s)", handle, exc_info=True)
             return f"MSF session interaction error: {e}"
 
     @framework_tool(
@@ -1438,18 +1407,25 @@ class MetasploitClient:
             handle: The 'msf:' handle of the MSF session to close (e.g. 'msf:1').
         """
         if not await self._ensure_running():
-            return None
+            return {"status": "Failed", "error": "MSF RPC is not running."}
 
         try:
             kind, sid = parse_handle(handle)
-            sessions = self.client.sessions.list
+            if kind != "msf":
+                return {
+                    "status": "Failed",
+                    "error": (
+                        f"Handle {handle!r} is a {kind!r} session, not an 'msf' "
+                        "session — pass an 'msf:<id>' handle from list_sessions."
+                    ),
+                }
+            sessions = await asyncio.to_thread(lambda: self.client.sessions.list)
             if sid not in sessions:
                 return f"MSF session {handle} not found."
 
-            session = self.client.sessions.session(sid)
-            # Both session types inherit stop() from MsfSession.
-            session.stop()
+            session = await asyncio.to_thread(self.client.sessions.session, sid)
+            await asyncio.to_thread(session.stop)
             return f"MSF session {handle} closed."
         except Exception as e:
-            print(f"An error occurred while closing session {handle}: {e}")
+            logger.debug("swallowed exception in close_msf_session(%s)", handle, exc_info=True)
             return f"MSF session close error: {e}"
