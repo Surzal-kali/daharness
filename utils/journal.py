@@ -208,13 +208,6 @@ def write_dispatch(
     return entry_id
 
 
-def new_run_ref() -> str:
-    """Opaque per-dispatch correlation ref (``jr:<16hex>``) — scratch-store
-    ID discipline: unguessable, so a cross-engagement guess can't correlate
-    payloads it shouldn't see. Carried in envelope_meta, not the PK."""
-    return f"jr:{secrets.token_hex(8)}"
-
-
 from constants import framework_tool  # noqa: E402  (decorator for the read tool)
 
 

@@ -110,7 +110,7 @@ SQLite + numpy vector store (`.memory/vectors.db`), namespaced collections
   when launching subprocesses with custom env vars.
 - **Snapshot cache**: pure functions only — never scanners, never errors.
 - **Per-turn tool budget**: gateway lanes cap calls (`TOOL_BUDGET_PER_TURN`,
-  default 10); terminal-lane tools (memory, `utils.findings.*`) stay callable
+  default 12); terminal-lane tools (memory, `utils.findings.*`) stay callable
   past the cap.
 - **Credential-reuse sweep**: every recovered credential gets **one**
   validation attempt against each other reachable service (SSH, web login,

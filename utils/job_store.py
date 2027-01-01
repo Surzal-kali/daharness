@@ -69,9 +69,6 @@ from utils._jobstore_procs import (
 
 _DEFAULT_ROOT = resolve_workspace_root()
 _DEFAULT_JOBS_DIR = _DEFAULT_ROOT / "run" / "jobs"
-_DEFAULT_DB = _DEFAULT_JOBS_DIR / "jobs.db"
-
-_SCHEMA_VERSION = 2
 
 # Env knobs (per house convention; read per call so tests can re-point).
 _JOBS_TTL_HOURS_DEFAULT = 24
@@ -147,27 +144,7 @@ _PARSERS: dict[str, Callable[[str], dict[str, Any]]] = {}
 _PARSERS_LOCK = threading.Lock()
 
 
-def _set_wal(sqlite3_mod, c) -> None:
-    """Tolerate the first-converter WAL race (see fleet_scheduler._set_wal).
-
-    ``PRAGMA journal_mode=WAL`` on a fresh db can hit SQLITE_BUSY without
-    parking on busy_timeout (conversion needs an exclusive lock). Losing
-    the race is harmless — the winner already converted — so retry with a
-    short backoff and accept the mode once any contender's readback says
-    ``wal``. Only surface the original error if the db is truly not WAL.
-    """
-    for attempt in range(3):
-        try:
-            c.execute("PRAGMA journal_mode=WAL")
-            return
-        except sqlite3_mod.OperationalError:
-            row = c.execute("PRAGMA journal_mode").fetchone()
-            if row is not None and (row[0] or "").lower() == "wal":
-                return
-            time.sleep(0.05 * (attempt + 1))
-    row = c.execute("PRAGMA journal_mode").fetchone()
-    if row is None or (row[0] or "").lower() != "wal":
-        c.execute("PRAGMA journal_mode=WAL")  # surface the real error
+from utils.state_perms import set_wal as _set_wal
 
 
 class JobStore:
@@ -209,7 +186,7 @@ class JobStore:
         )
         self._bootstrap.row_factory = sqlite3.Row
         self._bootstrap.execute("PRAGMA busy_timeout=30000")
-        _set_wal(self._sqlite3, self._bootstrap)
+        _set_wal(self._bootstrap)
         # Live-handle note: the Popen + log fh are process-scoped module
         # registries (_LIVE_CHILD_PROCS / _LIVE_LOG_FHS, module level), NOT
         # per-instance — see their comment there. This instance holds only
@@ -234,7 +211,10 @@ class JobStore:
 
                 self._worker_queue = get_worker_queue()
             except Exception:
-                return  # no queue constructible — skip, don't loop back later
+                logging.getLogger(__name__).debug(
+                    "swallowed exception in _advance_worker_queue", exc_info=True
+                )
+                return  # no queue constructible — skip
         self._worker_queue.advance_queue()
 
     @property
@@ -254,7 +234,7 @@ class JobStore:
             )
             c.row_factory = self._sqlite3.Row
             c.execute("PRAGMA busy_timeout=30000")
-            _set_wal(self._sqlite3, c)
+            _set_wal(c)
             self._local.conn = c
         return c
 
@@ -518,7 +498,7 @@ class JobStore:
         with self.db_lock:
             self._immediate()
             try:
-                cur = self.conn.execute(
+                self.conn.execute(
                     "UPDATE jobs SET exit_code = ?, finished_at = ?, "
                     "timed_out = ? WHERE job_id = ? AND exit_code IS NULL",
                     (exit_code, time.time(), 1 if timed_out else 0, job_id),
@@ -1070,6 +1050,9 @@ def current_agent_id() -> str:
         from utils.agent_identity import current_agent_id as _cia
         return _cia()
     except Exception:
+        logging.getLogger(__name__).debug(
+            "swallowed exception in current_agent_id", exc_info=True
+        )
         return "0"
 
 

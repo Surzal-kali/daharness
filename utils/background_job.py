@@ -50,18 +50,6 @@ from utils.job_store import (
     reset_store,
 )
 
-# Legacy log-dir fallback, read PER CALL. $BG_JOB_LOG_DIR is honored by
-# launch_job as an explicit per-call override (tests set it; the a1fae22
-# import-time-capture regression is why this is never cached at import).
-# The store's DEFAULT log location is run/jobs/<tool>/ — never /tmp.
-_LOG_DIR_FALLBACK = "/tmp"
-
-
-def _log_dir() -> str:
-    """Return the log dir per call: $BG_JOB_LOG_DIR when set, else /tmp."""
-    return os.getenv("BG_JOB_LOG_DIR", "").strip() or _LOG_DIR_FALLBACK
-
-
 # Verdict-parser registration rides the store (utils/job_store.py): tool
 # modules register log-text parsers at import time, keyed by tool name,
 # so jobs launched in one process get parsed verdicts in THIS process
@@ -93,6 +81,11 @@ def register_verdict_parser(tool_name: str, parser: Callable[[str], dict[str, An
     try:
         store = get_store()
     except Exception:  # no store constructible yet — defer, never break import
+        logging.getLogger(__name__).debug(
+            "swallowed exception in register_verdict_parser; deferring %s",
+            tool_name,
+            exc_info=True,
+        )
         _DEFERRED_PARSERS.append((tool_name, parser))
         return
     store.register_parser(tool_name, parser)
@@ -323,24 +316,3 @@ def list_jobs(agent_id: str | None = None, limit: int = 50) -> list[dict[str, An
 def job_stats() -> dict[str, Any]:
     """Store statistics (running/total counts) — doctor probe surface."""
     return get_store().stats()
-
-
-# --- internals kept for import compatibility ----------------------------------
-
-
-def _read_log(path: str) -> str:
-    """Legacy shim — the job store's log reader (kept for import parity)."""
-    return JobStore._read_log(path)
-
-
-def _tail(text: str, n: int) -> list[str]:
-    """Legacy shim — the job store's tail helper (kept for import parity)."""
-    return JobStore._tail(text, n)
-
-
-def _cleanup_job(job_id: str) -> None:
-    """Legacy no-op: the pre-v2 registry evicted finished jobs from an
-    in-process dict and closed log handles; the store owns both concerns
-    (TTL sweep + handle lifecycle). Kept so stale internal imports break
-    loudly nowhere — internal callers only, not the public surface."""
-    return None

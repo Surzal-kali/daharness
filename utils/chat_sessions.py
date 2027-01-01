@@ -67,20 +67,7 @@ def default_db_path() -> Path:
     return resolve_workspace_root() / "run" / "chat_sessions.db"
 
 
-def _set_wal(conn: sqlite3.Connection) -> None:
-    """Tolerate the first-converter WAL race (same pattern as brain_sessions)."""
-    for attempt in range(3):
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            return
-        except sqlite3.OperationalError:
-            row = conn.execute("PRAGMA journal_mode").fetchone()
-            if row is not None and (row[0] or "").lower() == "wal":
-                return
-            time.sleep(0.05 * (attempt + 1))
-    row = conn.execute("PRAGMA journal_mode").fetchone()
-    if row is None or (row[0] or "").lower() != "wal":
-        conn.execute("PRAGMA journal_mode=WAL")
+from utils.state_perms import set_wal as _set_wal
 
 
 def _auto_title(content: str) -> str:

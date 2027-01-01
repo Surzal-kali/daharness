@@ -479,6 +479,9 @@ def list_sessions():
     except Exception:
         # MSF not running / unreachable — report it explicitly so the model
         # knows the absence is real and not just an empty list.
+        logging.getLogger(__name__).debug(
+            "swallowed exception in list_sessions MSF probe", exc_info=True
+        )
         msf_lines.append("  (Metasploit client unavailable)")
 
     sections.append("MSF sessions:")

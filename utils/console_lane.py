@@ -379,6 +379,7 @@ class KernelSessionManager:
         try:
             return bool(self._km.is_alive())
         except Exception:
+            logger.debug("swallowed exception in KernelSessionManager._is_alive_locked", exc_info=True)
             return False
 
     def _status_unlocked(self) -> dict[str, Any]:
@@ -426,11 +427,11 @@ class KernelSessionManager:
                 try:
                     client.stop_channels()
                 except Exception:
-                    pass
+                    logger.debug("swallowed exception stopping channels in start()", exc_info=True)
                 try:
                     km.shutdown_kernel(now=True)
                 except Exception:
-                    pass
+                    logger.debug("swallowed exception shutting down kernel in start()", exc_info=True)
                 raise
 
             self._km = km

@@ -215,7 +215,6 @@ def _numeric_span(target: str) -> tuple[int, int] | None:
         return (min(a, b), max(a, b))
     m = re.fullmatch(r"(\d{1,3}(?:\.\d{1,3}){3})-(\d{1,3})", body)
     if m:
-        lo, hi = int(m.group(2)), None
         try:
             if int(m.group(2)) > 255:
                 return None
@@ -332,31 +331,7 @@ def _host_of(target: str) -> str:
 # --- Store ---------------------------------------------------------------------
 
 
-def _set_wal(c: sqlite3.Connection) -> None:
-    """Convert a SQLite db to WAL journal mode, tolerating the
-    first-converter race.
-
-    ``PRAGMA journal_mode=WAL`` on a fresh db needs an exclusive lock for
-    the delete→WAL conversion, and unlike ordinary lock waits that
-    conversion can return SQLITE_BUSY immediately (busy_timeout does not
-    cover it — found live in the 3-process boot race the multiprocess
-    fleet tests exercise). Losing that race is harmless: the winner
-    converted the db, so a retry finds the mode already ``wal`` (that
-    readback takes no lock). Only surface the error if the db genuinely
-    is not WAL after the attempts.
-    """
-    for attempt in range(3):
-        try:
-            c.execute("PRAGMA journal_mode=WAL")
-            return
-        except sqlite3.OperationalError:
-            row = c.execute("PRAGMA journal_mode").fetchone()
-            if row is not None and (row[0] or "").lower() == "wal":
-                return
-            time.sleep(0.05 * (attempt + 1))
-    row = c.execute("PRAGMA journal_mode").fetchone()
-    if row is None or (row[0] or "").lower() != "wal":
-        c.execute("PRAGMA journal_mode=WAL")  # surface the real error
+from utils.state_perms import set_wal as _set_wal
 
 
 class FleetScheduler:
@@ -730,7 +705,7 @@ class FleetScheduler:
         try:
             if not _store_dir().exists():
                 return None
-            sched = self if isinstance(self, FleetScheduler) else get_scheduler()
+            sched = self
             unit_key = canonical_unit_key(tool, target, body=body)
             sched.sweep_stale()
             with sched.db_lock:
@@ -1128,6 +1103,9 @@ def release_units_for_job(job_id: str) -> int:
             return 0
         return get_scheduler().release_for_job(job_id)
     except Exception:
+        logging.getLogger(__name__).debug(
+            "swallowed exception in release_units_for_job", exc_info=True
+        )
         return 0
 
 

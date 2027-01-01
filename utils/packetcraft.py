@@ -58,11 +58,6 @@ DEFAULT_INTERFACE = "eth0"
 
 # Pcap output directory — resolves through resolve_workspace_root() so deb
 # installs with a read-only /usr/share/daharness remain writable.
-PCAP_DIR = Path(os.getenv("PCAP_DIR", str(resolve_workspace_root() / "pcaps")))
-PCAP_MAX_PACKETS_PER_FILE = int(os.getenv("PCAP_MAX_PACKETS_PER_FILE", "100000"))
-PCAP_MAX_FILE_MB = int(os.getenv("PCAP_MAX_FILE_MB", "512"))
-
-
 def _pcap_dir() -> Path:
     """Resolve the pcap output directory at call time (env edits take effect
     without re-import)."""

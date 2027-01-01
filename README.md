@@ -247,7 +247,7 @@ services. Probe with `framework_doctor(provider="packetcraft")`.
   directly; the conversational model lives in your own client, and an
   integrating harness that wants sign-off adds its own layer in front of the
   gateway.
-- **Per-turn tool budget** (gateway lanes, `TOOL_BUDGET_PER_TURN`, default 10)
+- **Per-turn tool budget** (gateway lanes, `TOOL_BUDGET_PER_TURN`, default 12)
   with a terminal allowlist so memory/findings stay writable past the cap.
 - **No import at discovery time** — static analysis uses `ast` only; hostile
   or broken code cannot execute during indexing.

@@ -43,7 +43,6 @@ from utils.state_perms import reconcile_sqlite_modes
 logger = logging.getLogger(__name__)
 
 _KINDS = ("credential", "service", "ambiguity", "scope_question", "observation")
-_OPEN_STATUSES = ("open", "promoted", "resolved", "wontfix")
 _OUTCOMES = ("hit", "miss", "error", "undecided")
 
 _CRED_TTL_H = float(os.getenv("EVIDENCE_CRED_TTL_HOURS", "24"))
@@ -61,26 +60,7 @@ class EvidenceError(Exception):
     so the secretary reads it as a refusal, not a silent nothing."""
 
 
-def _set_wal(c: sqlite3.Connection) -> None:
-    """Tolerate the first-converter WAL race (see fleet_scheduler._set_wal).
-
-    The delete→WAL conversion can return SQLITE_BUSY immediately — the
-    busy handler does not cover journal-mode conversion — and losing the
-    race means the winner already converted, so a mode readback is the
-    acceptance test. Only surface the error if the db is truly not WAL.
-    """
-    for attempt in range(3):
-        try:
-            c.execute("PRAGMA journal_mode=WAL")
-            return
-        except sqlite3.OperationalError:
-            row = c.execute("PRAGMA journal_mode").fetchone()
-            if row is not None and (row[0] or "").lower() == "wal":
-                return
-            time.sleep(0.05 * (attempt + 1))
-    row = c.execute("PRAGMA journal_mode").fetchone()
-    if row is None or (row[0] or "").lower() != "wal":
-        c.execute("PRAGMA journal_mode=WAL")  # surface the real error
+from utils.state_perms import set_wal as _set_wal
 
 
 class EvidenceStore:

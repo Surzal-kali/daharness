@@ -40,10 +40,37 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
 import stat
+import time
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+
+def set_wal(conn: sqlite3.Connection) -> None:
+    """Convert a SQLite connection to WAL mode, tolerating the first-converter race.
+
+    The delete→WAL conversion can return ``SQLITE_BUSY`` immediately (not
+    covered by ``busy_timeout``). Losing that race means another process
+    already converted the db, so a readback of ``wal`` confirms success; only
+    surface the error if the db is genuinely not WAL after retries.
+    """
+    for attempt in range(5):
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError:
+            try:
+                row = conn.execute("PRAGMA journal_mode").fetchone()
+                if row is not None and (row[0] or "").lower() == "wal":
+                    return
+            except sqlite3.OperationalError:
+                pass  # winner still holds exclusive lock; retry after backoff
+            time.sleep(0.05 * (attempt + 1))
+    row = conn.execute("PRAGMA journal_mode").fetchone()
+    if row is None or (row[0] or "").lower() != "wal":
+        conn.execute("PRAGMA journal_mode=WAL")  # surface the real error
 
 
 def reconcile_sqlite_modes(db_path: str | os.PathLike[str], *, group_rw: int = 0o060) -> None:

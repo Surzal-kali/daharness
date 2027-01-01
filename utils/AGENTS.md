@@ -53,7 +53,7 @@ Execution-envelope parameter (NOT a tool argument):
 ## Per-Turn Tool Budget (`tool_budget.py`)
 
 - Hard cap on tool executions per turn on gateway lanes
-  (`TOOL_BUDGET_PER_TURN`, default 10).
+  (`TOOL_BUDGET_PER_TURN`, default 12).
 - The final allowed call executes with a report-and-end directive; calls past
   the cap are refused with a structured envelope (instruction, not transient
   error).

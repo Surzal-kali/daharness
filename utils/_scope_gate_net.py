@@ -15,11 +15,14 @@ from __future__ import annotations
 import ast
 import ipaddress
 import json
+import logging
 import re
 import socket
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from urllib.parse import urlparse
+
+logger = logging.getLogger(__name__)
 
 
 def unwrap_list_shaped_target(raw: str) -> str:
@@ -97,6 +100,7 @@ def _reverse_dns(ip: str, timeout: float = 2.0) -> list[str]:
         names = [host.lower()] + [a.lower() for a in (aliases or [])]
         return [n for n in names if n]
     except Exception:
+        logger.debug("swallowed exception in _reverse_dns", exc_info=True)
         return []
 
 
@@ -113,6 +117,7 @@ def _forward_confirm(host: str, ip: str, timeout: float = 2.0) -> bool:
             fut = ex.submit(socket.gethostbyname, host)
             return fut.result(timeout=timeout) == ip
     except Exception:
+        logger.debug("swallowed exception in _forward_confirm", exc_info=True)
         return False
 
 
@@ -153,6 +158,7 @@ def _resolved_ips(host: str, timeout: float = 2.0) -> list[str]:
             fut = ex.submit(_resolve)
             return fut.result(timeout=timeout)
     except Exception:
+        logger.debug("swallowed exception in _resolved_ips", exc_info=True)
         return []
 
 

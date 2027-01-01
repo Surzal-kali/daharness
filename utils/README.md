@@ -279,7 +279,7 @@ model's own discipline.
 - **Terminal lane**: memory (`memory_tools.`), findings, and the unknown
   ledger (`findings.`) tools stay callable past the cap and don't consume
   budget, so the model can actually comply instead of being trapped.
-- **Knobs**: `TOOL_BUDGET_PER_TURN` (default 10, 0 = disabled),
+- **Knobs**: `TOOL_BUDGET_PER_TURN` (default 12, 0 = disabled),
   `TOOL_BUDGET_IDLE_RESET_MIN`, `TOOL_BUDGET_TERMINAL_ALLOWLIST`. Counters
   are in gateway process memory and reset on restart.
 

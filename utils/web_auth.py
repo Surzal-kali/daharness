@@ -98,9 +98,6 @@ def session_ttl_seconds(kind: SessionKind) -> int:
     return default
 
 
-_ttl_seconds = session_ttl_seconds
-
-
 def site_username() -> str:
     """Configured web login username (default: ``operator``)."""
     return os.getenv("DAWEB_USERNAME", "").strip() or DEFAULT_USERNAME
@@ -240,19 +237,7 @@ def _verify_scrypt(password: str, encoded: str) -> bool:
     return secrets.compare_digest(derived, expected)
 
 
-def _set_wal(conn: sqlite3.Connection) -> None:
-    for attempt in range(3):
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            return
-        except sqlite3.OperationalError:
-            row = conn.execute("PRAGMA journal_mode").fetchone()
-            if row is not None and (row[0] or "").lower() == "wal":
-                return
-            time.sleep(0.05 * (attempt + 1))
-    row = conn.execute("PRAGMA journal_mode").fetchone()
-    if row is None or (row[0] or "").lower() != "wal":
-        conn.execute("PRAGMA journal_mode=WAL")
+from utils.state_perms import set_wal as _set_wal
 
 
 class WebSessionStore:
@@ -311,7 +296,7 @@ class WebSessionStore:
     ) -> tuple[str, int]:
         """Mint a new random session token, persist its hash, return ``(token, ttl)``."""
         raw_token = secrets.token_urlsafe(32)
-        ttl = int(ttl_seconds if ttl_seconds is not None else _ttl_seconds(kind))
+        ttl = int(ttl_seconds if ttl_seconds is not None else session_ttl_seconds(kind))
         now = time.time()
         expires_at = now + ttl
         parent_hash = _hash_token(parent_token) if parent_token else None

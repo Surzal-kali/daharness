@@ -158,75 +158,6 @@ def gated_get_stream(
         if own_session:
             session.close()
         
-def gated_get(
-    url: str,
-    *,
-    headers: dict[str, str] | None = None,
-    verify: bool = True,
-    timeout: tuple[float, float] = (5.0, 10.0),
-    max_hops: int = 5,
-    session: requests.Session | None = None,
-) -> tuple[requests.Response, list[dict[str, Any]]]:
-    """GET ``url`` manually following redirects, gate-checking every hop.
-
-    Returns ``(response, hops)`` — ``hops`` is the ordered list of
-    ``{"url", "status"}`` visited (first entry is the original URL).  The
-    returned Response is the FINAL one.
-
-    ``session`` (optional): a caller-managed ``requests.Session`` — used
-    as-is and NOT closed on return (the caller owns its lifecycle).  This
-    is how the stateful web lane (auxiliaries/web_session.py) carries
-    jar-seeded cookies through the gated hop loop: redirect handling and
-    per-hop gating stay in exactly one place while Set-Cookie accumulation
-    lands on the caller's session.  ``None`` (every pre-existing caller)
-    keeps the create-per-call + close behaviour unchanged.
-
-    Raises:
-        ScopeGateError: if the starting URL or ANY redirect target fails
-            the armed scope gate, or if the chain exceeds ``max_hops``
-            (stopped while still in scope — never fired past the cap).
-    """
-    hops: list[dict[str, Any]] = []
-    current = (url or "").strip()
-    if not current:
-        raise ScopeGateError("scope gate: empty URL")
-    cur_headers = headers
-    own_session = session is None
-    if own_session:
-        session = requests.Session()
-    try:
-        for _ in range(max_hops + 1):
-            ok, reason = check_scan(current)
-            if not ok:
-                where = "initial URL" if not hops else f"redirect hop {len(hops)}"
-                raise ScopeGateError(f"scope gate: {reason} ({where})")
-            resp = session.get(
-                current,
-                headers=cur_headers,
-                verify=verify,
-                timeout=timeout,
-                allow_redirects=False,
-            )
-            hops.append({"url": current, "status": resp.status_code})
-            if resp.status_code not in _REDIRECT_CODES:
-                return resp, hops
-            location = resp.headers.get("Location")
-            if not location:
-                return resp, hops
-            nxt = _next_redirect_url(current, location, len(hops))
-            if nxt == current:  # self-redirect guard
-                return resp, hops
-            cur_headers = _strip_cross_origin_headers(cur_headers, current, nxt)
-            current = nxt
-        # Hops exhausted while still in scope — stop, never fire past the cap.
-        raise ScopeGateError(
-            f"scope gate: redirect chain exceeded {max_hops} hops; "
-            "stopped (all hops so far were in-scope)"
-        )
-    finally:
-        if own_session:
-            session.close()
-
 def read_bounded(
     resp: requests.Response,
     *,
@@ -415,7 +346,6 @@ def gated_request(
 
 
 __all__ = [
-    "gated_get",
     "gated_get_stream",
     "gated_request",
     "read_bounded",

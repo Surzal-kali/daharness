@@ -79,54 +79,9 @@ def parse_handle(handle: str) -> tuple[str, str]:
     return kind, sid
 
 
-def handle_kind(handle: str) -> str | None:
-    """Best-effort kind extraction; returns ``None`` on any malformed handle."""
-    try:
-        return parse_handle(handle)[0]
-    except (ValueError, TypeError):
-        return None
-
-
-def validate_handle_for_tool(handle: str, accepted_kinds) -> str | None:
-    """Return ``None`` if ``handle`` is acceptable for a tool that declares
-    ``accepted_kinds``; otherwise return a human-readable reason string that
-    is suitable to feed back to the model as a ``ModelRetry`` message.
-
-    ``accepted_kinds`` is any iterable of kind strings (possibly empty).
-    An empty set means the tool does not take a handle at all.
-    """
-    if not accepted_kinds:
-        return None
-    try:
-        kind, _sid = parse_handle(handle)
-    except ValueError as exc:
-        return (
-            f"{handle!r} is not a valid session handle: {exc}. "
-            "Handles look like 'ssh:sess-0001' or 'msf:1'."
-        )
-    accepted = set(accepted_kinds)
-    if kind not in accepted:
-        # Point the model at the right tool family for the handle it already
-        # holds, so the retry converges instead of looping.
-        guidance = {
-            "ssh": "Use an ssh_* tool (ssh_exec / ssh_shell / ssh_close).",
-            "msf": "Use interact_session / close_msf_session.",
-            "listener": "Use close_listener to stop a bound listener.",
-            "collab": "Use collab_stop to stop the collaborator listener.",
-            "db": "Use db_exec / db_close (db_schema_farm takes creds directly).",
-        }.get(kind, "")
-        return (
-            f"Handle {handle!r} is kind '{kind}' but this tool accepts only "
-            f"{sorted(accepted)}. {guidance}".strip()
-        )
-    return None
-
-
 __all__ = [
     "HANDLE_SEPARATOR",
     "VALID_KINDS",
     "format_handle",
     "parse_handle",
-    "handle_kind",
-    "validate_handle_for_tool",
 ]

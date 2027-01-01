@@ -184,20 +184,7 @@ def _ram_floor_mib() -> int:
 # --- store ------------------------------------------------------------------
 
 
-def _set_wal(c: sqlite3.Connection) -> None:
-    """Tolerate the first-converter WAL race (see fleet_scheduler._set_wal)."""
-    for attempt in range(3):
-        try:
-            c.execute("PRAGMA journal_mode=WAL")
-            return
-        except sqlite3.OperationalError:
-            row = c.execute("PRAGMA journal_mode").fetchone()
-            if row is not None and (row[0] or "").lower() == "wal":
-                return
-            time.sleep(0.05 * (attempt + 1))
-    row = c.execute("PRAGMA journal_mode").fetchone()
-    if row is None or (row[0] or "").lower() != "wal":
-        c.execute("PRAGMA journal_mode=WAL")  # surface the real error
+from utils.state_perms import set_wal as _set_wal
 
 
 class WorkerQueue:
@@ -387,6 +374,9 @@ class WorkerQueue:
         return result
 
     def _delete_claim(self, unit_key: str, reason: str) -> None:
+        logging.getLogger(__name__).warning(
+            "worker_queue: deleting launching claim %s (%s)", unit_key, reason
+        )
         with self.db_lock:
             self._immediate()
             try:
@@ -969,6 +959,9 @@ class WorkerQueue:
 
             return get_store().poll(row["job_id"], tail=tail).get("recent_lines")
         except Exception:
+            logging.getLogger(__name__).debug(
+                "swallowed exception in _terminal_job_tail", exc_info=True
+            )
             return None
 
     def poll_unit(self, unit_key: str, *, tail: int = 10) -> dict[str, Any]:
@@ -1225,12 +1218,8 @@ class WorkerQueue:
         the reaper is wedged). Best-effort: never raises.
         """
         out: dict[str, Any] = {"freed": 0, "promoted": 0, "launch_failed": 0,
-                               "blocked": 0, "impossible": 0}
-        try:
-            acct = self.account()
-            usable = max(0, acct["free_ram_mib"] - acct["ram_floor_mib"])
-        except Exception:
-            return out
+                               "blocked": 0, "impossible": 0,
+                               "ttl_swept": 0, "evidence_swept": 0}
 
         # 1. Release finished launched jobs (first-releaser-wins). Use
         # poll(), NOT get(): only the poll path OBSERVES the process
