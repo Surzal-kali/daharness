@@ -653,7 +653,9 @@ def _build_sqlmap_command(
         policy.append(_classify_threads(options))
     if output_dir:
         policy.append(f"--output-dir={output_dir}")
-        policy.append(f"-t={os.path.join(output_dir, 'traffic.log')}")
+        # Pass -t as a separate argv token: optparse treats "-t=<path>" as a
+        # filename starting with a literal "=".
+        policy.extend(["-t", os.path.join(output_dir, "traffic.log")])
     return ["sqlmap", "-u", target_url, *policy, *extra]
 
 
@@ -809,17 +811,22 @@ def run_sqlmap_fleet(
     return summary
 
 
-def _unit_output_dir(target: str) -> str:
-    """Per-unit isolated state dir (rule 5): session SQLite + traffic.log
-    live under run/sqlmap_fleet/<key>/ so crash-restart resume is
-    trivially per-unit and bulk wipes never enter the lane."""
+def _unit_output_path(target: str) -> str:
+    """Compute the per-unit isolated state dir path without creating it."""
     from utils.fleet_scheduler import canonical_unit_key
     from constants import resolve_workspace_root
 
     key = canonical_unit_key("sqlmap", target)
-    base = resolve_workspace_root() / "run" / "sqlmap_fleet" / key.replace(":", "_")
-    base.mkdir(parents=True, exist_ok=True)
-    return str(base)
+    return str(resolve_workspace_root() / "run" / "sqlmap_fleet" / key.replace(":", "_"))
+
+
+def _unit_output_dir(target: str) -> str:
+    """Per-unit isolated state dir (rule 5): session SQLite + traffic.log
+    live under run/sqlmap_fleet/<key>/ so crash-restart resume is
+    trivially per-unit and bulk wipes never enter the lane."""
+    path = _unit_output_path(target)
+    os.makedirs(path, exist_ok=True)
+    return path
 
 
 @framework_tool(
@@ -949,7 +956,7 @@ def sqlmap_fleet_results(
                 "techniques": agg["techniques"],
                 "dbms": agg["dbms"],
                 "targets": [agg["target"]],
-                "traffic_log": os.path.join(os.path.dirname(agg["log_file"]), "traffic.log"),
+                "traffic_log": os.path.join(_unit_output_path(agg["target"]), "traffic.log"),
                 "unit_log": agg["log_file"],
             }
             if excerpts and agg["verdict"]:

@@ -25,11 +25,13 @@ prompt reads EOF instead of blocking.
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any
 
 from constants import framework_tool
 from utils.background_job import launch_job, poll_job, terminate_job, register_verdict_parser
+from utils.cli_options import FlagSpec, ParsedOptions, parse_allowed_flags
 from utils.wordlists import resolve_default_wordlist
 
 
@@ -107,6 +109,76 @@ register_verdict_parser("hydra", _parse_hydra_verdict)
 
 
 _HYDRA_CRED_FLAGS = {"-l", "-L", "-p", "-P", "-C", "-x"}
+_HYDRA_ENV_MODE_RE = re.compile(r"^[nsr]{1,3}$")
+_HYDRA_DIVIDE_RE = re.compile(r"^\d+of\d+$")
+
+_HYDRA_ALLOWED_FLAGS: dict[str, FlagSpec] = {
+    # Credentials & generation
+    "-l": FlagSpec(kind="str"),
+    "-L": FlagSpec(kind="str"),
+    "-p": FlagSpec(kind="str"),
+    "-P": FlagSpec(kind="str"),
+    "-C": FlagSpec(kind="str"),
+    "-x": FlagSpec(kind="str"),
+    "-y": FlagSpec(kind="bool"),
+    "-r": FlagSpec(kind="bool"),
+    "-e": FlagSpec(kind="regex", pattern=_HYDRA_ENV_MODE_RE),
+    "-u": FlagSpec(kind="bool"),
+    "-D": FlagSpec(kind="regex", pattern=_HYDRA_DIVIDE_RE),
+    # Connection, pacing, and module options
+    "-S": FlagSpec(kind="bool"),
+    "-s": FlagSpec(kind="int", min_value=1, max_value=65535),
+    "-t": FlagSpec(kind="int", min_value=1, max_value=64),
+    "-w": FlagSpec(kind="int", min_value=1, max_value=300),
+    "-W": FlagSpec(kind="int", min_value=0, max_value=300),
+    "-c": FlagSpec(kind="int", min_value=0, max_value=300),
+    "-4": FlagSpec(kind="bool"),
+    "-6": FlagSpec(kind="bool"),
+    "-O": FlagSpec(kind="bool"),
+    "-I": FlagSpec(kind="bool"),
+    "-K": FlagSpec(kind="bool"),
+    "-m": FlagSpec(kind="str"),
+    # Termination / logging verbosity (stdout only)
+    "-f": FlagSpec(kind="bool"),
+    "-F": FlagSpec(kind="bool"),
+    "-v": FlagSpec(kind="bool"),
+    "-V": FlagSpec(kind="bool"),
+    "-d": FlagSpec(kind="bool"),
+    "-q": FlagSpec(kind="bool"),
+}
+
+_HYDRA_REJECTED_REASONS: dict[str, str] = {
+    "-M": "target list files bypass per-target scope gating",
+    "-R": "restoring a previous session can target out-of-scope hosts",
+    "-o": "arbitrary output file write is forbidden; results are captured in the job log",
+    "-b": "only used with forbidden -o output file flag",
+    "-T": "global task count only applies to forbidden -M multi-target lists",
+    "-U": "module help flag is not a scan option",
+    "-h": "help flag is not a scan option",
+}
+
+
+def _validate_hydra_target(target: str) -> str:
+    if not isinstance(target, str):
+        raise ValueError(f"target must be a string, got {type(target).__name__}")
+    cleaned = target.strip()
+    if not cleaned:
+        raise ValueError("target is required (e.g. ssh://10.10.10.50)")
+    if "\x00" in cleaned or "\r" in cleaned or "\n" in cleaned:
+        raise ValueError("target must not contain control characters")
+    if cleaned.startswith("-"):
+        raise ValueError(f"target must not start with '-': {cleaned!r}")
+    return cleaned
+
+
+def _validate_hydra_options(options: str) -> ParsedOptions:
+    return parse_allowed_flags(
+        options,
+        _HYDRA_ALLOWED_FLAGS,
+        style="gnu",
+        rejected_reasons=_HYDRA_REJECTED_REASONS,
+        tool_name="hydra",
+    )
 
 
 def _has_credential_source(opt_list: list[str]) -> bool:
@@ -162,8 +234,10 @@ def _inject_default_credentials(opt_list: list[str]) -> tuple[list[str], dict[st
     "Launch and start a new Hydra credential brute-force / password-spray "
     "against a service target (e.g. ssh://10.10.10.50, ftp://host, "
     "http-post-form://host/path:user=^USER^&pass=^PASS^:F=invalid). "
-    "Non-blocking and detached — starts the run in the background and "
-    "returns immediately with a job ID for later retrieval.",
+    "Options are validated against a closed allowlist: target-list files "
+    "('-M'), session restore ('-R'), and output files ('-o'/'-b') are "
+    "rejected fail-closed. Non-blocking and detached — starts the run in the "
+    "background and returns immediately with a job ID for later retrieval.",
     next_hints=["hydra_status"],
 )
 def run_hydra(target: str, options: str = "") -> dict[str, Any]:
@@ -197,7 +271,10 @@ def run_hydra(target: str, options: str = "") -> dict[str, Any]:
             fallback so a forgotten cred source runs a quick sane pass instead
             of erroring.  Call ``list_wordlists`` for a targeted run.
     """
-    import shlex
+    # Fail-fast input validation BEFORE scope gating or fleet peek so
+    # malformed/subversive payloads are rejected immediately.
+    target = _validate_hydra_target(target)
+    parsed_opts = _validate_hydra_options(options)
 
     # Scope gate (operator-armed from the Tool REPL; no-op in lab mode).
     from utils.scope_gate import check_scan, ScopeGateError
@@ -225,7 +302,7 @@ def run_hydra(target: str, options: str = "") -> dict[str, Any]:
             "message": live_dup["message"],
         }
 
-    opt_list = shlex.split(options) if options else []
+    opt_list = list(parsed_opts.argv)
     opt_list, creds_meta = _inject_default_credentials(opt_list)
     if "error" in creds_meta:
         return {
@@ -240,7 +317,7 @@ def run_hydra(target: str, options: str = "") -> dict[str, Any]:
     job = launch_job(
         command,
         tool_name="hydra",
-        timeout=float(__import__("os").getenv("HYDRA_TIMEOUT", "1800")),
+        timeout=float(os.getenv("HYDRA_TIMEOUT", "1800")),
         target=target,
         verdict_parser=_parse_hydra_verdict,
     )

@@ -93,7 +93,9 @@ def test_policy_threads_and_output_dir():
     cmd = sm._build_sqlmap_command("http://h/x", "", output_dir="/tmp/unit")
     assert "--threads=1" in cmd
     assert "--output-dir=/tmp/unit" in cmd
-    assert "-t=/tmp/unit/traffic.log" in cmd
+    t_idx = cmd.index("-t")
+    assert cmd[t_idx + 1] == "/tmp/unit/traffic.log"
+    assert not any(tok.startswith("-t=") for tok in cmd)
     assert cmd[1] == "-u"
     # caller options come after policy defaults; explicit --threads wins so
     # NO policy --threads is injected (count is over the assembled argv).
@@ -212,7 +214,10 @@ def test_fleet_results_dedupe(fleet_env):
     row = res["rows"][0]
     assert row["param"] == "id"
     assert "time" in row["techniques"]
-    assert row["traffic_log"].endswith("traffic.log")
+    assert row["traffic_log"] == os.path.join(
+        sm._unit_output_path(row["targets"][0]), "traffic.log"
+    )
+    assert os.path.dirname(row["traffic_log"]) != os.path.dirname(row["unit_log"])
     assert os.path.isabs(row["unit_log"])
 
 
