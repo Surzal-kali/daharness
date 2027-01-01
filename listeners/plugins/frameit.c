@@ -11,7 +11,7 @@ typedef struct {
 // This is the function Python calls via ctypes
 void send_event(const FrameworkEvent *event) {
     // For now, let's just print to stdout so you can see it working in the logs
-    printf("[C-SIDES] Event Received: %s | Session: %d | Data: %s\n", 
+    printf("[C-SIDES] Event Received: %.31s | Session: %d | Data: %.1023s\n", 
            event->event_type, 
            event->session_id, 
            event->data);

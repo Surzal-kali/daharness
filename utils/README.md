@@ -98,8 +98,9 @@ makes that state **durable and universal**:
 - **Tools**: `jar_state`, `jar_store_cookie` (paste `a=1; b=2` strings),
   `jar_store_token`, `jar_clear`, `jar_cookie_header`.
 
-Note: `BRAIN_SCAN_DIRS` excludes `utils/`, so the management tools run
-through in-process fallback — harmless, since state is on disk.
+Note: `BRAIN_SCAN_DIRS` includes `utils/` by default; when overridden to
+exclude `utils/`, these management tools still run via in-process fallback
+(harmless, since state is on disk).
 
 The consumer lane (`session_get`/`session_post`/`session_request`/
 `session_upload` in `../auxiliaries/web_session.py`) applies this state

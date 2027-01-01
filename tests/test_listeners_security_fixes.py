@@ -384,3 +384,52 @@ def test_read_captures_zero_limit_returns_empty(monkeypatch, tmp_path):
 def test_four45_capable_respects_custom_port():
     ok, why = responder._four45_capable(bind_ip="127.0.0.1", port=0)
     assert ok is True, why
+
+
+# --- Batch 3 regression tests -------------------------------------------------
+
+def test_function_registry_evicts_non_default_sessions():
+    reg = tb.FunctionRegistry()
+    reg._max_instances = 16
+
+    class Dummy:
+        pass
+
+    default_inst = reg.instance_for_session("0", Dummy)
+    for sid in range(1, 25):
+        reg.instance_for_session(str(sid), Dummy)
+    assert len(reg._instances) <= 16
+    assert ("0", reg._class_key(Dummy)) in reg._instances
+    assert reg.instance_for_session("0", Dummy) is default_inst
+
+
+def test_frameit_c_compiles_cleanly(tmp_path):
+    src = Path(__file__).resolve().parent.parent / "listeners" / "plugins" / "frameit.c"
+    so_path = tmp_path / "frameit.so"
+    proc = subprocess.run(
+        ["gcc", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "-o", str(so_path), str(src)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_smb2_sink_stop_closes_active_client_sockets():
+    import socket
+
+    sink = responder.SMB2CaptureSink("127.0.0.1", 0)
+    s1, s2 = socket.socketpair()
+    try:
+        sink._active_conns.add(s1)
+        sink.stop()
+        assert s1.fileno() == -1
+        assert not sink._active_conns
+    finally:
+        s2.close()
+
+
+def test_listeners_init_all_has_no_duplicates():
+    import listeners
+
+    assert len(listeners.__all__) == len(set(listeners.__all__))

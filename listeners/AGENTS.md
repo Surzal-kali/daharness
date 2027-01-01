@@ -16,7 +16,7 @@ kernel) reach the same socket as the host.
 1. Probe for an existing live listener (refuses to start a second Brain).
 2. Unlink stale socket if no live listener.
 3. `_startup_scan()` — imports modules under `BRAIN_SCAN_DIRS` (default:
-   `auxiliaries,listeners,payloads`) and registers `@framework_tool` callables
+   `auxiliaries,listeners,payloads,utils`) and registers `@framework_tool` callables
    in `FunctionRegistry`.
 4. Bind the socket (only after scan completes, so tools are callable
    immediately when bootstrap's connect-probe succeeds).

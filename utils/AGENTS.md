@@ -2,9 +2,10 @@
 
 Shared harness plumbing. Deep dives on the scope gate and cookie jar live in
 [`README.md`](README.md); cross-cutting invariants live in root
-[`../AGENTS.md`](../AGENTS.md). Note: `BRAIN_SCAN_DIRS` excludes `utils/`, so
-`@framework_tool` functions here execute via in-process fallback (harmless
-for disk-backed stores).
+[`../AGENTS.md`](../AGENTS.md). `BRAIN_SCAN_DIRS` includes `utils/` by default
+so `@framework_tool` callables here register on the Brain (and still work via
+in-process fallback when Brain is unavailable or `BRAIN_SCAN_DIRS` overrides
+it).
 
 ## Result Projection (`result_projection.py`)
 

@@ -4,9 +4,5 @@
 # thebrain._send_event_to_c() is the guarded forward path.
 from listeners.thebrain import FrameworkEvent, lib, start_brain
 from listeners.listening import TCPListener
-from listeners.thebrain import EVENT_HANDLERS
 
-
-
-
-__all__ = ['FrameworkEvent', 'lib', 'start_brain', 'EVENT_HANDLERS', 'TCPListener', 'FrameworkEvent']
+__all__ = ['FrameworkEvent', 'lib', 'start_brain', 'TCPListener']

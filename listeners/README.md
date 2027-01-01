@@ -18,7 +18,7 @@ unreachable across a container boundary.
 1. Probe for an existing live listener (refuses to start a second Brain).
 2. Unlink stale socket if no live listener.
 3. `_startup_scan()` — imports modules under `BRAIN_SCAN_DIRS` (default:
-   `auxiliaries,listeners,payloads`) and registers `@framework_tool`
+   `auxiliaries,listeners,payloads,utils`) and registers `@framework_tool`
    callables in the `FunctionRegistry`.
 4. Bind the socket (only after the scan completes, so tools are callable
    immediately when bootstrap's connect-probe succeeds).

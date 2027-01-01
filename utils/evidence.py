@@ -457,9 +457,8 @@ def get_store() -> EvidenceStore:
 
 
 # ---------------------------------------------------------------------------
-# Framework tools (discovery: utils/ is in ALLOWED_TOOL_ROOTS; no argparse at
-# module level → dynamic pass only. BRAIN_SCAN_DIRS excludes utils/, so these
-# dispatch via in-process fallback — harmless: state is on disk).
+# Framework tools (discovery: utils/ is in ALLOWED_TOOL_ROOTS and default
+# BRAIN_SCAN_DIRS; no argparse at module level → dynamic pass only).
 # ---------------------------------------------------------------------------
 
 from constants import framework_tool  # noqa: E402

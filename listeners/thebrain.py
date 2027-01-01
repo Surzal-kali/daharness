@@ -13,6 +13,7 @@ import struct
 import sys
 from pathlib import Path
 from typing import Any
+from collections import OrderedDict
 from collections.abc import Callable
 
 # This file is often launched directly (python listeners/thebrain.py), which
@@ -77,8 +78,6 @@ def _tool_executor() -> "concurrent.futures.Executor":
         )
     return _TOOL_EXECUTOR
 
-EVENT_HANDLERS = {}
-
 class FunctionRegistry:
     def __init__(self):
         self.tools: dict[str, Callable] = {}
@@ -88,8 +87,10 @@ class FunctionRegistry:
         # clients (e.g. separate MetasploitClient / RPC consoles) instead of
         # sharing one. Session "0" is the default/shared pool used by callers
         # that don't supply a session id (backward compatible with the old
-        # single-instance behaviour).
-        self._instances: dict[tuple, Any] = {}
+        # single-instance behaviour). Bounded so arbitrary session ids cannot
+        # leak instances indefinitely (session "0" is never evicted).
+        self._instances: OrderedDict[tuple, Any] = OrderedDict()
+        self._max_instances = max(16, int(os.getenv("BRAIN_MAX_SESSION_INSTANCES", "128")))
         # tool_id -> (cls, method_name) for class-method tools, so dispatch can
         # rebind to the per-session instance. Module-level function tools have
         # no entry here and are called as-is (they're stateless).
@@ -116,22 +117,31 @@ class FunctionRegistry:
         share stateful clients. Session "0" is the shared default.
         """
         key = (str(session_id), self._class_key(cls))
-        if key not in self._instances:
-            # Prefer an explicit shared-instance classmethod (e.g.
-            # MetasploitClient.get_instance) so brain-dispatched stateful
-            # clients reuse the live handle bootstrap started, instead of a
-            # bare cls() twin whose connection was never established. This
-            # mirrors _resolve_callable in daharness/executor.py; without it
-            # the brain path silently diverged from the in-process fallback
-            # (which only became the active path once brain.sock was
-            # unreachable, masking the bug until the umask fix made the
-            # socket world-connectable). Per-session isolation still holds
-            # for classes that don't define get_instance.
-            factory = getattr(cls, "get_instance", None)
-            if callable(factory):
-                self._instances[key] = factory()
-            else:
-                self._instances[key] = cls()
+        if key in self._instances:
+            self._instances.move_to_end(key)
+            return self._instances[key]
+        # Prefer an explicit shared-instance classmethod (e.g.
+        # MetasploitClient.get_instance) so brain-dispatched stateful
+        # clients reuse the live handle bootstrap started, instead of a
+        # bare cls() twin whose connection was never established. This
+        # mirrors _resolve_callable in daharness/executor.py; without it
+        # the brain path silently diverged from the in-process fallback
+        # (which only became the active path once brain.sock was
+        # unreachable, masking the bug until the umask fix made the
+        # socket world-connectable). Per-session isolation still holds
+        # for classes that don't define get_instance.
+        factory = getattr(cls, "get_instance", None)
+        if callable(factory):
+            self._instances[key] = factory()
+        else:
+            self._instances[key] = cls()
+        # Evict oldest non-default ("0") instance when over cap.
+        if len(self._instances) > self._max_instances:
+            for old_key in list(self._instances):
+                if len(self._instances) <= self._max_instances:
+                    break
+                if old_key[0] != "0":
+                    self._instances.pop(old_key, None)
         return self._instances[key]
 
     def _instance_for(self, cls):
@@ -175,19 +185,8 @@ class FunctionRegistry:
 registry = FunctionRegistry()
 
 # Directories holding pythonic @framework_tool wrappers, scanned at sidecar
-# startup. Deliberately narrow: metasploiting.py contributes 4 wrapper
-# FUNCTIONS -- per-module MSF indexing stays out of the Brain entirely
-# (bootstrap skips it separately). Excluded by default because they add
-# startup weight or side effects, not tools: utils/ (heavy scapy import,
-# zero tools), memories.py (instantiates MemoryService/chroma at import),
-# bootstrap/api_gateway/daharness (harness machinery).
-# Override with BRAIN_SCAN_DIRS="auxiliaries,memories.py"; empty disables.
-# NOTE: utils/ as a directory stays out of the startup scan (packetcraft's
-# scapy import is too heavy). The persistent-SSH session sidecar is
-# registered separately in _startup_scan() via a direct module import — the
-# Brain is the shared session broker for ssh:/listener: handles, and without
-# it ssh: sessions strand in whichever process hit the in-process fallback
-# (REPL / harness), invisible to the other lane.
+# startup. Includes utils/ (engagement, evidence, findings, packetcraft, etc.).
+# Override with BRAIN_SCAN_DIRS="auxiliaries,listeners"; empty disables.
 DEFAULT_SCAN_DIRS = ("auxiliaries", "listeners", "payloads", "utils")
 
 
@@ -552,6 +551,8 @@ async def start_brain():
             message = data.decode(errors="replace")
 
             # Parse the event triplet: "event|session_id|data"
+            # NOTE: session_id is client-supplied (no SO_PEERCRED binding on
+            # the shared Unix socket); trust boundary is the socket dir mode.
             try:
                 event_type, session_id, payload = message.split('|', 2)
                 session_id = int(session_id)
@@ -955,15 +956,9 @@ async def dispatch(event, full_payload=None):
                 "error": f"Execution failed: {str(e)}",
             })
 
-    handler = EVENT_HANDLERS.get(event_type)
-    
-    if handler:
-        await handler(event)
-    else:
-        # Default: forward to the C library if no Python handler is found
-        # (best effort — frameit.so is an optional gitignored artifact; a
-        # lane without it logs and continues instead of crashing dispatch).
-        _send_event_to_c(event)
+    # No Python handler registered for this event type — forward best effort
+    # to the optional C event gate (frameit.so).
+    _send_event_to_c(event)
 
 if __name__ == "__main__":
     try:

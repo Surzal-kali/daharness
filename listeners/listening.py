@@ -4,10 +4,17 @@ import argparse
 import functools
 import json
 import os
+import sys
 import threading
 import time
 from asyncio import StreamReader, StreamWriter
+from pathlib import Path
 from typing import Any
+
+if __package__ in (None, ""):
+    _ROOT = Path(__file__).resolve().parent.parent
+    if str(_ROOT) not in sys.path:
+        sys.path.insert(0, str(_ROOT))
 
 from listeners.thebrain import pack_message
 from constants import framework_tool, brain_socket_path
@@ -230,6 +237,11 @@ class TCPListener:
             payload = f"{event_type}|{session_id}|{data}"
             writer.write(pack_message(payload.encode()))
             await writer.drain()
+            # Drain the Brain's short reply so it doesn't log BrokenPipeError.
+            try:
+                await asyncio.wait_for(reader.read(256), timeout=0.5)
+            except (TimeoutError, OSError):
+                pass
             writer.close()
             await writer.wait_closed()
         except Exception as e:
@@ -645,43 +657,19 @@ class TCPListener:
         n = _data_store.clear(handle)
         return f"Cleared {n} stored data entries{' for ' + handle if handle else ''}."
 
-    async def stop(self):
-        """Stop the background listener started by ``open_listener``, if any
-        (instance-level helper, not a framework tool)."""
-        task = getattr(self, "_server_task", None)
-        if task is not None and not task.done():
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-            self._server_task = None
-            return "Listener stopped."
-        return "No background listener running."
-    async def background_task(self):
-        while True:
-            await asyncio.sleep(1)
-            print("Background task running")
-
     async def main(self):
         parser = argparse.ArgumentParser(description="Multi-Client TCP Listener")
         parser.add_argument("port", type=int, help="Port to listen on")
         parser.add_argument("--host", default="0.0.0.0", help="Host to connect to")
-        # buffer_size is handled inside handle_session read()
         args = parser.parse_args()
 
-        # Run the listener and the background task concurrently
         try:
-            await asyncio.gather(
-                self.open_listener(args.host, args.port),
-                self.background_task()
-            )
-        except KeyboardInterrupt:
+            await self.open_listener(args.host, args.port)
+            await asyncio.Event().wait()
+        except (KeyboardInterrupt, asyncio.CancelledError):
             print("\n[!] Shutting down listener...")
         except Exception as e:
             print(f"[!] Listener encountered an error: {e}")
 if __name__ == "__main__":
-    listener = TCPListener()  # Replace with the actual class name
-    import asyncio, argparse
-    from asyncio import StreamReader, StreamWriter
+    listener = TCPListener()
     asyncio.run(listener.main())
