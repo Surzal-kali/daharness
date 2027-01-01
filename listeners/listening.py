@@ -221,8 +221,8 @@ class TCPListener:
         # of an empirical guess.
         self._listeners: dict[str, dict[str, Any]] = {}
 
-    @framework_tool("Send a message to the Brain via the Unix socket.")
     async def send_to_brain(self, event_type, session_id, data):
+        """Internal helper to notify the Brain sidecar over its Unix socket."""
         try:
             reader, writer = await asyncio.open_unix_connection(self.brain_socket)
             # Send as "event|session_id|data", length-prefixed so thebrain.py

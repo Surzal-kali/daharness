@@ -56,7 +56,7 @@ from typing import Any
 from constants import framework_tool, resolve_workspace_root
 from utils.handles import format_handle, parse_handle
 from utils.session_manager import get_manager
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 _sm = get_manager()
 
@@ -252,7 +252,12 @@ class CollaboratorListener:
             return ("404", "", "")
         to = parse_qs(path.split("?", 1)[1]) if "?" in path else {}
         to_val = (to.get("to", [""])[0] or "").strip()[:_MAX_REDIRECT_TO]
-        if not to_val.lower().startswith(("http://", "https://")):
+        # Reject CR/LF and ASCII control characters (prevents HTTP response
+        # splitting when interpolated into the Location header).
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in to_val):
+            return ("200", "", rid)
+        parsed = urlsplit(to_val)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
             return ("200", "", rid)
         return ("302", to_val, rid)
 

@@ -54,8 +54,8 @@ arbitrary bytes (hex/base64 capable), recv-until-marker — against protocols
 no hardcoded client speaks (custom pwn services, odd banner protocols).
 Sits between net.raw (scan/observe) and net.services (a real client for a
 known protocol): the tube is a RAW CLIENT for UNKOWN/custom protocols.
-  (utils.paramiko_client.list_sessions and TCPListener.send_to_brain ARE
-  tagged infra: framework control-plane, not target-facing.)
+  (utils.paramiko_client.list_sessions IS tagged infra: framework
+  control-plane, not target-facing.)
 Judgment-call interims (tagged, but operator may disagree — one-line edits):
   nmap/masscan -> net.raw (scan lane; could move to net.services if the
   operator prefers a scan/interact split there); radare2/jadx ->
@@ -223,7 +223,6 @@ TOOL_TAGS: dict[str, tuple[str, ...]] = {
     "listeners.collaborator.collab_generate": ("infra",),
     "listeners.collaborator.collab_poll": ("infra",),
     "listeners.collaborator.collab_stop": ("infra",),
-    "listeners.listening.TCPListener.send_to_brain": ("infra",),
     "utils.findings.report_finding": ("infra",),
     "utils.findings.render_findings": ("infra",),
     "utils.findings.close_finding": ("infra",),

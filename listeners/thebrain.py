@@ -622,6 +622,13 @@ async def start_brain():
             pass
         _cleanup_brain_log()
 
+def _is_allowed_scan_path(scan_path: Path) -> bool:
+    """Return True iff ``scan_path`` resolves inside an allowed tool root."""
+    resolved = scan_path.resolve()
+    roots = [(_FRAMEWORK_ROOT / d).resolve() for d in DEFAULT_SCAN_DIRS]
+    return any(resolved == root or root in resolved.parents for root in roots)
+
+
 async def dispatch(event, full_payload=None):
     event_type = event.event_type.decode().strip('\x00')
 
@@ -634,11 +641,23 @@ async def dispatch(event, full_payload=None):
 
     # Handle tool discovery: "SCAN_TOOLS|session_id|path/to/scan"
     if event_type == "SCAN_TOOLS":
-        scan_path = payload_str
-        if not scan_path:
-            # Default to framework root if no path provided
-            scan_path = str(SCRIPT_DIR.parent)
-        return scan_tools(scan_path)
+        if not payload_str:
+            results = [
+                scan_tools(str(_FRAMEWORK_ROOT / d))
+                for d in DEFAULT_SCAN_DIRS
+                if (_FRAMEWORK_ROOT / d).exists()
+            ]
+            return "\n".join(results)
+        candidate = Path(payload_str)
+        if not candidate.is_absolute():
+            candidate = _FRAMEWORK_ROOT / candidate
+        if not _is_allowed_scan_path(candidate):
+            allowed = ", ".join(DEFAULT_SCAN_DIRS)
+            return (
+                f"ERROR: Scan path {payload_str!r} is outside allowed tool "
+                f"roots ({allowed})."
+            )
+        return scan_tools(str(candidate))
 
     # Handle tool calls via the Brain
     if event_type == "CALL_TOOL":
@@ -698,18 +717,37 @@ async def dispatch(event, full_payload=None):
 
             # Scope tool-disable list (defense-in-depth): a direct-socket
             # caller that skips the registry/executor path must still hit
-            # the operator's disable brake. Same mtime-cached _load_state()
-            # the executor uses, so both processes converge on the same list
-            # within one call.
+            # the operator's disable brake. Fail closed if scope_gate or
+            # its state cannot be consulted so broken state never bypasses
+            # disabled-tool enforcement.
             try:
                 from utils.scope_gate import is_disabled, disabled_reject_envelope
+            except ImportError:
+                logging.getLogger(__name__).warning(
+                    "scope_gate unavailable in Brain dispatch; refusing %s (fail-closed)",
+                    tool_id,
+                    exc_info=True,
+                )
+                return json.dumps({
+                    "status": "error",
+                    "tool_id": tool_id,
+                    "error": "scope_gate unavailable; refusing execution (fail-closed).",
+                })
+            try:
                 _dis, _prefix = is_disabled(tool_id)
-                if _dis:
-                    return json.dumps(disabled_reject_envelope(tool_id, _prefix))
             except Exception:
-                # scope_gate import must never wedge the Brain
-                logging.getLogger(__name__).debug(
-                    "swallowed exception in dispatch", exc_info=True)
+                logging.getLogger(__name__).warning(
+                    "is_disabled(%s) failed in Brain dispatch; refusing execution (fail-closed)",
+                    tool_id,
+                    exc_info=True,
+                )
+                return json.dumps({
+                    "status": "error",
+                    "tool_id": tool_id,
+                    "error": "scope_gate disable-list check failed; refusing execution (fail-closed).",
+                })
+            if _dis:
+                return json.dumps(disabled_reject_envelope(tool_id, _prefix))
 
             tool = registry.get_tool(tool_id)
             if tool:

@@ -1,14 +1,14 @@
-#include <iostream>
-#include <vector>
-#include <string>
-#include <cstring>
-#include <sys/socket.h>
-#include <netinet/ip.h>
-#include <netinet/tcp.h>
-#include <arpa/inet.h>
-#include <unistd.h>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <random>
+#include <arpa/inet.h>
+#include <netinet/ip.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 uint16_t checksum(const uint16_t* data, size_t length) {
     uint32_t sum = 0;
@@ -29,54 +29,74 @@ uint16_t checksum(const uint16_t* data, size_t length) {
 extern "C" {
     /**
      * raw_syn_scan
-     * Returns 1 if port is open, 0 if closed/filtered, -1 on error.
+     * Returns 1 if port is open, 0 if closed/filtered, -2 on EPERM/EACCES,
+     * -1 on other error.
      */
     int raw_syn_scan(const char* source_ip,
                  const char* target_ip,
                  uint16_t port,
                  int timeout_ms) {
-        int s = socket(AF_INET, SOCK_RAW, IPPROTO_TCP);
-        if (s < 0) return -1;
+        if (!source_ip || !target_ip || port == 0 || timeout_ms <= 0) {
+            return -1;
+        }
 
-        // Tell the kernel not to put its own TCP header on this packet
+        struct in_addr src_in{};
+        struct in_addr dst_in{};
+        if (inet_pton(AF_INET, source_ip, &src_in) != 1 ||
+            inet_pton(AF_INET, target_ip, &dst_in) != 1) {
+            return -1;
+        }
+
+        int s = socket(AF_INET, SOCK_RAW, IPPROTO_TCP);
+        if (s < 0) {
+            return (errno == EPERM || errno == EACCES) ? -2 : -1;
+        }
+
+        // Tell the kernel not to put its own IP header on this packet
         int one = 1;
         if (setsockopt(s, IPPROTO_IP, IP_HDRINCL, &one, sizeof(one)) < 0) {
             close(s);
             return -1;
         }
 
-        struct sockaddr_in sin;
+        struct sockaddr_in sin{};
         sin.sin_family = AF_INET;
         sin.sin_port = htons(port);
-        sin.sin_addr.s_addr = inet_addr(target_ip);
+        sin.sin_addr = dst_in;
 
         // Build the packet buffer (IP Header + TCP Header)
-        char packet[4096];
-        memset(packet, 0, 4096);
+        const uint16_t total_len =
+            static_cast<uint16_t>(sizeof(struct iphdr) + sizeof(struct tcphdr));
+        char packet[sizeof(struct iphdr) + sizeof(struct tcphdr)]{};
 
-        struct iphdr *iph = (struct iphdr *) packet;
-        struct tcphdr *tcph = (struct tcphdr *) (packet + sizeof(struct iphdr));
+        struct iphdr *iph = reinterpret_cast<struct iphdr *>(packet);
+        struct tcphdr *tcph =
+            reinterpret_cast<struct tcphdr *>(packet + sizeof(struct iphdr));
+
+        std::random_device rd;
+        const uint16_t src_port = static_cast<uint16_t>(49152u + (rd() % 16383u));
+        const uint32_t seq_num = rd();
 
         // IP Header
         iph->ihl = 5;
         iph->version = 4;
         iph->tos = 0;
-        iph->tot_len = sizeof(struct iphdr) + sizeof(struct tcphdr);
-        iph->id = htons(54321); 
+        iph->tot_len = htons(total_len);
+        iph->id = htons(static_cast<uint16_t>(rd()));
         iph->frag_off = 0;
         iph->ttl = 64;
         iph->protocol = IPPROTO_TCP;
-        iph->check = 0; 
-        iph->saddr = inet_addr(source_ip); // Note: This should be dynamic in a full impl
-        iph->daddr = sin.sin_addr.s_addr;
+        iph->check = 0;
+        iph->saddr = src_in.s_addr;
+        iph->daddr = dst_in.s_addr;
 
         // TCP Header
-        tcph->source = htons(12345); 
+        tcph->source = htons(src_port);
         tcph->dest = htons(port);
-        tcph->seq = 0;
+        tcph->seq = htonl(seq_num);
         tcph->ack_seq = 0;
         tcph->doff = 5;
-        tcph->syn = 1; // The "SYN" in SYN scan
+        tcph->syn = 1;
         tcph->window = htons(5840);
         tcph->check = 0;
         tcph->urg_ptr = 0;
@@ -88,7 +108,7 @@ extern "C" {
             uint8_t placeholder;
             uint8_t protocol;
             uint16_t tcp_len;
-        } psh;
+        } psh{};
 
         psh.saddr = iph->saddr;
         psh.daddr = iph->daddr;
@@ -101,39 +121,88 @@ extern "C" {
         memcpy(pseudo + sizeof(psh), tcph, sizeof(tcphdr));
         tcph->check = checksum(reinterpret_cast<uint16_t*>(pseudo), sizeof(pseudo));
 
-        // Send it
-        if (sendto(s, packet, ntohs(iph->tot_len), 0,
+        // Send exactly total_len bytes (host order)
+        if (sendto(s, packet, total_len, 0,
                    reinterpret_cast<sockaddr*>(&sin), sizeof(sin)) < 0) {
             close(s);
             return -1;
         }
 
-        // Set timeout for the response
-        struct timeval tv;
-        tv.tv_sec = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-        // Listen for the response
-        unsigned char buffer[65536];
-        struct sockaddr_in saddr;
-        socklen_t saddr_size = sizeof(saddr);
-        
-        int data_size = recvfrom(s, buffer, 65536, 0, (struct sockaddr *) &saddr, &saddr_size);
-        if (data_size < 0) {
+        // Wait up to timeout_ms for a matching reply from target_ip:port -> src_port
+        struct timespec now{};
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
             close(s);
-            return 0; // Filtered/Closed
+            return -1;
         }
+        const int64_t deadline_ms =
+            static_cast<int64_t>(now.tv_sec) * 1000 + now.tv_nsec / 1000000 + timeout_ms;
 
-        struct tcphdr *res_tcph = (struct tcphdr *)(buffer + sizeof(struct iphdr));
-        
-        close(s);
+        unsigned char buffer[65536];
+        const uint16_t src_port_n = htons(src_port);
+        const uint16_t dst_port_n = htons(port);
 
-        // If SYN and ACK are both set, the port is open
-        if (res_tcph->syn && res_tcph->ack) {
-            return 1;
+        while (true) {
+            if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+                close(s);
+                return -1;
+            }
+            const int64_t now_ms =
+                static_cast<int64_t>(now.tv_sec) * 1000 + now.tv_nsec / 1000000;
+            const int64_t remaining_ms = deadline_ms - now_ms;
+            if (remaining_ms <= 0) {
+                close(s);
+                return 0; // Filtered/Closed
+            }
+
+            struct timeval tv{};
+            tv.tv_sec = static_cast<time_t>(remaining_ms / 1000);
+            tv.tv_usec = static_cast<suseconds_t>((remaining_ms % 1000) * 1000);
+            if (setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) {
+                close(s);
+                return -1;
+            }
+
+            struct sockaddr_in saddr{};
+            socklen_t saddr_size = sizeof(saddr);
+            ssize_t data_size = recvfrom(
+                s, buffer, sizeof(buffer), 0,
+                reinterpret_cast<struct sockaddr *>(&saddr), &saddr_size);
+            if (data_size < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                close(s);
+                return (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
+            }
+
+            if (static_cast<size_t>(data_size) < sizeof(struct iphdr)) {
+                continue;
+            }
+            const struct iphdr *res_iph = reinterpret_cast<const struct iphdr *>(buffer);
+            const size_t ip_hdr_len = static_cast<size_t>(res_iph->ihl) * 4;
+            if (res_iph->version != 4 ||
+                ip_hdr_len < sizeof(struct iphdr) ||
+                res_iph->protocol != IPPROTO_TCP ||
+                static_cast<size_t>(data_size) < ip_hdr_len + sizeof(struct tcphdr)) {
+                continue;
+            }
+            if (res_iph->saddr != dst_in.s_addr) {
+                continue;
+            }
+
+            const struct tcphdr *res_tcph =
+                reinterpret_cast<const struct tcphdr *>(buffer + ip_hdr_len);
+            if (res_tcph->source != dst_port_n || res_tcph->dest != src_port_n) {
+                continue;
+            }
+            if (res_tcph->rst) {
+                close(s);
+                return 0;
+            }
+            if (res_tcph->syn && res_tcph->ack) {
+                close(s);
+                return 1;
+            }
         }
-
-        return 0;
     }
 }
