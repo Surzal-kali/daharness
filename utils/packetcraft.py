@@ -39,7 +39,7 @@ from scapy.layers.dhcp import DHCP, BOOTP
 from scapy.layers.inet import IP, TCP, UDP, ICMP
 from scapy.layers.inet6 import IPv6  # NOT re-exported by scapy.layers.inet
 from scapy.layers.l2 import Ether, ARP, Dot1Q
-from scapy.layers.http import HTTPRequest, HTTPResponse
+from scapy.layers.http import HTTP, HTTPRequest, HTTPResponse
 from scapy.layers.dns import DNS, DNSQR, DNSRR
 import random
 import string
@@ -47,6 +47,7 @@ import time
 from scapy.all import sr1, srp1, send, sniff, hexdump, Raw, sendp
 
 from constants import framework_tool
+from constants import framework_tool, resolve_workspace_root
 from .scope_gate import check_send, ScopeGateError
 
 # Default capture/send interface for the packet tools.  Env name is
@@ -55,10 +56,9 @@ from .scope_gate import check_send, ScopeGateError
 PACKET_INTERFACE_ENV = "PACKET_CRAFT"
 DEFAULT_INTERFACE = "eth0"
 
-# Pcap output directory — mirrors the msfvenom dropbox pattern: gitignored,
-# env-overridable, resolved at call time so .env edits apply without re-import.
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-PCAP_DIR = Path(os.getenv("PCAP_DIR", str(_REPO_ROOT / "pcaps")))
+# Pcap output directory — resolves through resolve_workspace_root() so deb
+# installs with a read-only /usr/share/daharness remain writable.
+PCAP_DIR = Path(os.getenv("PCAP_DIR", str(resolve_workspace_root() / "pcaps")))
 PCAP_MAX_PACKETS_PER_FILE = int(os.getenv("PCAP_MAX_PACKETS_PER_FILE", "100000"))
 PCAP_MAX_FILE_MB = int(os.getenv("PCAP_MAX_FILE_MB", "512"))
 
@@ -66,7 +66,7 @@ PCAP_MAX_FILE_MB = int(os.getenv("PCAP_MAX_FILE_MB", "512"))
 def _pcap_dir() -> Path:
     """Resolve the pcap output directory at call time (env edits take effect
     without re-import)."""
-    return Path(os.getenv("PCAP_DIR", str(_REPO_ROOT / "pcaps")))
+    return Path(os.getenv("PCAP_DIR", str(resolve_workspace_root() / "pcaps")))
 
 
 def _pcap_max_packets() -> int:
@@ -258,10 +258,36 @@ class PacketUtils:
         return b""
 
     def modify_packet(self, packet: scapy.Packet, **kwargs) -> scapy.Packet:
-        """Modify fields of a packet."""
+        """Modify real Scapy fields on matching layer(s), invalidating stale
+        ``chksum``/``len`` values so Scapy recomputes them on build."""
         for field, value in kwargs.items():
-            if hasattr(packet, field):
-                setattr(packet, field, value)
+            if not isinstance(field, str) or field.startswith("_"):
+                raise ValueError(f"invalid packet field name: {field!r}")
+            # Walk layers from innermost to outermost? Wait: for 'flags="RA"'
+            # on IP/TCP, TCP.flags is what operators mean — prefer transport
+            # (later) layers when a field name exists on multiple layers.
+            matches: list[scapy.Packet] = []
+            layer: scapy.Packet | None = packet
+            while layer is not None and not isinstance(layer, scapy.packet.NoPayload):
+                if any(fd.name == field for fd in getattr(layer, "fields_desc", ())):
+                    matches.append(layer)
+                layer = layer.payload
+            if not matches:
+                raise ValueError(f"unknown packet field {field!r} for {packet.summary()}")
+            target_layer = matches[-1]
+            target_layer.setfieldval(field, value)
+            # Invalidate derived lengths/checksums on target + enclosing layers.
+            cur: scapy.Packet | None = packet
+            while cur is not None and not isinstance(cur, scapy.packet.NoPayload):
+                for derived in ("chksum", "len", "plen"):
+                    if any(fd.name == derived for fd in getattr(cur, "fields_desc", ())):
+                        try:
+                            cur.delfieldval(derived)
+                        except (AttributeError, KeyError):
+                            pass
+                if cur is target_layer:
+                    break
+                cur = cur.payload
         return packet
 
     def random_string(self, length: int = 10) -> str:
@@ -327,14 +353,19 @@ class PacketCraft:
         """Craft an HTTP response packet."""
         if headers is None:
             headers = {}
-        http_layer = HTTPResponse(
-            Status_Code=status_code,
-            Reason_Phrase=reason,
-            Server=headers.get("Server", ""),
-            Content_Type=headers.get("Content-Type", ""),
-            Content_Length=str(len(payload))
+        http_layer = HTTP() / HTTPResponse(
+            Status_Code=str(status_code),
+            Reason_Phrase=str(reason),
+            Server=str(headers.get("Server", "")),
+            Content_Type=str(headers.get("Content-Type", "")),
+            Content_Length=str(len(payload)),
         )
-        packet = IP(src=src_ip, dst=dst_ip) / TCP(sport=random.randint(1024, 65535), dport=80, flags="PA") / http_layer / Raw(load=payload)
+        packet = (
+            IP(src=src_ip, dst=dst_ip)
+            / TCP(sport=80, dport=random.randint(1024, 65535), flags="PA")
+            / http_layer
+            / Raw(load=payload)
+        )
         return packet
 
     def craft_dns_response(self, src_ip: str, dst_ip: str, query_name: str, answer_ip: str) -> scapy.Packet:
@@ -344,23 +375,29 @@ class PacketCraft:
             qr=1,
             aa=1,
             qd=DNSQR(qname=query_name),
-            an=DNSRR(rrname=query_name, rdata=answer_ip)
+            an=DNSRR(rrname=query_name, rdata=answer_ip),
+            ancount=1,
         )
-        packet = IP(src=src_ip, dst=dst_ip) / UDP(sport=random.randint(1024, 65535), dport=53) / dns_layer
+        packet = IP(src=src_ip, dst=dst_ip) / UDP(sport=53, dport=random.randint(1024, 65535)) / dns_layer
         return packet
 
     def craft_dns_response_multi(self, src_ip: str, dst_ip: str, query_name: str, answer_ips: list[str]) -> scapy.Packet:
         """Craft a DNS response packet with multiple answers."""
+        if not answer_ips:
+            raise ValueError("answer_ips must not be empty")
+        an = None
+        for ip in answer_ips:
+            rr = DNSRR(rrname=query_name, rdata=ip)
+            an = rr if an is None else an / rr
         dns_layer = DNS(
             id=random.randint(0, 65535),
             qr=1,
             aa=1,
             qd=DNSQR(qname=query_name),
-            an=DNSRR(rrname=query_name, rdata=answer_ips[0])
+            an=an,
+            ancount=len(answer_ips),
         )
-        for ip in answer_ips[1:]:
-            dns_layer.an /= DNSRR(rrname=query_name, rdata=ip)
-        packet = IP(src=src_ip, dst=dst_ip) / UDP(sport=random.randint(1024, 65535), dport=53) / dns_layer
+        packet = IP(src=src_ip, dst=dst_ip) / UDP(sport=53, dport=random.randint(1024, 65535)) / dns_layer
         return packet
 
     def craft_tcp_packet(self, src_ip: str, dst_ip: str, src_port: int, dst_port: int, flags: str = "S", payload: bytes = b"") -> scapy.Packet:
@@ -400,7 +437,14 @@ class PacketCraft:
 
     def dhcp_discover(self, src_mac: str) -> scapy.Packet:
         """Craft a DHCP discover packet."""
-        packet = Ether(src=src_mac, dst="ff:ff:ff:ff:ff:ff") / IP(src="0.0.0.0", dst="255.255.255.255") / UDP(sport=68, dport=67) / BOOTP(chaddr=src_mac.replace(":", "")) / DHCP(options=[("message-type", "discover"), "end"])
+        mac_bytes = bytes.fromhex(src_mac.replace(":", "").replace("-", ""))
+        packet = (
+            Ether(src=src_mac, dst="ff:ff:ff:ff:ff:ff")
+            / IP(src="0.0.0.0", dst="255.255.255.255")
+            / UDP(sport=68, dport=67)
+            / BOOTP(chaddr=mac_bytes)
+            / DHCP(options=[("message-type", "discover"), "end"])
+        )
         return packet
 
     def craft_mDNS_query(self, src_ip: str, dst_ip: str, query_name: str) -> scapy.Packet:
@@ -1208,11 +1252,13 @@ def save_pcap(hexes: list, filename: str = ""):
         packets = [_packet_from_hex(h) for h in hexes]
         scapy.wrpcap(str(out_path), packets)
 
-        file_bytes = out_path.read_bytes()
+        file_size = out_path.stat().st_size
+        with out_path.open("rb") as fh:
+            digest = hashlib.file_digest(fh, "sha256").hexdigest()
         return (
             f"Saved {len(packets)} packet(s) to {out_path}\n"
-            f"  size: {len(file_bytes)} bytes\n"
-            f"  sha256: {hashlib.sha256(file_bytes).hexdigest()}\n"
+            f"  size: {file_size} bytes\n"
+            f"  sha256: {digest}\n"
             f"  packets: {len(packets)}\n"
             f"Use load_pcap('{name}') to read them back, or "
             f"dissect_packet on any packet's hex for a full breakdown."
@@ -1260,7 +1306,8 @@ def sniff_to_pcap(
     try:
         iface = interface or _default_interface()
         max_pkts = _pcap_max_packets()
-        cap_count = min(int(count), max_pkts)
+        req_count = int(count)
+        cap_count = max_pkts if req_count <= 0 else min(req_count, max_pkts)
         pkts = _craft(iface).sniff_packets(
             filter=filter, count=cap_count, timeout=int(timeout), options=options
         )
@@ -1279,14 +1326,16 @@ def sniff_to_pcap(
         out_path = cap / name
 
         scapy.wrpcap(str(out_path), pkts)
-        file_bytes = out_path.read_bytes()
+        file_size = out_path.stat().st_size
+        with out_path.open("rb") as fh:
+            digest = hashlib.file_digest(fh, "sha256").hexdigest()
 
         lines = [
             f"Captured and saved {len(pkts)} packet(s) to {out_path}",
             f"  interface: {iface}",
             f"  filter: {filter!r}",
-            f"  size: {len(file_bytes)} bytes",
-            f"  sha256: {hashlib.sha256(file_bytes).hexdigest()}",
+            f"  size: {file_size} bytes",
+            f"  sha256: {digest}",
             f"  packets: {len(pkts)}",
             f"",
             f"Packet summaries (first {min(len(pkts), 20)}):",
@@ -1419,12 +1468,15 @@ def list_pcaps():
             mtime = datetime.datetime.fromtimestamp(
                 st.st_mtime
             ).strftime("%Y-%m-%d %H:%M:%S")
-            # Try to get packet count without loading the full file into
-            # memory — rdpcap is lazy (it reads the index), so this is cheap.
+            # Stream packet counts via PcapReader (rdpcap loads every packet
+            # into RAM eagerly).
             try:
-                pkts = scapy.rdpcap(str(p))
-                pkt_count = len(pkts)
+                with scapy.PcapReader(str(p)) as reader:
+                    pkt_count = sum(1 for _ in reader)
             except Exception:
+                logging.getLogger(__name__).debug(
+                    "swallowed exception counting packets in %s", p, exc_info=True
+                )
                 pkt_count = "?"
 
             if size < 1024:

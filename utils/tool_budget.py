@@ -98,18 +98,29 @@ _EXHAUSTED_DIRECTIVE = (
     "only memory and findings tools remain available — then END YOUR TURN."
 )
 
+_EXHAUSTED_BYTE_DIRECTIVE = (
+    "TOOL BUDGET EXHAUSTED: {used}/{limit} {scope_label} bytes used and "
+    "further executions are refused. Do NOT retry. Summarize what you have, "
+    "record findings (report_finding) and memory (memory_remember) if needed — "
+    "only memory and findings tools remain available — then END YOUR TURN."
+)
+
 _SCOPE_LABELS = {
     "turn": ("tool", "turn"),
     "cell_turn": ("codemode cell", "turn"),
     "inner_cell": ("inner-cell tool", "cell"),
     "meta": ("meta tool", "turn"),
     "scratch_read": ("scratch_search read", "turn"),
+    "scratch_bytes": ("scratch_search", "turn"),
 }
 
 
 def terminal_directive(kind: str, used: int, limit: int, scope: str = "turn") -> str:
     scope_label, scope_noun = _SCOPE_LABELS.get(scope, ("tool", "turn"))
-    template = _LAST_CALL_DIRECTIVE if kind == BUDGET_LAST else _EXHAUSTED_DIRECTIVE
+    if scope == "scratch_bytes" and kind != BUDGET_LAST:
+        template = _EXHAUSTED_BYTE_DIRECTIVE
+    else:
+        template = _LAST_CALL_DIRECTIVE if kind == BUDGET_LAST else _EXHAUSTED_DIRECTIVE
     return template.format(
         used=used, limit=limit, scope_label=scope_label, scope_noun=scope_noun
     )
@@ -119,12 +130,15 @@ def wrap_result(result, directive: str, meta: dict):
     """Attach the budget directive to a result without destroying it."""
     if isinstance(result, dict):
         out = dict(result)
-        out.setdefault("tool_budget", {**meta, "directive": directive})
+        # Never let an untrusted tool dict shadow/suppress the budget directive.
+        if "tool_budget" in out and isinstance(out["tool_budget"], dict):
+            out["_tool_budget_from_tool"] = out["tool_budget"]
+        out["tool_budget"] = {**meta, "directive": directive}
         return out
     suffix = f"\n\n[budget:{meta['status']}] {directive}"
     if isinstance(result, str):
         return result + suffix
-    return result
+    return {"result": result, "tool_budget": {**meta, "directive": directive}}
 
 
 def _parse_int_env(env, name: str, default: int) -> int:
@@ -639,6 +653,15 @@ class ToolBudget:
                     self._cell_counts.pop(ckey, None)
                     self._cell_last_ts.pop(ckey, None)
                     self._cell_keyed.discard(ckey)
+                    # Release the turn-level cell slot when the cell's only
+                    # call was refunded (e.g. preflight reject before execute).
+                    tcells = self._turn_cells.get(tkey)
+                    if tcells is not None:
+                        tcells.pop(cell_id, None)
+                        if not tcells:
+                            self._turn_cells.pop(tkey, None)
+                            self._turn_cells_ts.pop(tkey, None)
+                            self._turn_cells_keyed.discard(tkey)
                 else:
                     self._cell_counts[ckey] = used - 1
                     self._cell_last_ts[ckey] = time.time()
@@ -704,7 +727,7 @@ class ToolBudget:
                     "calls_limit": self.scratch_max_calls,
                     "remaining": 0,
                     "directive": terminal_directive(
-                        BUDGET_EXHAUSTED, nbytes, self.scratch_max_bytes, scope="scratch_read"
+                        BUDGET_EXHAUSTED, nbytes, self.scratch_max_bytes, scope="scratch_bytes"
                     ),
                 }
             return BUDGET_OK, {
@@ -750,28 +773,38 @@ class ToolBudget:
         cell_id: str | None,
     ) -> tuple[asyncio.Semaphore | None, asyncio.Semaphore | None]:
         loop = asyncio.get_running_loop()
-        gsem = None
-        if self.max_outbound_global > 0:
-            gsem = self._global_sems.get(loop)
-            if gsem is None:
-                gsem = asyncio.Semaphore(self.max_outbound_global)
-                self._global_sems[loop] = gsem
-        csem = None
-        if cell_id is not None and self.max_outbound_per_cell > 0:
-            per_loop = self._cell_sems.get(loop)
-            if per_loop is None:
-                per_loop = {}
-                self._cell_sems[loop] = per_loop
-            ckey = self._cell_bucket_key(agent_id, turn_key, cell_id)
-            csem = per_loop.get(ckey)
-            if csem is None:
-                # Keep per-loop semaphore cache bounded.
-                if len(per_loop) >= self.max_entries:
-                    oldest_key = next(iter(per_loop))
-                    per_loop.pop(oldest_key, None)
-                csem = asyncio.Semaphore(self.max_outbound_per_cell)
-                per_loop[ckey] = csem
-        return gsem, csem
+        with self._lock:
+            gsem = None
+            if self.max_outbound_global > 0:
+                gsem = self._global_sems.get(loop)
+                if gsem is None:
+                    gsem = asyncio.Semaphore(self.max_outbound_global)
+                    self._global_sems[loop] = gsem
+            csem = None
+            if cell_id is not None and self.max_outbound_per_cell > 0:
+                per_loop = self._cell_sems.get(loop)
+                if per_loop is None:
+                    per_loop = {}
+                    self._cell_sems[loop] = per_loop
+                ckey = self._cell_bucket_key(agent_id, turn_key, cell_id)
+                csem = per_loop.get(ckey)
+                if csem is None:
+                    # Keep per-loop semaphore cache bounded — evict only idle
+                    # semaphores so active coroutines never split limits.
+                    if len(per_loop) >= self.max_entries:
+                        idle_key = next(
+                            (
+                                k for k, s in per_loop.items()
+                                if getattr(s, "_value", self.max_outbound_per_cell)
+                                >= self.max_outbound_per_cell
+                            ),
+                            None,
+                        )
+                        if idle_key is not None:
+                            per_loop.pop(idle_key, None)
+                    csem = asyncio.Semaphore(self.max_outbound_per_cell)
+                    per_loop[ckey] = csem
+            return gsem, csem
 
     @asynccontextmanager
     async def acquire_outbound(

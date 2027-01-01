@@ -224,6 +224,9 @@ def project_result(
             provenance = result["_provenance"]
         elif outer_provenance:
             provenance = outer_provenance
+            # Keep _provenance on early-return paths (error, small passthrough,
+            # scratch failure, unknown mode) without mutating the caller's dict.
+            result = {**result, "_provenance": outer_provenance}
 
     # Failed results are always returned in full — a digest of an error
     # loses the error text the model needs to self-correct.  This covers
@@ -241,7 +244,10 @@ def project_result(
     try:
         result_size = len(json.dumps(result, default=str).encode("utf-8"))
     except (TypeError, ValueError):
-        result_size = 0
+        # Non-serializable / circular-ref objects must NOT bypass projection
+        # as "0 bytes" — fall through to capped copy on scratch failure or
+        # treat as oversized.
+        result_size = _SMALL_RESULT_THRESHOLD + 1
     if result_size <= _SMALL_RESULT_THRESHOLD:
         return result
 
@@ -263,9 +269,10 @@ def project_result(
         )
         # Storage failed — return the capped result so the model isn't left
         # with nothing and a single failure can't blow up context.
-        result["_projection_note"] = (
-            "scratch store unavailable; returning capped result"
-        )
+        result = {
+            **result,
+            "_projection_note": "scratch store unavailable; returning capped result",
+        }
         return _cap_result_fields(result)
 
     scratch_ref = scratch_info["scratch_ref"]
@@ -306,29 +313,64 @@ def _cap_result_fields(
     with real values, just field-capped so no single response can dominate
     the context window.
     """
-    # Derive a list-item cap from the byte cap: assume ~256 bytes per item
-    # on average, but never fewer than 10 or more than 200.
-    list_item_cap = max(10, min(200, byte_cap // 256))
-
-    def _cap_value(val: Any, depth: int = 0) -> Any:
+    def _cap_value(val: Any, depth: int, c_cap: int, l_cap: int) -> Any:
         if depth > 6:  # prevent infinite recursion on cyclic structures
             return "<depth_capped>"
         if isinstance(val, str):
-            if len(val) <= char_cap:
+            if len(val) <= c_cap:
                 return val
-            return val[:char_cap] + f"...[truncated {len(val) - char_cap} chars]"
-        if isinstance(val, list):
-            if len(val) <= list_item_cap:
-                return [_cap_value(v, depth + 1) for v in val]
-            capped = [_cap_value(v, depth + 1) for v in val[:list_item_cap]]
-            capped.append(f"...[{len(val) - list_item_cap} more items truncated]")
+            return val[:c_cap] + f"...[truncated {len(val) - c_cap} chars]"
+        if isinstance(val, (bytes, bytearray)):
+            s = bytes(val).decode("utf-8", errors="replace")
+            if len(s) <= c_cap:
+                return s
+            return s[:c_cap] + f"...[truncated {len(s) - c_cap} chars]"
+        if isinstance(val, (list, tuple, set)):
+            items = list(val)
+            if len(items) <= l_cap:
+                return [_cap_value(v, depth + 1, c_cap, l_cap) for v in items]
+            capped = [_cap_value(v, depth + 1, c_cap, l_cap) for v in items[:l_cap]]
+            capped.append(f"...[{len(items) - l_cap} more items truncated]")
             return capped
         if isinstance(val, dict):
-            return {k: _cap_value(v, depth + 1) for k, v in val.items()}
+            return {k: _cap_value(v, depth + 1, c_cap, l_cap) for k, v in val.items()}
         # Numbers, bools, None — pass through.
         return val
 
-    return {k: _cap_value(v) for k, v in result.items()}
+    def _ser_len(obj: Any) -> int:
+        try:
+            return len(json.dumps(obj, default=str).encode("utf-8"))
+        except (TypeError, ValueError):
+            return byte_cap + 1
+
+    # Start with generous per-field/list caps, then tighten progressively
+    # until the serialized output actually fits within byte_cap.
+    c_cap = char_cap
+    l_cap = max(10, min(200, byte_cap // 256))
+    out = {k: _cap_value(v, 0, c_cap, l_cap) for k, v in result.items()}
+    if _ser_len(out) <= byte_cap:
+        return out
+    for factor in (2, 4, 8, 16):
+        c_try = max(128, c_cap // factor)
+        l_try = max(3, l_cap // factor)
+        out = {k: _cap_value(v, 0, c_try, l_try) for k, v in result.items()}
+        if _ser_len(out) <= byte_cap:
+            return out
+    # Last resort: keep metadata keys + cap all remaining values tightly.
+    trimmed: dict[str, Any] = {}
+    for k in ("status", "_provenance", "_projection", "_projection_note", "scratch_ref", "continuation", "tool_id"):
+        if k in out:
+            trimmed[k] = out[k]
+    for k, v in out.items():
+        if k in trimmed:
+            continue
+        trimmed[k] = v
+        if _ser_len(trimmed) > byte_cap:
+            trimmed[k] = "<truncated to fit byte_cap>"
+            if _ser_len(trimmed) > byte_cap:
+                trimmed.pop(k, None)
+                break
+    return trimmed
 
 
 def _project_large(
@@ -393,9 +435,10 @@ def _project_large(
             tool_id,
             exc_info=True,
         )
-        result["_projection_note"] = (
-            "scratch store unavailable; returning capped result"
-        )
+        result = {
+            **result,
+            "_projection_note": "scratch store unavailable; returning capped result",
+        }
         return _cap_result_fields(result)
 
     scratch_ref = scratch_info["scratch_ref"]
@@ -512,15 +555,17 @@ def _build_page(
             paged_value = val
             break
 
+    offset = max(0, int(offset))
+    limit = int(limit) if int(limit) > 0 else 50
     if paged_field is None:
         # No list field found — page the whole result as a single item.
         total = 1
-        page_items = [result] if offset == 0 else []
+        page_items = [_cap_result_fields(result)] if offset == 0 else []
         summary = f"Showing {'1' if offset == 0 else '0'} of 1 (non-list result)"
     else:
         total = len(paged_value)
-        page_slice = paged_value[offset:offset + limit] if limit > 0 else paged_value[offset:]
-        page_items = page_slice
+        page_slice = paged_value[offset:offset + limit]
+        page_items = _cap_result_fields({"rows": page_slice})["rows"]
         shown = len(page_slice)
         summary = f"Showing {shown} of {total} {paged_field}"
 
@@ -793,9 +838,8 @@ def _extract_with_regex(html: str) -> dict[str, Any]:
         if mm:
             method = mm.group(1).upper()
         # Find inputs until the closing </form>.
-        end = html.find("</form>", m.end(), _re.IGNORECASE)
-        if end == -1:
-            end = len(html)
+        end_m = _re.search(r"</form>", html[m.end():], _re.IGNORECASE)
+        end = m.end() + end_m.start() if end_m else len(html)
         form_html = html[m.end():end]
         inputs = []
         for im in _re.finditer(

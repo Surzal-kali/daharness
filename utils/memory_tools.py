@@ -109,23 +109,32 @@ def rank_recall_hits(
     since_hours: float = 0.0,
 ) -> list[dict[str, Any]]:
     """Filter and blend cosine similarity with recency decay on recall hits."""
+    if limit <= 0:
+        return []
     now = time.time()
     since_epoch = now - (since_hours * 3600) if since_hours else 0
+    half_life = _HALF_LIFE_HOURS if _HALF_LIFE_HOURS > 0 else 168.0
     scored: list[dict[str, Any]] = []
     for hit in raw:
         doc = hit.get("document") or ""
         meta = hit.get("metadata") or {}
         if target and target.lower() not in doc.lower():
             continue
-        created_at = meta.get("created_at")
-        if created_at is None:
-            created_at = 0
-        if since_hours and float(created_at) < since_epoch:
+        raw_created = meta.get("created_at")
+        try:
+            created_at = float(raw_created) if raw_created is not None else 0.0
+        except (TypeError, ValueError):
+            created_at = 0.0
+        if since_hours and created_at < since_epoch:
             continue
-        distance = hit.get("distance", 0.5)
-        similarity = max(0.0, 1.0 - float(distance))
-        age_hours = max(0.0, (now - float(created_at)) / 3600.0)
-        recency = 0.5 ** (age_hours / _HALF_LIFE_HOURS)
+        raw_dist = hit.get("distance")
+        try:
+            distance = float(raw_dist) if raw_dist is not None else 0.5
+        except (TypeError, ValueError):
+            distance = 0.5
+        similarity = max(0.0, 1.0 - distance)
+        age_hours = max(0.0, (now - created_at) / 3600.0)
+        recency = 0.5 ** (age_hours / half_life)
         score = (1.0 - _RECENCY_WEIGHT) * similarity + _RECENCY_WEIGHT * recency
         scored.append({**hit, "_score": score, "_similarity": similarity, "_recency": recency})
     scored.sort(key=lambda h: h["_score"], reverse=True)

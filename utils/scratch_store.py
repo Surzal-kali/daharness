@@ -581,7 +581,7 @@ class ScratchStore:
 
         # Apply field selection first (reduces work for filter/regex).
         fields_note = None
-        if fields:
+        if fields and isinstance(result, dict):
             wanted = {f.strip() for f in fields.split(",") if f.strip()}
             # Sorted cross-impl: serde_json (no preserve_order) iterates
             # alphabetically, so both implementations agree byte-for-byte.

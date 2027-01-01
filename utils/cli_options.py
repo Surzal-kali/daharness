@@ -82,7 +82,7 @@ def _normalize_go_key(name: str, specs: Mapping[str, FlagSpec]) -> str | None:
     """Match Go flag spelling where ``-flag`` and ``--flag`` are equivalent."""
     if name in specs:
         return name
-    if name.startswith("--"):
+    if name.startswith("--") and not name.startswith("---"):
         single = name[1:]
         if single in specs:
             return single

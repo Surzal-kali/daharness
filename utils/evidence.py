@@ -246,9 +246,10 @@ class EvidenceStore:
                 from utils.agent_identity import current_agent_id
                 agent_id = current_agent_id()
             except Exception:
+                logger.debug("swallowed exception resolving agent_id in EvidenceStore.record", exc_info=True)
                 agent_id = ""
         if not agent_id:
-            agent_id = "secretary"
+            agent_id = "0"
 
         with self._lock:
             with self.conn:
@@ -377,6 +378,11 @@ class EvidenceStore:
         row = self._get(entry_id)
         if row is None:
             raise EvidenceError(f"evidence entry {entry_id!r} not found")
+        if row["status"] != "open":
+            raise EvidenceError(
+                f"evidence entry {entry_id!r} is already {row['status']!r}"
+            )
+        resolved_by = (resolved_by or "").strip()
         if status == "promoted" and not resolved_by:
             raise EvidenceError(
                 "promoted requires resolved_by (the finding ID that answered it)"
@@ -561,7 +567,7 @@ def record_evidence(
         entry = get_store().record(
             kind, summary, source=source, content=content,
             scratch_ref=scratch_ref,
-            ttl_hours=None if ttl_hours < 0 else ttl_hours,
+            ttl_hours=None if ttl_hours <= 0 else ttl_hours,
             agent_id=None,  # resolved inside record() from ambient identity
         )
     except EvidenceError as exc:

@@ -72,18 +72,17 @@ _DEFAULT_SOURCES: list[tuple] = [
 ]
 
 WORDLIST_SOURCES: dict[str, str] = {}
+for _key, _val in _DEFAULT_SOURCES:
+    WORDLIST_SOURCES[_key] = _val
+# Re-point the main root at the (possibly env-overridden) resolved root
+# so tests that monkeypatch WORDLISTS_ROOT keep the first entry in sync.
+WORDLIST_SOURCES["wordlists"] = str(WORDLISTS_ROOT)
 if os.getenv("WORDLIST_SOURCES"):
     # Env override form: "key=/abs/dir,key2=/abs/dir2" (merged over defaults).
     for chunk in os.environ["WORDLIST_SOURCES"].split(","):
         key, _, val = chunk.partition("=")
         if key and val:
             WORDLIST_SOURCES[key.strip()] = val.strip()
-else:
-    for _key, _val in _DEFAULT_SOURCES:
-        WORDLIST_SOURCES[_key] = _val
-    # Re-point the main root at the (possibly env-overridden) resolved root
-    # so tests that monkeypatch WORDLISTS_ROOT keep the first entry in sync.
-    WORDLIST_SOURCES["wordlists"] = str(WORDLISTS_ROOT)
 
 # Well-known wordlists that ffuf/hydra runs commonly target.  Used by the
 # preflight to report which "headline" lists are present vs absent, so a
@@ -396,7 +395,11 @@ def preflight_wordlists(root: Path | None = None) -> dict[str, Any]:
         found = False
         for base_s in sorted(declared):
             base_p = Path(declared[base_s])
-            if (base_p / rel).is_file() or (base_p / rel.split("/", 1)[-1]).is_file():
+            if (
+                (base_p / rel).is_file()
+                or (base_p / rel.split("/", 1)[-1]).is_file()
+                or (base_p / Path(rel).name).is_file()
+            ):
                 found = True
                 break
         if found:

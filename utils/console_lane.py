@@ -175,7 +175,7 @@ async def run_cli_command(line: str, *, registry: Any = None) -> dict[str, Any]:
         }
 
     verb = tokens[0].lower()
-    rest = " ".join(tokens[1:])
+    rest = shlex.join(tokens[1:])
 
     def _done(ok: bool, stdout: str = "", stderr: str = "") -> dict[str, Any]:
         return {

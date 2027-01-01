@@ -134,7 +134,8 @@ def decode_blob(blob: str, max_rounds: int = 6) -> dict[str, Any]:
         return {"status": "Failed", "error": "empty blob"}
     steps: list[dict[str, str]] = []
     best_ratio = _printable_ratio(current.encode())
-    for _ in range(max(1, max_rounds)):
+    best_eng = _english_score(current)
+    for _ in range(max(1, min(int(max_rounds), 16))):
         improved = None
         for name, fn in _DECODERS:
             try:
@@ -144,15 +145,29 @@ def decode_blob(blob: str, max_rounds: int = 6) -> dict[str, Any]:
             if not candidate or candidate == current:
                 continue
             ratio = _printable_ratio(candidate.encode())
+            if name == "rot13":
+                # ROT13 preserves printability exactly (1.0 == 1.0), and
+                # _english_score() is chi-square (LOWER = more English). Only
+                # accept ROT13 when English-likeness strictly improves.
+                eng = _english_score(candidate)
+                if ratio >= best_ratio and eng < best_eng:
+                    improved = (name, candidate, ratio, eng)
+                    break
+                continue
+            if name in ("base64", "base64url") and not re.fullmatch(r"[A-Za-z0-9+/=_\-\s]+", current):
+                continue
+            if name == "hex" and not _looks_hex(current):
+                continue
             if ratio >= best_ratio and ratio > 0.0:
-                improved = (name, candidate, ratio)
+                improved = (name, candidate, ratio, _english_score(candidate))
                 break
         if improved is None:
             break
-        name, candidate, ratio = improved
+        name, candidate, ratio, eng = improved
         steps.append({"scheme": name, "preview": candidate[:120]})
         current = candidate
         best_ratio = ratio
+        best_eng = eng
         if best_ratio > 0.99 and not re.fullmatch(
             r"[0-9a-fA-F]{8,}|[A-Za-z0-9+/=_-]{12,}", current
         ):
@@ -170,7 +185,7 @@ def decode_blob(blob: str, max_rounds: int = 6) -> dict[str, Any]:
 # jwt_decode — header/payload decode, alg triage (no verification)
 # --------------------------------------------------------------------------- #
 
-_SUSPICIOUS_ALGS = {"none", "HS256", "HS384", "HS512"}
+_SUSPICIOUS_ALGS = {"HS256", "HS384", "HS512"}
 
 
 @framework_tool(
@@ -207,33 +222,37 @@ def jwt_decode(token: str) -> dict[str, Any]:
 
     header = _b64d(parts[0])
     payload = _b64d(parts[1])
-    if header is None or payload is None:
-        return {"status": "Failed", "error": "header/payload not valid b64url JSON"}
+    if not isinstance(header, dict) or not isinstance(payload, dict):
+        return {"status": "Failed", "error": "header/payload not valid b64url JSON objects"}
 
     alg = str(header.get("alg", ""))
     flags: list[str] = []
     if alg.lower() == "none":
         flags.append("alg=none: signature may be strippable — TEST with the "
                      "signature removed (operator decision, gated traffic)")
-    if alg in _SUSPICIOUS_ALGS:
+    elif alg in _SUSPICIOUS_ALGS:
         flags.append(
             f"{alg} is HMAC — if the API normally uses RSA/ECDSA keys, "
             "key-confusion (sign with the public key as HMAC secret) is a "
             "candidate to TEST"
         )
     claims = {k: payload.get(k) for k in ("sub", "iss", "aud", "exp", "iat", "nbf", "role", "admin") if k in payload}
-    times = {
-        k: time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(int(payload[k])))
-        for k in ("exp", "iat", "nbf")
-        if isinstance(payload.get(k), (int, float))
-    }
+    times: dict[str, str] = {}
+    for k in ("exp", "iat", "nbf"):
+        v = payload.get(k)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            continue
+        try:
+            times[k] = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(int(v)))
+        except (OverflowError, ValueError, OSError):
+            continue
     return {
         "status": "Success",
         "header": header,
         "payload": payload,
         "claims_of_interest": claims,
         "timestamps_utc": times,
-        "signature_present": len(parts) == 3,
+        "signature_present": len(parts) == 3 and bool(parts[2]),
         "suspicious": flags,
         "note": "DECODE ONLY — no signature verification performed here.",
     }
@@ -337,17 +356,18 @@ def check_hash_wordlist(
     hfun = getattr(hashlib, alg)
     scanned = 0
     try:
-        with open(path, encoding="utf-8", errors="ignore") as fh:
-            for line in fh:
+        target_digest = bytes.fromhex(s)
+        with open(path, "rb") as fh:
+            for raw_line in fh:
                 scanned += 1
-                candidate = line.rstrip("\r\n")
+                candidate = raw_line.rstrip(b"\r\n")
                 if not candidate:
                     continue
-                if hfun(candidate.encode("utf-8")).hexdigest() == s:
+                if hfun(candidate).digest() == target_digest:
                     return {
                         "status": "Success",
                         "found": True,
-                        "plaintext": candidate,
+                        "plaintext": candidate.decode("utf-8", errors="replace"),
                         "alg": alg,
                         "lines_scanned": scanned,
                         "elapsed_s": round(time.time() - started, 1),

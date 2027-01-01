@@ -338,6 +338,7 @@ def ssh_exec(handle: str, command: str):
     "instead of ssh_exec when the remote command needs a PTY (sudo prompts, "
     "menus, anything that checks isatty). Pass the 'ssh:' handle.",
     accepted_handle_kinds=["ssh"],
+    untrusted_target=True,
 )
 def ssh_shell(handle: str, command: str, timeout: float = 10.0):
     """
@@ -489,7 +490,10 @@ def list_sessions():
 # --- Backward-compatible one-shot (kept for callers that don't need a
 #     persistent session) -----------------------------------------------
 
-@framework_tool("Execute a single command via SSH using Paramiko (one-shot, no persistent session)")
+@framework_tool(
+    "Execute a single command via SSH using Paramiko (one-shot, no persistent session)",
+    untrusted_target=True,
+)
 def paramiko_client(hostname: str, username: str, password: str, command: str):
     """
     Connects to a remote host via SSH, executes a single command, and closes

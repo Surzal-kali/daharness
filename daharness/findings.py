@@ -423,6 +423,7 @@ class FindingStore:
         asset: str | None = None,
         status: str | None = None,
         include_closed: bool = True,
+        content: str | None = None,
     ) -> Path:
         """Render findings to markdown AND persist the report to disk.
 
@@ -432,11 +433,16 @@ class FindingStore:
         the written file.
 
         The output dir is created if it doesn't exist.  Filters work the
-        same as :meth:`render_markdown`.
+        same as :meth:`render_markdown`. Pass ``content`` to persist an
+        already-rendered string without querying the DB a second time.
         """
-        md = self.render_markdown(
-            severity=severity, asset=asset, status=status,
-            include_closed=include_closed,
+        md = (
+            content
+            if content is not None
+            else self.render_markdown(
+                severity=severity, asset=asset, status=status,
+                include_closed=include_closed,
+            )
         )
 
         if output_dir is None:

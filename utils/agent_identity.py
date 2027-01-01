@@ -348,12 +348,19 @@ def resolve_mcp_call_identity(
     that pass no context at all resolve exactly like the pre-Phase-0.5
     argument-only lane did.
     """
-    announcement = announced
+    announcement = announced if (announced is not None and str(announced).strip()) else None
     if announcement is None:
         announcement = extract_meta_agent_id(call_meta)
     if announcement is None and http_headers is not None:
         getter = getattr(http_headers, "get", None)
-        announcement = getter(MCP_AGENT_ID_HEADER) if getter else None
+        if getter is not None:
+            announcement = getter(MCP_AGENT_ID_HEADER)
+            if announcement is None and isinstance(http_headers, dict):
+                target_hdr = MCP_AGENT_ID_HEADER.lower()
+                for hk, hv in http_headers.items():
+                    if str(hk).lower() == target_hdr:
+                        announcement = hv
+                        break
     if announcement is not None and str(announcement).strip():
         return resolve_agent_id(str(announcement))
     if fingerprint is None:

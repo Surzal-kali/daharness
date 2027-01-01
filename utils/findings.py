@@ -67,26 +67,16 @@ def report_finding(
     repro_list: list[str] = (
         [s.strip() for s in repro.split("\n") if s.strip()] if repro else []
     )
-    if isinstance(tool_chain, list):tool_chain = ",".join(str(s).strip() for s in tool_chain if str(s).strip())
+    if isinstance(tool_chain, list):
+        tool_chain = ",".join(str(s).strip() for s in tool_chain if str(s).strip())
     chain_list: list[str] = (
         [s.strip() for s in tool_chain.split(",") if s.strip()] if tool_chain else []
     )
 
     store = FindingStore()
     try:
-        # Pre-generate a memory_id so we can store it as memory_ref.
-        memory_id = f"finding-{int(time.time())}-{uuid4().hex[:6]}"
-        pointer = f"{severity} {title} on {asset}"
-        if cwe:
-            pointer += f" ({cwe})"
-
-        # Store a one-line pointer in vector memory — NOT the full finding.
-        try:
-            remember_text(text=pointer, namespace="findings", memory_id=memory_id)
-        except Exception as exc:
-            # Memory write failure is non-fatal — the finding is still stored.
-            memory_id = None
-
+        # Persist the finding BEFORE writing vector memory so a DB failure
+        # never leaves a phantom memory pointer to a nonexistent finding.
         finding = store.add(
             title=title,
             severity=severity,
@@ -95,8 +85,22 @@ def report_finding(
             evidence=evidence,
             repro=repro_list,
             tool_chain=chain_list,
-            memory_ref=memory_id,
+            memory_ref=None,
         )
+        memory_id = f"finding-{int(time.time())}-{uuid4().hex[:6]}"
+        pointer = f"{severity} {title} on {asset}"
+        if cwe:
+            pointer += f" ({cwe})"
+        try:
+            remember_text(text=pointer, namespace="findings", memory_id=memory_id)
+        except Exception:
+            # Memory write failure is non-fatal — the finding is still stored.
+            import logging
+
+            logging.getLogger(__name__).debug(
+                "swallowed exception in report_finding memory pointer write",
+                exc_info=True,
+            )
         return (
             f"Finding {finding.id} reported: {title} ({severity}) on {asset}. "
             f"Use render_findings to review all findings."
@@ -142,10 +146,12 @@ def record_unknown(
     """
     store = FindingStore()
     try:
-        opened_by = (
-            ",".join(s.strip() for s in tool_chain.split(",") if s.strip())
-            if isinstance(tool_chain, str) else ""
-        )
+        if isinstance(tool_chain, list):
+            opened_by = ",".join(str(s).strip() for s in tool_chain if str(s).strip())
+        elif isinstance(tool_chain, str):
+            opened_by = ",".join(s.strip() for s in tool_chain.split(",") if s.strip())
+        else:
+            opened_by = ""
         unknown = store.add_unknown(
             question=question,
             domain=domain,
@@ -315,6 +321,7 @@ def render_findings(
             asset=asset or None,
             status=status or None,
             include_closed=include_closed,
+            content=md,
         )
         return (
             f"{md}\n\n"

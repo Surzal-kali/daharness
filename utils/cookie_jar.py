@@ -70,12 +70,26 @@ def _db_path() -> Path:
 
 
 def _host_of(url_or_host: str) -> str:
-    """Host (lowercased) from a URL or bare host.  Empty when unparsable."""
+    """Host (lowercased, trailing dot stripped) from a URL or bare host.
+    Empty when unparsable or when a backslash appears in the authority."""
+    from urllib.parse import urlparse
+
     raw = (url_or_host or "").strip()
-    if "://" in raw:
-        raw = raw.split("://", 1)[1]
-    host = raw.split("/", 1)[0].split(":", 1)[0].split("@")[-1]
-    return host.strip().lower()
+    if not raw:
+        return ""
+    candidate = raw if "://" in raw else f"http://{raw}"
+    try:
+        parsed = urlparse(candidate)
+    except ValueError:
+        return ""
+    if "\\" in parsed.netloc:
+        return ""
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    return host
+
+
+def _has_crlf(s: str) -> bool:
+    return "\r" in s or "\n" in s
 
 
 def _host_is_ip(host: str) -> bool:
@@ -455,10 +469,13 @@ class CookieJarStore:
     ) -> dict[str, Any]:
         """Upsert one cookie.  ``domain_specified=True`` marks a
         ``Domain=``-style cookie (leading-dot domain, subdomain-matching)."""
-        domain = (domain or "").strip().lower()
+        domain = (domain or "").strip().lower().rstrip(".")
         name = (name or "").strip()
+        value = "" if value is None else str(value)
         if not domain or not name:
             return {"stored": False, "error": "domain and name are required"}
+        if _has_crlf(name) or _has_crlf(value) or ";" in name or "=" in name:
+            return {"stored": False, "error": "cookie name/value contains invalid characters"}
         now = time.time()
         with self._lock:
             self._purge()
@@ -494,12 +511,18 @@ class CookieJarStore:
                 name = getattr(c, "name", None)
                 if not name:
                     continue
-                dom = (getattr(c, "domain", "") or "").lower() or _host_of(origin)
+                val = getattr(c, "value", None)
+                val = "" if val is None else str(val)
+                if _has_crlf(name) or _has_crlf(val):
+                    continue
+                dom = (getattr(c, "domain", "") or "").lower().rstrip(".") or _host_of(origin)
                 cur = self._conn.execute(
                     "SELECT value FROM cookies WHERE domain=? AND name=? AND path=?",
                     (dom, name, getattr(c, "path", "/") or "/"),
                 ).fetchone()
-                changed = cur is None or cur[0] != c.value
+                changed = cur is None or cur[0] != val
+                rest = getattr(c, "_rest", {}) or {}
+                httponly = int(any(str(k).lower() == "httponly" for k in rest))
                 self._conn.execute(
                     "INSERT INTO cookies (domain, name, value, path, expires,"
                     " secure, httponly, domain_specified, origin, created_at,"
@@ -511,9 +534,9 @@ class CookieJarStore:
                     "  domain_specified=excluded.domain_specified,"
                     "  origin=excluded.origin, updated_at=excluded.updated_at",
                     (
-                        dom, name, c.value, getattr(c, "path", "/") or "/",
+                        dom, name, val, getattr(c, "path", "/") or "/",
                         getattr(c, "expires", None), int(bool(getattr(c, "secure", False))),
-                        int("HttpOnly" in (getattr(c, "_rest", {}) or {})),
+                        httponly,
                         int(bool(getattr(c, "domain_specified", False))),
                         origin or "", now, now,
                     ),
@@ -521,7 +544,7 @@ class CookieJarStore:
                 out.append({
                     "name": name,
                     "domain": dom,
-                    "value": c.value,
+                    "value": val,
                     "path": getattr(c, "path", "/") or "/",
                     "changed": changed,
                 })
@@ -573,7 +596,8 @@ class CookieJarStore:
         from urllib.parse import urlparse
 
         parsed = urlparse(url if "://" in (url or "") else "http://" + (url or ""))
-        host = (parsed.hostname or "").lower()
+        scheme = (parsed.scheme or "http").lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
         rpath = parsed.path or "/"
         if not host:
             return None
@@ -581,11 +605,15 @@ class CookieJarStore:
         with self._lock:
             self._purge()
             rows = self._conn.execute(
-                "SELECT domain, name, value, path, expires FROM cookies"
+                "SELECT domain, name, value, path, expires, secure FROM cookies"
             ).fetchall()
         pairs: list[str] = []
-        for dom, name, value, cpath, expires in rows:
+        for dom, name, value, cpath, expires, secure in rows:
             if expires is not None and expires < now:
+                continue
+            if secure and scheme != "https":
+                continue
+            if _has_crlf(name) or _has_crlf(value):
                 continue
             if not domain_matches(dom, host) or not path_matches(cpath or "/", rpath):
                 continue
