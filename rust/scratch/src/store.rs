@@ -1653,7 +1653,16 @@ mod tests {
             enc.write_all(b"").unwrap();
             enc.finish().unwrap();
         }
-        fs::write(&path, [valid, empty_member].concat()).unwrap();
+        let combined = [valid, empty_member].concat();
+        fs::write(&path, &combined).unwrap();
+        let id = parse_ref(&r.scratch_ref).unwrap();
+        let new_sha = hex(&Sha256::digest(&combined));
+        lock(&store.conn)
+            .execute(
+                "UPDATE scratch_entries SET sha256 = ?1 WHERE id = ?2",
+                params![new_sha, id],
+            )
+            .unwrap();
         let env = store
             .retrieve(&r.scratch_ref, "agent-a", RetrieveOpts::default())
             .unwrap();
@@ -1947,10 +1956,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(
-            env["result"]["_scratch_fields_selected"]["fields"],
-            json!(["zzz"])
-        );
+        assert_eq!(env["_scratch_fields_selected"]["fields"], json!(["zzz"]));
     }
 
     #[test]
