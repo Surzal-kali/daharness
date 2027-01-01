@@ -20,8 +20,11 @@ identical with or without delegation.
 """
 
 import json
+import logging
 import re as _re
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 class _Sentinel:
@@ -43,6 +46,7 @@ def _value_matches(actual: Any, expected: Any) -> bool:
     try:
         return str(actual) == str(expected)
     except Exception:
+        logger.debug("swallowed exception in _value_matches", exc_info=True)
         return False
 
 

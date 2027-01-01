@@ -93,7 +93,6 @@ def run_embedded_ipython(manifests: list) -> None:
     happens after the shell is constructed via
     ``_install_toolbar_and_keybindings``.
     """
-    from IPython import embed  # noqa: F401  (import proves availability)
     from IPython.terminal.embed import InteractiveShellEmbed
 
     from replkit.namespace import build_ipython_namespace

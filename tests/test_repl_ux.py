@@ -250,3 +250,51 @@ class TestReplBugFixes:
         ):
             asyncio.run(f3_binding.handler(MagicMock()))
         assert calls == [["nvim", str(tmp_path)]]
+
+    def test_brain_call_handles_mid_call_oserror(self):
+        import replkit.brain_lane as bl
+
+        writer = MagicMock()
+        writer.drain = AsyncMock(side_effect=BrokenPipeError("gone"))
+        reader = MagicMock()
+        with (
+            patch("replkit.brain_lane.brain_socket_path", return_value="/tmp/fake.sock"),
+            patch("asyncio.open_unix_connection", new_callable=AsyncMock, return_value=(reader, writer)),
+        ):
+            res = asyncio.run(bl._brain_call("auxiliaries.sample.run_sample", {}))
+        assert res["status"] == "Failed"
+        assert "BrokenPipeError" in res["error"]
+        writer.close.assert_called_once()
+
+    def test_scope_search_invalid_limit_prints_error(self, capsys):
+        from replkit.operator_cli import _scope_command
+
+        _scope_command("search acme --limit abc")
+        assert "Invalid --limit value" in capsys.readouterr().out
+        _scope_command("search acme --limit=xyz")
+        assert "Invalid --limit value" in capsys.readouterr().out
+
+    def test_envelope_helpers(self):
+        from replkit.envelope import find, grep, keys, pluck
+
+        env = {"status": "Success", "result": {"hosts": [{"ip": "10.0.0.1", "port": 80, "note": "admin panel"}]}}
+        assert pluck(env, "ip") == ["10.0.0.1"]
+        assert find(env, "port", value="80")[0]["path"] == "result.hosts[0].port"
+        assert any("admin panel" in line for _, line in grep(env, "admin"))
+        assert keys(env) == ["hosts", "ip", "note", "port"]
+
+    def test_aliases_collision_and_safe_args_clean(self):
+        from replkit.aliases import build_tool_aliases, _TOOL_ALIASES
+        from replkit.core import discover_tools
+        from replkit.safe_args import SAFE_ARGS
+
+        m1 = _sample_manifest()
+        m2 = _sample_manifest()
+        m2.module_id = "payloads.sample.run_sample"
+        aliases = build_tool_aliases([m1, m2])
+        assert set(aliases.keys()) == {"sample", "payloads_sample"}
+
+        live_ids = {m.module_id for m in discover_tools()}
+        assert not (set(SAFE_ARGS) - live_ids), f"stale SAFE_ARGS: {sorted(set(SAFE_ARGS) - live_ids)}"
+        stale_aliases = {k for k in _TOOL_ALIASES if k not in live_ids and not k.startswith("payloads.metasploiting.")}
+        assert not stale_aliases, f"stale _TOOL_ALIASES: {sorted(stale_aliases)}"

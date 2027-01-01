@@ -241,38 +241,7 @@ def build_ipython_namespace(
         run_sync(_sessions_command())
     ns["sessions"] = _sessions
 
-    def _scope_on(handle: str, platform: str = "h1", strict: bool = True,
-                  ip_boundary: bool = False):
-        """Arm the packet-scope gate.  REMOVED from the kernel namespace.
-
-        Arming/disarming is operator-only — the agent must not be able to
-        toggle the gate from execute_code.  Use the CLI instead:
-
-            python tool_repl.py scope on <handle> [--platform h1]
-        """
-        raise PermissionError(
-            "scope_on is not available in the kernel namespace. "
-            "Arming the scope gate is operator-only — use the CLI: "
-            "python tool_repl.py scope on <handle>"
-        )
-    # NOT registered in ns — the function exists only so the docstring
-    # is discoverable if someone imports it, but it's not callable from
-    # execute_code.
-
-    def _scope_off():
-        """Disarm the packet-scope gate.  REMOVED from the kernel namespace.
-
-        Disarming is operator-only — the agent must not be able to toggle
-        the gate from execute_code.  Use the CLI instead:
-
-            python tool_repl.py scope off
-        """
-        raise PermissionError(
-            "scope_off is not available in the kernel namespace. "
-            "Disarming the scope gate is operator-only — use the CLI: "
-            "python tool_repl.py scope off"
-        )
-    # NOT registered in ns — same as scope_on.
+    # scope_on/scope_off are deliberately absent — arming/disarming is CLI/operator-only.
 
     def _scope_status():
         """Show the armed state, asset counts, and manifest age."""

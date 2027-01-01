@@ -13,8 +13,11 @@ via :mod:`replkit.core`, and returns the process exit code.
 
 import asyncio
 import inspect
+import logging
 import shlex
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 from daharness.models import ToolManifest
 
@@ -173,6 +176,7 @@ async def repl_loop(manifests: list[ToolManifest]):
             from utils.scope_gate import is_armed
             _mark = "✓ " if is_armed() else ""
         except Exception:
+            logger.debug("swallowed exception in _read_line (scope check)", exc_info=True)
             _mark = ""
         _prompt = f"\n{_mark}repl> "
         if session is not None:
@@ -212,10 +216,11 @@ async def repl_loop(manifests: list[ToolManifest]):
             if not rest:
                 print("  Usage: info <tool_id>")
                 continue
-            m, manifests = _find_tool_live(_normalise_tool_id(rest), manifests, completer)
+            tool_id = _normalise_tool_id(rest)
+            m, manifests = _find_tool_live(tool_id, manifests, completer)
             if m is None:
-                if not any(rest in mm.module_id for mm in manifests):
-                    print(f"  No tool found matching '{rest}'")
+                if not any(tool_id in mm.module_id for mm in manifests):
+                    print(f"  No tool found matching '{tool_id}'")
                 continue
             print_manifest(m, verbose=True)
 
@@ -272,7 +277,11 @@ async def repl_loop(manifests: list[ToolManifest]):
 
         elif cmd == "selftest":
             from replkit.core import run_selftest
-            extra = shlex.split(rest) if rest else []
+            try:
+                extra = shlex.split(rest) if rest else []
+            except ValueError as e:
+                print(f"  Argument parse error (unbalanced quotes?): {e}")
+                continue
             # run_selftest owns the full output (preamble + pytest +
             # postamble with exit-code meaning) — no double-print here.
             await asyncio.to_thread(run_selftest, extra)

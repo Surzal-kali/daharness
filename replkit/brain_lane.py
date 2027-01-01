@@ -12,12 +12,14 @@ side so you always know which process holds what.
 
 import asyncio
 import json
+import logging
 import struct
 import time
 from typing import Any
 
 from constants import brain_socket_path
 
+logger = logging.getLogger(__name__)
 BRAIN_SOCKET = str(brain_socket_path())
 _BRAIN_TIMEOUT = 60.0
 
@@ -46,15 +48,16 @@ async def _brain_call(tool_id: str, arguments: dict[str, Any], brain_session: in
     prevent."""
     message = f"CALL_TOOL|{brain_session}|{tool_id}|{json.dumps(arguments)}"
     start = time.monotonic()
+    sock_path = str(brain_socket_path())
 
     try:
-        reader, writer = await asyncio.open_unix_connection(BRAIN_SOCKET)
+        reader, writer = await asyncio.open_unix_connection(sock_path)
     except (FileNotFoundError, ConnectionError, OSError) as e:
         return {
             "stdout": "",
             "status": "Failed",
             "error": (
-                f"Brain sidecar is down ({BRAIN_SOCKET}: {e}). Refusing to run "
+                f"Brain sidecar is down ({sock_path}: {e}). Refusing to run "
                 f"{tool_id} in-process — the session would be REPL-local and "
                 "invisible to the agent. Start the Brain, or use `run` for an "
                 "explicitly REPL-local (unshared) session."
@@ -68,11 +71,11 @@ async def _brain_call(tool_id: str, arguments: dict[str, Any], brain_session: in
         data = await asyncio.wait_for(_brain_read_message(reader), timeout=_BRAIN_TIMEOUT)
         writer.close()
         await writer.wait_closed()
-    except (TimeoutError, asyncio.IncompleteReadError, ValueError) as e:
+    except (TimeoutError, asyncio.IncompleteReadError, ValueError, OSError) as e:
         try:
             writer.close()
         except Exception:
-            print(f"Failed to close Brain socket writer after {tool_id} timeout: {e}")
+            logger.debug("swallowed exception closing Brain socket writer after %s", tool_id, exc_info=True)
         return {
             "stdout": "",
             "status": "Failed",

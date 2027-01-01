@@ -228,10 +228,19 @@ def _scope_command(rest: str):
             elif tok == "--json":
                 as_json = True
             elif tok.startswith("--limit="):
-                limit = int(tok.split("=", 1)[1])
+                raw_limit = tok.split("=", 1)[1]
+                try:
+                    limit = int(raw_limit)
+                except ValueError:
+                    print(f"  Invalid --limit value: {raw_limit!r} (expected integer)")
+                    return
             elif tok == "--limit" and i + 1 < len(tokens):
                 i += 1
-                limit = int(tokens[i])
+                try:
+                    limit = int(tokens[i])
+                except ValueError:
+                    print(f"  Invalid --limit value: {tokens[i]!r} (expected integer)")
+                    return
             elif tok.startswith("--handle="):
                 handle = tok.split("=", 1)[1]
             elif tok == "--handle" and i + 1 < len(tokens):

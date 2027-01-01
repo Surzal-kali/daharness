@@ -250,7 +250,7 @@ def _cell_local_vars_regex(cell_text: str, cursor_row: int = -1) -> list[tuple]:
     return results
 
 
-def _cell_overview(cell_text: str, max_lines: int = 3) -> str:
+def _cell_overview(cell_text: str) -> str:
     """Compact one-line overview of the current cell.
 
     Shows the first non-empty line (truncated) and the total line count.
