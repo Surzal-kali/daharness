@@ -247,7 +247,7 @@ def tube_open(
         # timeout window; an empty/timeout read is NOT an error (many
         # services wait for the client's first byte).
         try:
-            sock.settimeout(2.0)
+            sock.settimeout(min(timeout_v, 2.0))
             banner_raw = sock.recv(_RECV_BUF)
         except OSError:
             banner_raw = b""
@@ -457,7 +457,7 @@ def tube_close(handle: str) -> dict[str, Any]:
     _, sid = parse_handle(handle)
     closed = _sm.close(sid)
     return {
-        "status": "ok" if closed else "ok",
+        "status": "ok",
         "handle": handle,
         "note": "socket closed" if closed else "session already gone",
     }

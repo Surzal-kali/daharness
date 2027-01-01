@@ -211,3 +211,175 @@ def test_msfvenom_rejects_bad_iterations():
     )
     assert res["status"] == "Failed"
     assert "iterations must be an integer" in res["error"]
+
+
+# --- js_recon fixes -----------------------------------------------------------
+
+
+def test_js_recon_no_duplicate_js_files_and_handles_js_query(monkeypatch):
+    import payloads.js_recon as jr
+
+    pages = {
+        "http://target.test/": (
+            '<html><script src="/app.js?v=1"></script>'
+            '<script>fetch("/api/inline")</script></html>',
+            200,
+            "",
+        ),
+        "http://target.test/app.js?v=1": ('fetch("/api/users")', 201, ""),
+    }
+    monkeypatch.setattr("utils.scope_gate.check_scan", lambda _u: (True, "ok"))
+    monkeypatch.setattr(jr, "_fetch", lambda url, _t, _i: pages[url])
+
+    res = jr.extract_js_routes("http://target.test/")
+    assert res["status"] == "Success"
+    urls = [f["url"] for f in res["js_files"]]
+    assert urls == ["http://target.test/", "http://target.test/app.js?v=1"]
+    assert res["js_files"][1]["status"] == 201
+
+    res_js = jr.extract_js_routes("http://target.test/app.js?v=1")
+    assert res_js["page"]["scripts_found"] == 0
+    assert [f["url"] for f in res_js["js_files"]] == ["http://target.test/app.js?v=1"]
+
+
+# --- hash_crack fixes ---------------------------------------------------------
+
+
+def test_hashcat_split_keeps_custom_charset_with_flag():
+    import payloads.hash_crack as hc
+
+    opts, pos = hc._split_hashcat_positionals(["-a", "3", "-1", "?l?d", "?1?1?1"])
+    assert opts == ["-a", "3", "-1", "?l?d"]
+    assert pos == ["?1?1?1"]
+
+
+def test_hashcat_glued_attack_mode_skips_wordlist(monkeypatch):
+    import payloads.hash_crack as hc
+
+    captured = {}
+    monkeypatch.setattr(hc, "_preflight", lambda *_a: "/usr/bin/hashcat")
+    monkeypatch.setattr(hc, "_probe_hashcat_backends", lambda: {"available": True})
+    monkeypatch.setattr(hc, "_default_wordlist", lambda: "/tmp/should-not-append.txt")
+
+    def fake_launch(cmd, hashfile, **_kw):
+        captured["cmd"] = cmd
+        hc._drop_hashfile(hashfile)
+        return {"job_id": "hc1", "status": "running"}
+
+    monkeypatch.setattr(hc, "_launch_hash_crack", fake_launch)
+    res = hc.run_hashcat("5d41402abc4b2a76b9719d911017c592", 0, options="--attack-mode=3 ?l?l?l")
+    assert res["status"] == "running"
+    assert "-a" not in captured["cmd"]
+    assert "/tmp/should-not-append.txt" not in captured["cmd"]
+    assert captured["cmd"][-1] == "?l?l?l"
+
+
+def test_hashcat_bad_mode_does_not_leak_hashfile(monkeypatch):
+    import payloads.hash_crack as hc
+
+    monkeypatch.setattr(hc, "_preflight", lambda *_a: "/usr/bin/hashcat")
+    monkeypatch.setattr(hc, "_probe_hashcat_backends", lambda: {"available": True})
+    created = []
+    orig_write = hc._write_hashfile
+
+    def tracking_write(h):
+        p = orig_write(h)
+        created.append(p)
+        return p
+
+    monkeypatch.setattr(hc, "_write_hashfile", tracking_write)
+    res = hc.run_hashcat("5d41402abc4b2a76b9719d911017c592", "not-a-mode")  # type: ignore[arg-type]
+    assert res["status"] == "Failed"
+    assert created == []
+
+
+def test_show_commands_report_nonzero_exit(monkeypatch):
+    import payloads.hash_crack as hc
+
+    monkeypatch.setattr(hc, "_preflight", lambda *_a: "/usr/bin/fake")
+    monkeypatch.setattr(
+        hc.subprocess,
+        "run",
+        lambda *_a, **_kw: SimpleNamespace(returncode=2, stdout="", stderr="bad format"),
+    )
+    assert hc.john_show("5d41402abc4b2a76b9719d911017c592")["status"] == "Failed"
+    assert hc.hashcat_show("5d41402abc4b2a76b9719d911017c592", 0)["status"] == "Failed"
+
+
+# --- fastcgi fixes ------------------------------------------------------------
+
+
+def test_fastcgi_document_root_no_double_slash():
+    import payloads.fastcgi as fc
+
+    assert fc._default_params("/var/www/html/index.php")["DOCUMENT_ROOT"] == "/var/www/html"
+    assert fc._default_params("/index.php")["DOCUMENT_ROOT"] == "/"
+
+
+def test_fastcgi_read_record_handles_truncated_header():
+    import payloads.fastcgi as fc
+
+    class _ShortSock:
+        def recv(self, _n):
+            return b"\x01\x06"  # only 2 bytes, then EOF
+
+    orig = fc._recv_exact
+    try:
+        fc._recv_exact = lambda _s, _n: b"\x01\x06"
+        assert fc._read_record(_ShortSock()) == (0, 0, b"")
+    finally:
+        fc._recv_exact = orig
+
+
+def test_fastcgi_validates_port_and_extra_params(monkeypatch):
+    import payloads.fastcgi as fc
+
+    monkeypatch.setattr("utils.scope_gate.check_scan", lambda _t: (True, "ok"))
+    assert fc.fastcgi_request("127.0.0.1", port=99999)["status"] == "Failed"
+    assert fc.fastcgi_request("127.0.0.1", extra_params="{bad json")["status"] == "Failed"
+    assert fc.fastcgi_php_exec("127.0.0.1", port=0)["status"] == "Failed"
+
+
+def test_fastcgi_php_exec_omits_forced_closing_tag(monkeypatch):
+    import payloads.fastcgi as fc
+
+    captured = {}
+    monkeypatch.setattr("utils.scope_gate.check_scan", lambda _t: (True, "ok"))
+
+    def fake_send(_h, _p, _params, body=b"", timeout=10.0):
+        captured["body"] = body
+        return {"stdout": "Content-type: text/html\r\n\r\nok", "stderr": "", "app_status": 0, "elapsed": 0.01}
+
+    monkeypatch.setattr(fc, "_fastcgi_send", fake_send)
+    res = fc.fastcgi_php_exec("127.0.0.1", php_code="echo 1; // trailing comment")
+    assert res["response_body"] == "ok"
+    assert captured["body"].startswith(b"<?php ")
+    assert not captured["body"].endswith(b"?>")
+
+
+# --- burp / tube / untrusted_target fixes -------------------------------------
+
+
+def test_burp_env_helpers_handle_invalid_values(monkeypatch):
+    import payloads.burp_fleet as bf
+
+    monkeypatch.setenv("BURP_FLEET_UNIT_TTL_HOURS", "oops")
+    monkeypatch.setenv("BURP_FLEET_UNIT_GC_INTERVAL_S", "oops")
+    assert bf._unit_ttl_hours() == bf._BURP_UNIT_TTL_HOURS_DEFAULT
+    assert bf._unit_gc_interval() == bf._BURP_UNIT_GC_INTERVAL_DEFAULT
+
+
+def test_untrusted_target_stamps_present():
+    import payloads.fastcgi as fc
+    import payloads.hydra as hy
+    import payloads.sqlmap as sm
+
+    for fn in (
+        fc.fastcgi_request,
+        fc.fastcgi_php_exec,
+        hy.hydra_status,
+        sm.sqlmap_status,
+        sm.sqlmap_fleet_status,
+        sm.sqlmap_fleet_results,
+    ):
+        assert getattr(fn, "_untrusted_target", False) is True, fn.__name__

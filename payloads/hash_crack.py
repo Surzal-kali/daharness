@@ -167,10 +167,11 @@ def _cleanup_after_exit(proc: subprocess.Popen, path: str) -> None:
     its own); nothing races the child's file open."""
     try:
         proc.wait()
-    except Exception:  # noqa: BLE001 - a cleanup watcher must never raise 
-        print("Error occurred while waiting for the cracker process to exit.")
-        print(f"Process: {proc}")
-        print(f"Hashfile: {path}")
+    except Exception:  # noqa: BLE001 - a cleanup watcher must never raise
+        logging.getLogger(__name__).debug(
+            "swallowed exception waiting for cracker process %r (hashfile=%s)",
+            proc, path, exc_info=True,
+        )
     _drop_hashfile(path)
 
 
@@ -238,8 +239,13 @@ def _launch_hash_crack(
 _OPT_VALUE_CONSUMERS = frozenset({
     "-a", "--attack-mode", "-m", "--hash-type",
     "-r", "--rules-file", "-j", "--rules-left", "-k", "--rules-right",
+    "-1", "-2", "-3", "-4",
+    "--custom-charset1", "--custom-charset2",
+    "--custom-charset3", "--custom-charset4",
     "-o", "--outfile", "--outfile-format", "-w", "--workload-profile",
     "-n", "--kernel-accel", "-u", "--kernel-loops", "-d",
+    "-T", "--status-timer", "--markov-hcstat2",
+    "--encoding-from", "--encoding-to", "--bitmap-max",
     "--opencl-devices", "--increment-min", "--increment-max",
     "--potfile-path", "--session", "--separator", "--runtime",
     "--debug-mode", "--remove-timer",
@@ -304,9 +310,9 @@ def _suggest_for(hash_string: str) -> tuple[list[str], list[str], str]:
             ["0 (raw MD5)", "1000 (NTLM) — ambiguous on shape alone"],
             ["raw-md5", "nt"],
             "32-hex is ambiguous: raw MD5 vs NTLM — pick by hash source "
-            "(Windows dumps = NT). Box reality (2026-11-21): john here is "
-            "JUMBO — both raw-md5 and nt work via run_john --format; "
-            "run_hashcat cannot help (no OpenCL backend on this box).",
+            "(Windows dumps = NT). John (jumbo) handles both raw-md5 and nt "
+            "via --format and is usually fastest on CPU; hashcat also works "
+            "via PoCL OpenCL (run cracker_backends() to confirm live).",
         )
     if len(s) == 40 and re.fullmatch(r"[0-9a-fA-F]+", s):
         return (["100 (raw SHA1)"], ["raw-sha1"], "")
@@ -601,9 +607,7 @@ def run_john(
         note = (
             "32-hex input with no --format: john prefers LM (2 halves), "
             "NOT raw-MD5. Pass --format=raw-md5 (or nt/SHA1) explicitly "
-            "here — this john is JUMBO so those formats are available "
-            "(run_hashcat is not a fallback on this box: no OpenCL "
-            "backend)."
+            "— john is JUMBO here so those formats are available."
         )
     result = _launch_hash_crack(
         command,
@@ -662,6 +666,12 @@ def john_show(hash_input: str, options: str = "") -> dict[str, Any]:
             text=True,
             timeout=30,
         )
+        if proc.returncode != 0:
+            return {
+                "status": "Failed",
+                "returncode": proc.returncode,
+                "error": (proc.stderr or proc.stdout or f"john --show exited {proc.returncode}")[:4000],
+            }
         return {
             "status": "Success",
             "raw": (proc.stdout or proc.stderr)[:4000],
@@ -770,15 +780,29 @@ def run_hashcat(
             ),
         }
     try:
+        mode_int = int(mode)
+    except (TypeError, ValueError):
+        return {"status": "Failed", "error": f"mode must be an integer, got {mode!r}"}
+    try:
         hashfile = _write_hashfile(hash_input)
     except ValueError as e:
         return {"status": "Failed", "error": str(e)}
 
-    extra = shlex.split(options) if options else []
+    try:
+        extra = shlex.split(options) if options else []
+    except ValueError as e:
+        _drop_hashfile(hashfile)
+        return {"status": "Failed", "error": f"malformed options: {e}"}
     attack = None
     for i, o in enumerate(extra):
         if o in ("-a", "--attack-mode") and i + 1 < len(extra):
             attack = extra[i + 1]
+        elif o.startswith("--attack-mode="):
+            attack = o.split("=", 1)[1]
+        elif o.startswith("-a="):
+            attack = o.split("=", 1)[1]
+        elif o.startswith("-a") and len(o) > 2 and o[2:].isdigit():
+            attack = o[2:]
     if attack is None:
         extra = ["-a", "0", *extra]
         attack = "0"
@@ -786,7 +810,7 @@ def run_hashcat(
     # ``options`` (a mask for -a 3, dicts for -a 1/6/7) must come AFTER the
     # hashfile, never before it.
     opt_only, positionals = _split_hashcat_positionals(extra)
-    command = [binp, "-m", str(int(mode)), *opt_only, hashfile, *positionals]
+    command = [binp, "-m", str(mode_int), *opt_only, hashfile, *positionals]
     if attack in (None, "0"):
         wl = wordlist or _default_wordlist()
         if wl:
@@ -826,16 +850,26 @@ def hashcat_show(hash_input: str, mode: int) -> dict[str, Any]:
             "error": "binary 'hashcat' not found — see run_hashcat's install note",
         }
     try:
+        mode_int = int(mode)
+    except (TypeError, ValueError):
+        return {"status": "Failed", "error": f"mode must be an integer, got {mode!r}"}
+    try:
         hashfile = _write_hashfile(hash_input)
     except ValueError as e:
         return {"status": "Failed", "error": str(e)}
     try:
         proc = subprocess.run(
-            [binp, "-m", str(int(mode)), "--show", hashfile],
+            [binp, "-m", str(mode_int), "--show", hashfile],
             capture_output=True,
             text=True,
             timeout=30,
         )
+        if proc.returncode != 0:
+            return {
+                "status": "Failed",
+                "returncode": proc.returncode,
+                "error": (proc.stderr or proc.stdout or f"hashcat --show exited {proc.returncode}")[:4000],
+            }
         return {
             "status": "Success",
             "raw": (proc.stdout or proc.stderr)[:4000],

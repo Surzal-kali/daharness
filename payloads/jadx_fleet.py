@@ -35,16 +35,11 @@ target.
 from __future__ import annotations
 
 import os
-import shlex
 import secrets
 from typing import Any
 
 from constants import framework_tool
-from utils.worker_queue import (
-    content_key,
-    get_worker_queue,
-    heap_pin_env,
-)
+from utils.worker_queue import get_worker_queue
 
 # Per-unit default memory budget (MiB). NOT derived from total RAM: the
 # evidence-backed baseline is the measured synthetic peak (~300 MB) with
@@ -391,6 +386,13 @@ def jadx_fleet_stop(fleet_id: str, force: bool = False) -> dict[str, Any]:
     stopped, cancelled, skipped, refused = [], [], [], []
     for r in rows:
         if r["status"] in ("launched",) and r["job_id"]:
+            # Release with ownership fence first (matching burp_replay_stop)
+            # so a reaper done-observation cannot flip a killed unit to
+            # 'finished' while stopping.
+            released = queue.release_unit(r["unit_key"], agent_id=caller, force=force)
+            if released.get("status") == "refused":
+                refused.append(r["unit_key"])
+                continue
             from utils.job_store import get_store
 
             result = get_store().stop(r["job_id"], force=force)

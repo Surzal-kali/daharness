@@ -59,6 +59,7 @@ def _ffuf_supports_noninteractive() -> bool:
                 ver = (int(m.group(1)), int(m.group(2)))
                 supported = ver >= _FFUF_NONINTERACTIVE_MIN
         except Exception:
+            logger.debug("swallowed exception in _ffuf_supports_noninteractive", exc_info=True)
             supported = False
         _noninteractive_supported = supported
     return _noninteractive_supported
@@ -102,6 +103,7 @@ def _inject_scan_config(extra: list[str], url: str,
         from auxiliaries.program_scope import get_scan_config
         cfg = get_scan_config(scope_handle, scope_platform)
     except Exception:
+        logger.debug("swallowed exception in _inject_scan_config", exc_info=True)
         return extra, None
     if not cfg:
         return extra, cfg
@@ -394,7 +396,7 @@ def _parse_ffuf_output_file(out_path: str) -> dict[str, Any] | None:
     ..., ...}]}`` — results at a top-level ``"results"`` key.
     """
     try:
-        with open(out_path) as fh:
+        with open(out_path, encoding="utf-8", errors="replace") as fh:
             data = _json.load(fh)
     except (OSError, ValueError):
         return None
@@ -735,7 +737,8 @@ def _ffuf_status_digest(result: dict[str, Any]) -> dict[str, Any]:
                 f"{code}:{count}" for code, count
                 in sorted(status_counts.items())
             )
-            parts.append(f"status_dist={dist}")
+            dist_label = "status_dist(kept)" if result.get("findings_truncated") else "status_dist"
+            parts.append(f"{dist_label}={dist}")
 
         # Top hits: 200s first, then 3xx, then 403s — capped at 15.
         top = sorted(findings, key=_interest_rank)[:15]

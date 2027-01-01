@@ -62,9 +62,6 @@ _IDENT_LIST_RE = re.compile(r"^[A-Za-z0-9_.,$`\[\]\- ]{1,256}$")
 _IGNORE_CODE_RE = re.compile(r"^\d{3}(?:,\d{3})*$")
 _HOST_RE = re.compile(r"^[A-Za-z0-9.\[\]-]+(?::\d{1,5})?$")
 _HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
-_HTTP_METHODS = frozenset({
-    "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE",
-})
 
 
 def _validate_http_url(url: str, label: str = "target_url") -> str:
@@ -439,7 +436,7 @@ def run_sqlmap(target_url: str, options: str = "") -> dict[str, Any]:
     db_schema_farm), which speak MySQL/MSSQL/PostgreSQL wire protocols with
     the credentials and need no injectable parameter.
 
-    "sqlmap runs as a detached background subprocess writing to a per-job log
+    sqlmap runs as a detached background subprocess writing to a per-job log
     file; this call does NOT block on the scan. Perform one status poll to
     confirm it is running, then hand off to the user. Poll again only when the
     user requests an update.
@@ -523,6 +520,7 @@ def run_sqlmap(target_url: str, options: str = "") -> dict[str, Any]:
     "db_* tools (db_connect / db_schema_farm) once credentials are known - "
     "sqlmap itself stays the injection lane only.",
     next_hints=["sqlmap_status", "report_finding"],
+    untrusted_target=True,
 )
 def sqlmap_status(job_id: str) -> dict[str, Any]:
     """Poll the status of a scan launched by ``run_sqlmap``.
@@ -794,12 +792,13 @@ def run_sqlmap_fleet(
     from utils.agent_identity import current_agent_id
 
     fleet_id = get_scheduler().create_batch("sqlmap", current_agent_id(), seq_rows)
+    duplicates = sum(1 for u in units.values() if u.get("decision") == "duplicate")
     summary = {
-        "status": "ok" if launched or units else "nothing-to-do",
+        "status": "ok" if (launched or duplicates) else "nothing-to-do",
         "fleet_id": fleet_id,
         "requested": len(targets),
         "acquired": launched,
-        "duplicates": sum(1 for u in units.values() if u.get("decision") == "duplicate"),
+        "duplicates": duplicates,
         "refused": sum(1 for u in units.values() if u.get("decision") == "refused"),
         "scope_blocked": scope_blocks,
         "units": units,
@@ -836,6 +835,7 @@ def _unit_output_dir(target: str) -> str:
     "for the deduped finding-ready aggregate.",
     tags=["web.fuzz"],
     next_hints=["sqlmap_fleet_results", "sqlmap_fleet_stop"],
+    untrusted_target=True,
 )
 def sqlmap_fleet_status(fleet_id: str) -> dict[str, Any]:
     """Status of every unit in one fleet batch.
@@ -880,14 +880,15 @@ def sqlmap_fleet_status(fleet_id: str) -> dict[str, Any]:
     out["running"] = running
     out["done"] = done
     out["failed"] = failed
-    out["done"] = done
     if running == 0 and batch["status"] == "running":
         from utils.fleet_scheduler import get_scheduler as _gs
 
         _gs().mark_batch_complete(fleet_id)
         out["status"] = "complete"
     out["message"] = (
-        f"{done} done, {running} running. "
+        f"{done} done, {running} running"
+        + (f", {failed} failed" if failed else "")
+        + ". "
         + (
             "All units settled — call sqlmap_fleet_results for the aggregate."
             if running == 0
@@ -904,6 +905,7 @@ def sqlmap_fleet_status(fleet_id: str) -> dict[str, Any]:
     "Deduplicates across units; feed each unique triple to report_finding.",
     tags=["web.fuzz", "infra"],
     next_hints=["report_finding"],
+    untrusted_target=True,
 )
 def sqlmap_fleet_results(
     fleet_id: str, dedupe: str = "param", excerpts: bool = True

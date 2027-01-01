@@ -38,12 +38,18 @@ References:
 from __future__ import annotations
 
 import json
+import logging
+import posixpath
 import socket
 import struct
 import time
 from typing import Any
 
 from constants import framework_tool
+
+logger = logging.getLogger(__name__)
+_MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB combined stdout+stderr cap
+_MAX_TIMEOUT = 120.0
 
 # --- FastCGI protocol constants ---------------------------------------------
 
@@ -168,15 +174,17 @@ def _read_record(sock: socket.socket) -> tuple[int, int, bytes]:
     """Read one FastCGI record from the socket.
 
     Returns (record_type, request_id, content_bytes). Returns
-    (0, 0, b"") on EOF.
+    (0, 0, b"") on EOF or truncated header.
     """
     header = _recv_exact(sock, FCGI_HEADER_LEN)
-    if not header:
+    if len(header) < FCGI_HEADER_LEN:
         return (0, 0, b"")
     version, rec_type, req_id, content_len, padding_len = struct.unpack(
         "!BBHHBx", header
     )
     content = _recv_exact(sock, content_len) if content_len else b""
+    if content_len and len(content) < content_len:
+        return (0, 0, b"")
     if padding_len:
         _recv_exact(sock, padding_len)
     return (rec_type, req_id, content)
@@ -195,6 +203,20 @@ def _recv_exact(sock: socket.socket, length: int) -> bytes:
 
 # --- Core FastCGI client -----------------------------------------------------
 
+def _validate_port_timeout(port: Any, timeout: Any) -> tuple[int, float] | dict[str, Any]:
+    try:
+        port_v = int(port)
+    except (TypeError, ValueError):
+        return {"status": "Failed", "error": f"port must be an integer, got {port!r}"}
+    if not (1 <= port_v <= 65535):
+        return {"status": "Failed", "error": f"port {port_v} out of range 1-65535"}
+    try:
+        timeout_v = min(max(float(timeout), 0.1), _MAX_TIMEOUT)
+    except (TypeError, ValueError):
+        return {"status": "Failed", "error": f"timeout must be a number, got {timeout!r}"}
+    return (port_v, timeout_v)
+
+
 def _fastcgi_send(
     host: str,
     port: int,
@@ -210,6 +232,7 @@ def _fastcgi_send(
     """
     request_id = 1
     t0 = time.monotonic()
+    deadline = t0 + max(0.1, float(timeout))
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.settimeout(timeout)
@@ -224,31 +247,55 @@ def _fastcgi_send(
             wire += rec
         sock.sendall(wire)
 
-        # Read response: collect STDOUT + STDERR until END_REQUEST
+        # Read response: collect STDOUT + STDERR until END_REQUEST (bounded)
         stdout_chunks: list[bytes] = []
         stderr_chunks: list[bytes] = []
+        total_bytes = 0
+        truncated = False
         app_status = None
 
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                truncated = True
+                break
+            sock.settimeout(remaining)
             rec_type, req_id, content = _read_record(sock)
             if rec_type == 0:
                 break  # EOF
             if rec_type == FCGI_STDOUT and req_id == request_id:
+                if total_bytes + len(content) > _MAX_RESPONSE_BYTES:
+                    keep = max(0, _MAX_RESPONSE_BYTES - total_bytes)
+                    if keep:
+                        stdout_chunks.append(content[:keep])
+                    truncated = True
+                    break
                 stdout_chunks.append(content)
+                total_bytes += len(content)
             elif rec_type == FCGI_STDERR and req_id == request_id:
+                if total_bytes + len(content) > _MAX_RESPONSE_BYTES:
+                    keep = max(0, _MAX_RESPONSE_BYTES - total_bytes)
+                    if keep:
+                        stderr_chunks.append(content[:keep])
+                    truncated = True
+                    break
                 stderr_chunks.append(content)
+                total_bytes += len(content)
             elif rec_type == FCGI_END_REQUEST and req_id == request_id:
                 if len(content) >= 4:
                     app_status = struct.unpack("!I", content[:4])[0]
                 break
 
         elapsed = round(time.monotonic() - t0, 3)
-        return {
+        out = {
             "stdout": b"".join(stdout_chunks).decode("utf-8", errors="replace"),
             "stderr": b"".join(stderr_chunks).decode("utf-8", errors="replace"),
             "app_status": app_status,
             "elapsed": elapsed,
         }
+        if truncated:
+            out["truncated"] = True
+        return out
     finally:
         sock.close()
 
@@ -278,7 +325,7 @@ def _default_params(
         "REMOTE_ADDR": remote_addr,
         "GATEWAY_INTERFACE": "CGI/1.1",
         "SERVER_PROTOCOL": "HTTP/1.1",
-        "DOCUMENT_ROOT": "/" + "/".join(script_filename.split("/")[:-1]),
+        "DOCUMENT_ROOT": posixpath.dirname(script_filename) or "/",
         "REQUEST_URI": "/" + script_filename.rsplit("/", 1)[-1]
         + (f"?{query_string}" if query_string else ""),
     }
@@ -298,6 +345,7 @@ def _default_params(
     "params. For simple command execution via PHP-FPM, use fastcgi_php_exec "
     "instead. Returns stdout, stderr, app_status, and elapsed time.",
     next_hints=["report_finding"],
+    untrusted_target=True,
 )
 def fastcgi_request(
     target: str,
@@ -356,13 +404,18 @@ def fastcgi_request(
     if not _sc_ok:
         raise ScopeGateError(f"scope gate: {_sc_reason}")
 
+    checked = _validate_port_timeout(port, timeout)
+    if isinstance(checked, dict):
+        return checked
+    port_v, timeout_v = checked
+
     params = _default_params(
         script_filename=script_filename,
         method=method,
         query_string=query_string,
         server_name=server_name,
         content_type="application/x-www-form-urlencoded" if body else "",
-        content_length=str(len(body.encode())) if body else "",
+        content_length=str(len(body.encode("utf-8", errors="replace"))) if body else "",
     )
 
     if php_value:
@@ -373,15 +426,17 @@ def fastcgi_request(
     if extra_params:
         try:
             extra = json.loads(extra_params)
-            if isinstance(extra, dict):
-                params.update({str(k): str(v) for k, v in extra.items()})
-        except (json.JSONDecodeError, TypeError):
-            pass  # best-effort; ignore malformed JSON
+            if not isinstance(extra, dict):
+                return {"status": "Failed", "error": "extra_params must be a JSON object"}
+            params.update({str(k): str(v) for k, v in extra.items()})
+        except (json.JSONDecodeError, TypeError) as e:
+            logger.debug("invalid extra_params JSON in fastcgi_request", exc_info=True)
+            return {"status": "Failed", "error": f"invalid extra_params JSON: {e}"}
 
     body_bytes = body.encode("utf-8", errors="replace") if body else b""
 
     try:
-        result = _fastcgi_send(target, port, params, body=body_bytes, timeout=timeout)
+        result = _fastcgi_send(target, port_v, params, body=body_bytes, timeout=timeout_v)
     except (TimeoutError, ConnectionRefusedError, OSError) as e:
         return {
             "error": f"FastCGI connection to {target}:{port} failed: {e}",
@@ -404,6 +459,7 @@ def fastcgi_request(
     "primitive needed — the PHP code executes as the FPM user. Returns the "
     "raw output from the executed code.",
     next_hints=["report_finding", "fastcgi_request"],
+    untrusted_target=True,
 )
 def fastcgi_php_exec(
     target: str,
@@ -451,12 +507,16 @@ def fastcgi_php_exec(
     if not _sc_ok:
         raise ScopeGateError(f"scope gate: {_sc_reason}")
 
-    # Ensure the PHP code has opening/closing tags.
+    checked = _validate_port_timeout(port, timeout)
+    if isinstance(checked, dict):
+        return checked
+    port_v, timeout_v = checked
+
+    # Ensure the PHP code has an opening tag. Omit a forced closing "?>" so
+    # trailing line comments or heredocs remain valid PHP at EOF.
     code = php_code.strip()
     if not code.startswith("<?"):
         code = "<?php " + code
-    if not code.endswith("?>"):
-        code = code + " ?>"
 
     body = code.encode("utf-8", errors="replace")
 
@@ -471,7 +531,7 @@ def fastcgi_php_exec(
     params["PHP_VALUE"] = "auto_prepend_file=php://input"
 
     try:
-        result = _fastcgi_send(target, port, params, body=body, timeout=timeout)
+        result = _fastcgi_send(target, port_v, params, body=body, timeout=timeout_v)
     except (TimeoutError, ConnectionRefusedError, OSError) as e:
         return {
             "error": f"FastCGI connection to {target}:{port} failed: {e}",

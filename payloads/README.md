@@ -12,7 +12,7 @@ wrappers follow the background-job pattern (see
 
 | Module | Tools | Notes |
 | --- | --- | --- |
-| `metasploiting.py` | `index_modules`, `dispatch_metasploit`, `set_payload`, `get_options`, `list_sessions`, `interact_session`, `close_msf_session` | MSF RPC client (see deep-dive below) |
+| `metasploiting.py` | `index_modules`, `dispatch_metasploit`, `set_payload`, `get_options`, `interact_session`, `close_msf_session` | MSF RPC client (canonical `list_sessions` lives in `utils/paramiko_client.py`) |
 | `msfvenom_tools.py` | `generate_payload`, `msfvenom_menu`, `list_dropbox` | payload artifact generation into `dropbox/` (see below) |
 | `ffuf.py` | fuzzing: directories, files, vhosts, parameters | `run_*` / `*_status` / `*_cancel` triplets; parsed findings capped at `FFUF_MAX_FINDINGS` |
 | `hydra.py` | credential brute-force / password spray | background-job triplets |
@@ -94,7 +94,8 @@ yields a persistent `msf:` shell session that `interact_session` reads
 ### Session lane
 
 Sessions live on the MSF RPC daemon, not in this process — `list_sessions`
-and `interact_session` re-derive state from the daemon on every call, so
+(in `utils/paramiko_client.py`) and `interact_session` re-derive state from
+the daemon on every call, so
 they survive Brain restarts. `close_msf_session` tears a session down; the
 operator's scope obligations don't lapse with it.
 

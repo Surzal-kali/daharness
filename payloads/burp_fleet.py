@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import Any
 
 from constants import framework_tool, resolve_workspace_root
-from utils.worker_queue import content_key, get_worker_queue
+from utils.worker_queue import get_worker_queue
 
 # Per-unit memory budget (MiB) — the CHILD worker's claim (a python
 # child + one parsed response at a time), NOT the JVM's footprint.
@@ -89,12 +89,22 @@ def _unit_dir() -> Path:
 
 def _unit_ttl_hours() -> float:
     raw = os.getenv("BURP_FLEET_UNIT_TTL_HOURS", "").strip()
-    return float(raw) if raw else _BURP_UNIT_TTL_HOURS_DEFAULT
+    if not raw:
+        return _BURP_UNIT_TTL_HOURS_DEFAULT
+    try:
+        return float(raw)
+    except ValueError:
+        return _BURP_UNIT_TTL_HOURS_DEFAULT
 
 
 def _unit_gc_interval() -> float:
     raw = os.getenv("BURP_FLEET_UNIT_GC_INTERVAL_S", "").strip()
-    return float(raw) if raw else _BURP_UNIT_GC_INTERVAL_DEFAULT
+    if not raw:
+        return _BURP_UNIT_GC_INTERVAL_DEFAULT
+    try:
+        return float(raw)
+    except ValueError:
+        return _BURP_UNIT_GC_INTERVAL_DEFAULT
 
 
 def _gc_manifests(base: Path, force: bool = False) -> int:
@@ -499,7 +509,6 @@ def burp_replay_status(fleet_id: str) -> dict[str, Any]:
                 "completed-and-aged-out, or already stopped"
             ),
         }
-    from utils.job_store import get_store
 
     out: dict[str, Any] = {
         "status": "ok",

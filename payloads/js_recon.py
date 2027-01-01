@@ -266,13 +266,14 @@ def extract_js_routes(
     skipped: list[dict[str, str]] = []
     errors: list[dict[str, str]] = []
 
-    entry_host = urlparse(url).netloc
-    if url.lower().endswith(".js"):
+    entry_parsed = urlparse(url)
+    entry_host = entry_parsed.netloc
+    if entry_parsed.path.lower().endswith(".js"):
         script_urls: list[str] = []
-        blobs = [(url, page_text)]
+        blobs = [(url, page_text, page_status)]
     else:
         script_urls = _extract_script_srcs(page_text, url)[: max(1, max_scripts)]
-        blobs = [(url, page_text)]  # the page itself (inline <script> bodies)
+        blobs = [(url, page_text, page_status)]  # the page itself (inline <script> bodies)
 
     for src in script_urls:
         if urlparse(src).netloc != entry_host:
@@ -284,27 +285,24 @@ def extract_js_routes(
         if text is None:
             errors.append({"url": src, "error": ferr})
             continue
-        blobs.append((src, text))
-        js_files.append({"url": src, "status": status, "size": len(text)})
+        blobs.append((src, text, status))
 
-    for blob_url, text in blobs:
+    for blob_url, text, blob_status in blobs:
         blob_routes = _extract_routes(text)
         blob_secrets = _extract_secrets(text)
         all_routes.update(blob_routes)
         all_urls.update(_extract_full_urls(text))
         maps.update(_extract_sourcemaps(text))
         secrets.extend(blob_secrets)
-        if blob_url != url or not js_files:
-            js_files.insert(
-                0,
-                {
-                    "url": blob_url,
-                    "status": page_status,
-                    "size": len(text),
-                    "routes": len(blob_routes),
-                    "secrets": len(blob_secrets),
-                },
-            )
+        js_files.append(
+            {
+                "url": blob_url,
+                "status": blob_status,
+                "size": len(text),
+                "routes": len(blob_routes),
+                "secrets": len(blob_secrets),
+            }
+        )
 
     return {
         "status": "Success",

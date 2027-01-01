@@ -47,10 +47,6 @@ _HYDRA_FOUND_RE = re.compile(
 _HYDRA_ATTEMPT_RE = re.compile(
     r"\[ATTEMPT\].*?\b(?P<n>\d+)\s+of\s+(?P<total>\d+)\b"
 )
-_HYDRA_SUMMARY_RE = re.compile(
-    r"(?P<found>\d+)\s+(?:valid passwords? found|of \d+ target.*successfully completed)",
-    re.IGNORECASE,
-)
 
 
 def _parse_hydra_verdict(log_text: str) -> dict[str, Any]:
@@ -409,6 +405,7 @@ def _hydra_status_digest(result: dict[str, Any]) -> dict[str, Any]:
     "update; never poll repeatedly until done.",
     next_hints=["hydra_status", "report_finding"],
     result_digest=lambda r: _hydra_status_digest(r),
+    untrusted_target=True,
 )
 def hydra_status(job_id: str) -> dict[str, Any]:
     """Poll the progress of a run launched by ``run_hydra``.
