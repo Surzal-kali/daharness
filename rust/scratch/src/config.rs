@@ -78,6 +78,8 @@ fn env_f64(key: &str, default: f64) -> f64 {
 /// poison the TTL arithmetic (`now - nan > 0` is never true, so nothing ever
 /// expires; a negative TTL expires everything immediately).
 fn parse_f64(raw: &str) -> Option<f64> {
+    // TODO: also require (x * 3600.0).is_finite() so huge TTLs cannot overflow to inf;
+    // add tests for env_usize() and env_usize_mib().
     raw.trim()
         .parse::<f64>()
         .ok()

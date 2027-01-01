@@ -34,6 +34,7 @@ use serde_json::{json, Map, Value};
 /// Threshold for treating a string as grepable text vs. a short scalar —
 /// strings under this length are returned as-is (no point grepping 3 lines).
 /// Python reads this per-call; the port threads it via [`crate::ScratchConfig`].
+// TODO: reuse crate::config::DEFAULT_GREP_MIN_CHARS instead of duplicating.
 pub const DEFAULT_GREP_MIN_CHARS: usize = 200;
 
 const PROJECTION_NOTE: &str = "list fields were paged/filtered; text fields were grep-filtered \
@@ -79,9 +80,12 @@ pub fn apply_projection(
     context_lines: usize,
     grep_min_chars: usize,
 ) -> ProjectionMeta {
-    let pattern_lower = filter_pattern.map(|p| p.to_lowercase());
+    let pattern_lower = filter_pattern
+        .filter(|p| !p.is_empty())
+        .map(|p| p.to_lowercase());
     let mut meta = ProjectionMeta::default();
 
+    // TODO: early-return when projection is inactive and avoid cloning untouched values.
     // Pre-collect keys so we can mutate the map while iterating (python
     // iterates `result.items()` while building a separate `out` dict).
     let keys: Vec<String> = result.keys().cloned().collect();
@@ -224,10 +228,11 @@ pub fn grep_string(
     }
 
     // Build the set of indices to include (match ± context), preserving order.
+    // TODO: merge sorted (lo, hi) intervals instead of expanding into BTreeSet.
     let mut include: BTreeSet<usize> = BTreeSet::new();
     for &idx in &match_indices {
         let lo = idx.saturating_sub(context_lines);
-        let hi = (idx + context_lines).min(lines.len() - 1);
+        let hi = idx.saturating_add(context_lines).min(lines.len() - 1);
         include.extend(lo..=hi);
     }
 
@@ -422,5 +427,30 @@ mod tests {
         assert!(meta.is_empty());
         assert_eq!(out["rows"], json!(["csrf"]));
         assert_eq!(out["body"], json!("csrf".repeat(100)));
+    }
+
+    #[test]
+    fn grep_string_context_usize_max_does_not_panic() {
+        let text = (0..10)
+            .map(|i| format!("line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let out = grep_string(&text, Some("line-5"), None, usize::MAX);
+        assert_eq!(out, text);
+    }
+
+    #[test]
+    fn empty_filter_pattern_does_not_override_regex() {
+        let re = compile_regex("match").unwrap();
+        let (out, meta) = project(
+            json!({"rows": ["nope", "match-1", "skip"]}),
+            0,
+            0,
+            Some(""),
+            Some(&re),
+            0,
+        );
+        assert_eq!(out["rows"], json!(["match-1"]));
+        assert!(meta.is_empty());
     }
 }

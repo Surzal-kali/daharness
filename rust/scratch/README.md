@@ -63,6 +63,7 @@ examples/pycompat.rs  cross-language round-trip probe (see below)
 ```bash
 cd rust/scratch
 cargo test        # 20 unit tests: ownership, expiry, caps, projection, WAL...
+<!-- TODO: update test count (now 39+ unit tests) and verify root-guard warning docs. -->
 ```
 
 ## Cross-compat verification

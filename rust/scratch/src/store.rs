@@ -1,5 +1,6 @@
 //! `ScratchStore` — SQLite-metadata + gzip-file-payload scratch store, port of
 //! `utils/scratch_store.py`. See the crate docs for the contract.
+//! TODO: split store.rs (1800+ lines) into src/fs_guard.rs + src/store.rs + tests.
 //!
 //! Concurrency: one `Mutex<Connection>` (Python uses
 //! `check_same_thread=False` + GIL-serialized statements + busy_timeout). A
@@ -13,7 +14,7 @@
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -267,6 +268,7 @@ impl ScratchStore {
         }
 
         // gzip level 6, matching `gzip.compress(raw, compresslevel=6)`.
+        // TODO: avoid Vec::with_capacity(raw.len() / 2) pre-alloc on huge payloads.
         let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::new(6));
         enc.write_all(&raw)?;
         let compressed = enc.finish()?;
@@ -286,9 +288,9 @@ impl ScratchStore {
         let payload_write: std::io::Result<()> = (|| {
             let mut fh = OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .mode(0o600)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
                 .open(&tmp_path)?;
             fh.write_all(&compressed)?;
             fh.sync_all()?;
@@ -385,14 +387,20 @@ impl ScratchStore {
         let row = {
             let conn = lock(&self.conn);
             conn.query_row(
-                "SELECT tool_id, expires_at FROM scratch_entries \
+                "SELECT tool_id, expires_at, sha256 FROM scratch_entries \
                  WHERE id = ?1 AND agent_id = ?2",
                 params![scratch_id, agent_id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, f64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
             )
             .optional()?
         };
-        let Some((tool_id, expires_at)) = row else {
+        let Some((tool_id, expires_at, expected_sha256)) = row else {
             // Same envelope for unknown / expired / other-agent (no leak).
             return Ok(error_envelope(format!(
                 "scratch reference {} not found, expired, or not owned by this agent",
@@ -420,37 +428,50 @@ impl ScratchStore {
                 py_repr(scratch_ref)
             )));
         };
-        if !payload_path.is_file() {
-            let mut conn = lock(&self.conn);
-            delete_entry(&mut conn, &scratch_id, &self.data_dir)?;
-            return Ok(error_envelope(format!(
-                "scratch payload file missing for {}",
-                py_repr(scratch_ref)
-            )));
-        }
 
-        // Decompress + deserialize (MultiGzDecoder matches python gzip.open's
-        // multistream tolerance, e.g. trailing empty members).
-        let mut result: Value = match read_json_payload(&payload_path) {
+        // No-follow open + regular-file check + bounded streaming gzip decode
+        // + single-pass SHA-256 verification against the DB digest.
+        let mut result: Value = match read_json_payload(
+            &payload_path,
+            self.config.max_payload_bytes,
+            &expected_sha256,
+        ) {
             Ok(v) => v,
-            Err(e) => {
+            Err(PayloadReadError::Missing) => {
+                let mut conn = lock(&self.conn);
+                delete_entry(&mut conn, &scratch_id, &self.data_dir)?;
+                return Ok(error_envelope(format!(
+                    "scratch payload file missing for {}",
+                    py_repr(scratch_ref)
+                )));
+            }
+            Err(PayloadReadError::Corrupted(e)) => {
+                // TODO: reconcile error detail exposure with Python commit e67f00c (omit ': {e}').
                 return Ok(error_envelope(format!(
                     "scratch payload corrupted for {}: {e}",
                     py_repr(scratch_ref)
-                )))
+                )));
             }
         };
 
+        // Normalize empty-string options to None (matches Python `if fields:` /
+        // `if filter_pattern:` / `if regex_pattern:`).
+        let fields_opt = opts.fields.as_deref().filter(|s| !s.is_empty());
+        let filter_opt = opts.filter_pattern.as_deref().filter(|s| !s.is_empty());
+        let regex_opt = opts.regex_pattern.as_deref().filter(|s| !s.is_empty());
+
         // Apply field selection first (reduces work for filter/regex).
         let mut fields_note: Option<Value> = None;
-        if let Some(fields) = &opts.fields {
+        if let Some(fields) = fields_opt {
             let wanted: std::collections::HashSet<&str> = fields
                 .split(',')
                 .map(str::trim)
                 .filter(|f| !f.is_empty())
                 .collect();
             if let Some(map) = result.as_object_mut() {
-                // Unknown field names are silently dropped.
+                // Unknown field names are silently dropped from the result,
+                // while note["fields"] preserves sorted(wanted) verbatim
+                // (parity with utils/scratch_store.py and test_scratch_retrieve_fields.py).
                 let all_fields: Vec<String> = map.keys().cloned().collect();
                 let kept = all_fields
                     .iter()
@@ -463,11 +484,7 @@ impl ScratchStore {
                     .cloned()
                     .collect();
                 if !dropped.is_empty() {
-                    let mut notes: Vec<String> = wanted
-                        .iter()
-                        .filter(|w| all_fields.iter().any(|k| k == *w))
-                        .map(|w| w.to_string())
-                        .collect();
+                    let mut notes: Vec<String> = wanted.iter().map(|w| w.to_string()).collect();
                     notes.sort();
                     fields_note = Some(json!({
                         "fields": notes,
@@ -489,12 +506,11 @@ impl ScratchStore {
         }
 
         // Apply paging / filtering / regex if requested.
-        let projection_requested = opts.offset != 0
-            || opts.limit != 0
-            || opts.filter_pattern.is_some()
-            || opts.regex_pattern.is_some();
+        let projection_requested =
+            opts.offset != 0 || opts.limit != 0 || filter_opt.is_some() || regex_opt.is_some();
         if projection_requested {
-            if let Some(pattern) = &opts.regex_pattern {
+            if let Some(pattern) = regex_opt {
+                // TODO: reconcile regex_pattern parity with Python commit 63c022b (re.escape).
                 match compile_regex(pattern) {
                     // python quirk preserved: an invalid regex surfaces as
                     // the error dict INSIDE the ok envelope's "result" field.
@@ -505,7 +521,7 @@ impl ScratchStore {
                                 map,
                                 opts.offset,
                                 opts.limit,
-                                opts.filter_pattern.as_deref(),
+                                filter_opt,
                                 Some(&re),
                                 opts.context_lines,
                                 self.config.grep_min_chars,
@@ -518,7 +534,7 @@ impl ScratchStore {
                     map,
                     opts.offset,
                     opts.limit,
-                    opts.filter_pattern.as_deref(),
+                    filter_opt,
                     None,
                     opts.context_lines,
                     self.config.grep_min_chars,
@@ -551,8 +567,9 @@ impl ScratchStore {
              FROM scratch_entries WHERE agent_id = ?1 \
              ORDER BY created_at DESC LIMIT ?2",
         )?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let rows = stmt
-            .query_map(params![agent_id, limit as i64], |r| {
+            .query_map(params![agent_id, limit_i64], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -562,6 +579,8 @@ impl ScratchStore {
                 ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        // TODO: drop conn mutex before harden_db_sidecars (also in cleanup_expired)
+        // and call cleanup_expired_locked directly inside store_inner.
         harden_db_sidecars(&self.db_path);
         Ok(rows
             .into_iter()
@@ -683,13 +702,19 @@ fn prepare_db_file(db_path: &Path) -> Result<()> {
 /// case, since a planted link is a workspace problem an operator must
 /// fix); non-regular files (e.g. a planted FIFO, opened non-blocking by
 /// `open_nofollow`) are skipped as not ours.
-fn harden_db_sidecars(db_path: &Path) {
-    let name = db_path
+fn sidecar_paths(db_path: &Path) -> [PathBuf; 2] {
+    let mut base = db_path
         .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    for suffix in ["-wal", "-shm"] {
-        let side = db_path.with_file_name(format!("{name}{suffix}"));
+        .unwrap_or_else(|| std::ffi::OsStr::new(""))
+        .to_os_string();
+    let mut wal = base.clone();
+    wal.push("-wal");
+    base.push("-shm");
+    [db_path.with_file_name(wal), db_path.with_file_name(base)]
+}
+
+fn harden_db_sidecars(db_path: &Path) {
+    for side in sidecar_paths(db_path) {
         let file = match open_nofollow(&side, false) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -722,12 +747,7 @@ fn harden_db_sidecars(db_path: &Path) {
 /// writes at the link's target; refused like the db itself. Missing
 /// sidecars are normal (fresh db, or a clean close removed them).
 fn refuse_symlinked_sidecars(db_path: &Path) -> Result<()> {
-    let name = db_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    for suffix in ["-wal", "-shm"] {
-        let side = db_path.with_file_name(format!("{name}{suffix}"));
+    for side in sidecar_paths(db_path) {
         if fs::symlink_metadata(&side)
             .map(|md| md.file_type().is_symlink())
             .unwrap_or(false)
@@ -742,19 +762,76 @@ fn refuse_symlinked_sidecars(db_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// fs::read → MultiGzDecoder → UTF-8 → JSON, errors flattened into one
-/// Display string for the "corrupted" envelope (python catches OSError /
-/// JSONDecodeError / BadGzipFile into the same envelope).
-fn read_json_payload(path: &Path) -> std::result::Result<Value, String> {
-    let compressed = fs::read(path).map_err(|e| e.to_string())?;
+enum PayloadReadError {
+    Missing,
+    Corrupted(String),
+}
+
+struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+/// No-follow open → regular-file check → single-pass SHA-256 + bounded
+/// MultiGzDecoder → UTF-8 → JSON.
+fn read_json_payload(
+    path: &Path,
+    max_payload_bytes: usize,
+    expected_sha256: &str,
+) -> std::result::Result<Value, PayloadReadError> {
+    let file = match open_nofollow(path, false) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(PayloadReadError::Missing)
+        }
+        Err(e) => return Err(PayloadReadError::Corrupted(e.to_string())),
+    };
+    let is_regular = file
+        .metadata()
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false);
+    if !is_regular {
+        return Err(PayloadReadError::Corrupted(
+            "payload path is not a regular file".to_string(),
+        ));
+    }
+    let mut hashing = HashingReader {
+        inner: std::io::BufReader::new(file),
+        hasher: Sha256::new(),
+    };
     let mut raw: Vec<u8> = Vec::new();
-    std::io::Read::read_to_end(
-        &mut MultiGzDecoder::new(std::io::Cursor::new(compressed)),
-        &mut raw,
-    )
-    .map_err(|e| e.to_string())?;
-    let s = String::from_utf8(raw).map_err(|e| e.to_string())?;
-    serde_json::from_str(&s).map_err(|e| e.to_string())
+    let cap = max_payload_bytes.saturating_add(1) as u64;
+    {
+        let decoder = MultiGzDecoder::new(&mut hashing);
+        std::io::Read::read_to_end(&mut decoder.take(cap), &mut raw)
+            .map_err(|e| PayloadReadError::Corrupted(e.to_string()))?;
+    }
+    if raw.len() > max_payload_bytes {
+        return Err(PayloadReadError::Corrupted(
+            "decompressed payload exceeds max_payload_bytes".to_string(),
+        ));
+    }
+    // Hash any unread trailing compressed bytes so full-file SHA-256 matches store().
+    std::io::copy(&mut hashing, &mut std::io::sink())
+        .map_err(|e| PayloadReadError::Corrupted(e.to_string()))?;
+    let actual_sha = hex(&hashing.hasher.finalize());
+    if !expected_sha256.is_empty() && actual_sha != expected_sha256 {
+        return Err(PayloadReadError::Corrupted(
+            "payload sha256 mismatch".to_string(),
+        ));
+    }
+    let s = String::from_utf8(raw).map_err(|e| PayloadReadError::Corrupted(e.to_string()))?;
+    serde_json::from_str(&s).map_err(|e| PayloadReadError::Corrupted(e.to_string()))
 }
 
 fn lock(m: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
@@ -821,6 +898,7 @@ fn error_envelope(msg: String) -> Value {
 
 /// Python `repr()` for error strings: single-quoted normally, double-quoted
 /// when the value contains a quote and no double quote.
+// BUG: does not escape control chars (e.g. \n, \r, ANSI), backslashes, or mixed quotes.
 fn py_repr(s: &str) -> String {
     if s.contains('\'') && !s.contains('"') {
         format!("\"{s}\"")
@@ -829,20 +907,34 @@ fn py_repr(s: &str) -> String {
     }
 }
 
-fn delete_entry(conn: &mut Connection, id: &str, data_dir: &Path) -> Result<()> {
+fn delete_entries(conn: &mut Connection, ids: &[String], data_dir: &Path) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
     // Payload unlink is best-effort (python: `except OSError: pass`) — the
     // metadata row going away is what makes the entry dead; a leaked file is
     // orphaned bytes and never blocks dispatch. The path is derived from the
-    // id, never taken from the row.
-    if let Some(payload_path) = payload_file(data_dir, id) {
-        if payload_path.is_file() {
-            let _ = fs::remove_file(payload_path);
+    // id, never taken from the row. Use symlink_metadata so we never follow links.
+    for id in ids {
+        if let Some(payload_path) = payload_file(data_dir, id) {
+            if fs::symlink_metadata(&payload_path)
+                .map(|m| m.file_type().is_file() || m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                let _ = fs::remove_file(payload_path);
+            }
         }
     }
     let tx = conn.transaction()?;
-    tx.execute("DELETE FROM scratch_entries WHERE id = ?1", params![id])?;
+    for id in ids {
+        tx.execute("DELETE FROM scratch_entries WHERE id = ?1", params![id])?;
+    }
     tx.commit()?;
     Ok(())
+}
+
+fn delete_entry(conn: &mut Connection, id: &str, data_dir: &Path) -> Result<()> {
+    delete_entries(conn, &[id.to_string()], data_dir)
 }
 
 fn cleanup_expired_locked(conn: &mut Connection, now: f64, data_dir: &Path) -> Result<usize> {
@@ -853,26 +945,25 @@ fn cleanup_expired_locked(conn: &mut Connection, now: f64, data_dir: &Path) -> R
             .collect::<std::result::Result<Vec<_>, _>>()?;
         rows
     };
-    for id in &ids {
-        delete_entry(conn, id, data_dir)?;
-    }
+    delete_entries(conn, &ids, data_dir)?;
     Ok(ids.len())
 }
 
 /// Evict oldest entries for an agent until within the per-agent cap —
-/// mirrors `_enforce_agent_cap` (check at loop top, subtract, delete).
+/// mirrors `_enforce_agent_cap` (check at loop top, subtract, delete in one tx).
 fn enforce_agent_cap(
     conn: &mut Connection,
     agent_id: &str,
     max_agent_bytes: usize,
     data_dir: &Path,
 ) -> Result<()> {
+    let cap = i64::try_from(max_agent_bytes).unwrap_or(i64::MAX);
     let total: i64 = conn.query_row(
         "SELECT COALESCE(SUM(byte_count),0) FROM scratch_entries WHERE agent_id = ?1",
         params![agent_id],
         |r| r.get(0),
     )?;
-    if total <= max_agent_bytes as i64 {
+    if total <= cap {
         return Ok(());
     }
     let rows: Vec<(String, i64)> = {
@@ -888,13 +979,15 @@ fn enforce_agent_cap(
         rows
     };
     let mut total = total;
+    let mut to_delete: Vec<String> = Vec::new();
     for (id, byte_count) in rows {
-        if total <= max_agent_bytes as i64 {
+        if total <= cap {
             break;
         }
-        total -= byte_count;
-        delete_entry(conn, &id, data_dir)?;
+        total = total.saturating_sub(byte_count);
+        to_delete.push(id);
     }
+    delete_entries(conn, &to_delete, data_dir)?;
     Ok(())
 }
 
@@ -909,6 +1002,8 @@ fn set_wal(conn: &Connection) -> Result<()> {
     }
     for attempt in 0..3u8 {
         match conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)) {
+            // BUG: Ok(_) ignores non-"wal" readback (e.g. "delete"/"memory") and
+            // Err(_) retries non-BUSY errors like CORRUPT/NOTADB.
             Ok(_) => return Ok(()),
             Err(_) => {
                 if readback_is_wal(conn) {
@@ -959,8 +1054,9 @@ fn repair_ownership_if_needed(db_path: &Path, data_dir: &Path) {
     // Target owner = the UID of the workspace root dir (python stat's
     // resolve_workspace_root(); the db lives at <root>/scratch.db, so the db's
     // parent is the same directory).
-    let Some(workspace_root) = db_path.parent() else {
-        return;
+    let workspace_root = match db_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
     };
     let Some((target_uid, target_gid)) = uid_of(workspace_root) else {
         return; // can't stat workspace — nothing to do
@@ -971,23 +1067,27 @@ fn repair_ownership_if_needed(db_path: &Path, data_dir: &Path) {
     }
 
     let is_root = geteuid().is_root();
-    let stem = db_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("scratch");
+    let [wal_path, shm_path] = sidecar_paths(db_path);
     let files: Vec<PathBuf> = vec![
         db_path.to_path_buf(),
-        db_path.with_file_name(format!("{stem}.db-wal")),
-        db_path.with_file_name(format!("{stem}.db-shm")),
+        wal_path,
+        shm_path,
         data_dir.to_path_buf(),
     ];
 
-    let needs_repair = files.iter().any(|f| luid_of(f) == Some(0));
+    let needs_repair =
+        files.iter().any(|f| luid_of(f) == Some(0)) || has_root_owned_child(data_dir);
     if !needs_repair {
         return;
     }
 
     if !is_root {
+        eprintln!(
+            "[scratch] WARNING: root-owned scratch files detected under {} \
+             (workspace owner uid={target_uid}); non-root process cannot repair \
+             ownership — re-run as root or chown manually",
+            workspace_root.display()
+        );
         return;
     }
 
@@ -1009,6 +1109,31 @@ const CHOWN_MAX_DEPTH: usize = 32;
 fn nofollow_dir_flags() -> nix::fcntl::OFlag {
     use nix::fcntl::OFlag;
     OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC
+}
+
+/// Check direct children of `data_dir` (no-follow) for root-owned payload files
+/// left behind by a prior root run inside an already non-root `scratch-data/`.
+fn has_root_owned_child(root: &Path) -> bool {
+    use nix::dir::Dir;
+    use nix::fcntl::AtFlags;
+    use nix::sys::stat::Mode;
+    use std::os::fd::AsRawFd;
+
+    let Ok(mut dir) = Dir::open(root, nofollow_dir_flags(), Mode::empty()) else {
+        return false;
+    };
+    let fd = dir.as_raw_fd();
+    let names: Vec<std::ffi::CString> = dir
+        .iter()
+        .flatten()
+        .map(|e| e.file_name().to_owned())
+        .filter(|n| n.as_bytes() != b"." && n.as_bytes() != b"..")
+        .collect();
+    names.into_iter().any(|name| {
+        nix::sys::stat::fstatat(Some(fd), name.as_c_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
+            .map(|st| st.st_uid == 0)
+            .unwrap_or(false)
+    })
 }
 
 /// Descriptor-relative, symlink-proof recursive chown of `root`.
@@ -1797,5 +1922,141 @@ mod tests {
         let mode = fs::metadata(&victim).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644, "the link target must keep its permissions");
         assert_eq!(fs::read(&victim).unwrap(), b"victim\n");
+    }
+
+    #[test]
+    fn sidecar_paths_handles_non_db_extension() {
+        let sides = sidecar_paths(Path::new("/tmp/custom.sqlite"));
+        assert_eq!(sides[0], PathBuf::from("/tmp/custom.sqlite-wal"));
+        assert_eq!(sides[1], PathBuf::from("/tmp/custom.sqlite-shm"));
+    }
+
+    #[test]
+    fn retrieve_preserves_unknown_field_in_note() {
+        let (_d, s) = test_store(cfg(24.0, 4096, 8192));
+        let receipt = s
+            .store(&json!({"a": 1, "b": 2}), "agent-1", "t", None)
+            .unwrap();
+        let env = s
+            .retrieve(
+                &receipt.scratch_ref,
+                "agent-1",
+                RetrieveOpts {
+                    fields: Some("zzz".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            env["result"]["_scratch_fields_selected"]["fields"],
+            json!(["zzz"])
+        );
+    }
+
+    #[test]
+    fn empty_string_options_behave_as_unset() {
+        let (_d, s) = test_store(cfg(24.0, 4096, 8192));
+        let receipt = s
+            .store(
+                &json!({"a": "hello".repeat(60), "b": 2}),
+                "agent-1",
+                "t",
+                None,
+            )
+            .unwrap();
+        let env = s
+            .retrieve(
+                &receipt.scratch_ref,
+                "agent-1",
+                RetrieveOpts {
+                    fields: Some("".into()),
+                    filter_pattern: Some("".into()),
+                    regex_pattern: Some("".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(env["result"]["b"], json!(2));
+        assert!(env["result"].get("_scratch_fields_selected").is_none());
+        assert!(env["result"].get("_scratch_projection").is_none());
+    }
+
+    #[test]
+    fn retrieve_detects_sha256_mismatch() {
+        let (d, s) = test_store(cfg(24.0, 4096, 8192));
+        let receipt = s.store(&json!({"k": "v"}), "agent-1", "t", None).unwrap();
+        let id = receipt.scratch_ref.trim_start_matches("scratch:");
+        let p = d.path().join("scratch-data").join(format!("{id}.json.gz"));
+        let mut enc = GzEncoder::new(Vec::new(), Compression::new(6));
+        enc.write_all(b"{\"k\":\"tampered\"}").unwrap();
+        fs::write(&p, enc.finish().unwrap()).unwrap();
+
+        let env = s
+            .retrieve(&receipt.scratch_ref, "agent-1", RetrieveOpts::default())
+            .unwrap();
+        assert_eq!(env["status"], json!("error"));
+        assert!(env["error"].as_str().unwrap().contains("sha256"), "{env}");
+    }
+
+    #[test]
+    fn retrieve_rejects_gzip_bomb_over_max_payload_bytes() {
+        let (d, s) = test_store(cfg(24.0, 64, 4096));
+        let receipt = s.store(&json!({"k": "v"}), "agent-1", "t", None).unwrap();
+        let id = receipt.scratch_ref.trim_start_matches("scratch:");
+        let p = d.path().join("scratch-data").join(format!("{id}.json.gz"));
+        let big = format!("{{\"x\":\"{}\"}}", "a".repeat(200));
+        let mut enc = GzEncoder::new(Vec::new(), Compression::new(6));
+        enc.write_all(big.as_bytes()).unwrap();
+        let gz = enc.finish().unwrap();
+        fs::write(&p, &gz).unwrap();
+        let new_sha = hex(&Sha256::digest(&gz));
+        lock(&s.conn)
+            .execute(
+                "UPDATE scratch_entries SET sha256 = ?1 WHERE id = ?2",
+                params![new_sha, id],
+            )
+            .unwrap();
+
+        let env = s
+            .retrieve(&receipt.scratch_ref, "agent-1", RetrieveOpts::default())
+            .unwrap();
+        assert_eq!(env["status"], json!("error"));
+        assert!(
+            env["error"].as_str().unwrap().contains("max_payload_bytes"),
+            "{env}"
+        );
+    }
+
+    #[test]
+    fn retrieve_rejects_symlink_payload() {
+        use std::os::unix::fs::symlink;
+        let (d, s) = test_store(cfg(24.0, 4096, 8192));
+        let receipt = s.store(&json!({"k": "v"}), "agent-1", "t", None).unwrap();
+        let id = receipt.scratch_ref.trim_start_matches("scratch:");
+        let p = d.path().join("scratch-data").join(format!("{id}.json.gz"));
+        let secret = d.path().join("secret.gz");
+        fs::rename(&p, &secret).unwrap();
+        symlink(&secret, &p).unwrap();
+
+        let env = s
+            .retrieve(&receipt.scratch_ref, "agent-1", RetrieveOpts::default())
+            .unwrap();
+        assert_eq!(env["status"], json!("error"));
+        assert!(
+            env["error"].as_str().unwrap().contains("corrupted"),
+            "{env}"
+        );
+    }
+
+    #[test]
+    fn list_and_cap_handle_usize_max_without_wrapping() {
+        let (_d, s) = test_store(cfg(24.0, 4096, usize::MAX));
+        let r = s.store(&json!({"k": "v"}), "agent-1", "t", None).unwrap();
+        let listed = s.list_entries("agent-1", usize::MAX).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["scratch_ref"], json!(r.scratch_ref));
+        let r2 = s.store(&json!({"k": "v2"}), "agent-1", "t", None).unwrap();
+        assert!(r2.scratch_ref != r.scratch_ref);
+        assert_eq!(s.list_entries("agent-1", 10).unwrap().len(), 2);
     }
 }
