@@ -96,6 +96,8 @@ pub fn safe_name(filename: &str) -> Result<String, String> {
 }
 
 fn resolve_path(filename: &str, cfg: &PcapConfig) -> PathBuf {
+    // TODO: confirm whether arbitrary paths containing '/' or '\\' are
+    // intentional for callers; otherwise confine to cfg.dir and reject symlinks.
     if filename.contains('/') || filename.contains('\\') {
         PathBuf::from(filename)
     } else {
@@ -105,6 +107,7 @@ fn resolve_path(filename: &str, cfg: &PcapConfig) -> PathBuf {
 
 // ---------- save_pcap ----------
 
+// TODO: dead pass-through wrapper around dissect::hex_bytes — remove once confirmed.
 fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, String> {
     crate::dissect::hex_bytes(hex)
 }
@@ -112,6 +115,13 @@ fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, String> {
 pub fn save_pcap(hexes: &[String], filename: &str, cfg: &PcapConfig) -> String {
     if hexes.is_empty() {
         return "save_pcap: no packets to save (hexes list is empty).".to_string();
+    }
+    if hexes.len() > cfg.max_packets_per_file {
+        return format!(
+            "save_pcap error: {} packets exceeds PCAP_MAX_PACKETS_PER_FILE ({}).",
+            hexes.len(),
+            cfg.max_packets_per_file
+        );
     }
     let error = |e: String| format!("save_pcap error: {e}");
     let out = (|| -> Result<String, String> {
@@ -132,6 +142,7 @@ pub fn save_pcap(hexes: &[String], filename: &str, cfg: &PcapConfig) -> String {
             packets.push(bytes);
         }
 
+        // TODO: hash SHA-256 incrementally while writing and write via temp file + atomic rename.
         let (ts, us) = now_epoch_us();
         let mut w = PcapWriter::create(&out_path).map_err(|e| e.to_string())?;
         for p in &packets {
@@ -189,6 +200,7 @@ fn load_pcap_plain(
     }
 
     if total == 0 {
+        // TODO: surface reader.is_truncated() when a capture is truncated.
         // python parity: `if total == 0: return f"No packets in {fpath}."` —
         // a header-only capture (tcpdump that caught nothing) is routine.
         return Ok(format!("No packets in {}.", abs_display(fpath).display()));
@@ -226,14 +238,43 @@ fn load_pcap_filtered(
     opts: &SearchOpts,
     outcome: &SearchOutcome,
 ) -> Result<String, String> {
-    if outcome.entries.is_empty() {
+    if outcome.meta.matches == 0 {
         return Ok(no_match_note(opts));
     }
     let name = fpath
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let displayed = outcome.entries.len();
+    let next_off = outcome.meta.next_offset;
+    let pattern = opts
+        .filter
+        .clone()
+        .or_else(|| opts.regex.clone())
+        // TODO: escape embedded quotes/newlines in interpolated filter/regex.
+        .map(|p| format!("'{p}'"))
+        .unwrap_or_default();
+    let filter_arg = if opts.filter.is_some() {
+        format!("filter={pattern}, ")
+    } else if opts.regex.is_some() {
+        format!("regex={pattern}, ")
+    } else {
+        String::new()
+    };
+    if outcome.entries.is_empty() {
+        if outcome.meta.paged && next_off < outcome.meta.expanded {
+            return Ok(format!(
+                "Loaded {} matched packet(s) from {name} (gap skipped) — {} more: load_pcap('{}', {filter_arg}offset={next_off}, limit={}) for the next page.",
+                outcome.meta.matches,
+                outcome.meta.expanded - next_off,
+                name,
+                opts.limit
+            ));
+        }
+        return Ok(format!(
+            "End of matches ({} matched of {} packets total; offset {} past end).",
+            outcome.meta.matches, outcome.meta.total, opts.offset
+        ));
+    }
     let mut lines = vec![
         format!(
             "Loaded {} matched packet(s) from {name} (filtered from {}):",
@@ -255,22 +296,7 @@ fn load_pcap_filtered(
             crate::projection::OutcomeEntry::Gap => lines.push("  ...".to_string()),
         }
     }
-    let consumed = opts.offset + displayed;
-    if outcome.meta.paged && consumed < outcome.meta.expanded {
-        let next_off = consumed;
-        let pattern = opts
-            .filter
-            .clone()
-            .or_else(|| opts.regex.clone())
-            .map(|p| format!("'{p}'"))
-            .unwrap_or_default();
-        let filter_arg = if opts.filter.is_some() {
-            format!("filter={pattern}, ")
-        } else if opts.regex.is_some() {
-            format!("regex={pattern}, ")
-        } else {
-            String::new()
-        };
+    if outcome.meta.paged && next_off < outcome.meta.expanded {
         lines.push(format!(
             "\n  ... {} more — load_pcap('{}', {filter_arg}offset={next_off}, limit={}) for the next page.",
             outcome.meta.expanded - next_off,
@@ -294,6 +320,23 @@ fn load_pcap_filtered(
 /// Python parity: `limit=50` default and `lim = max(1, int(limit))` — a text
 /// lane with unlimited output hexes every frame straight into model context,
 /// so 0 remaps to the 50-frame default and any explicit limit has a 1 floor.
+fn check_max_file_size(fpath: &Path, cfg: &PcapConfig) -> Result<u64, String> {
+    let file_size = fpath.metadata().map_err(|e| e.to_string())?.len();
+    let max_bytes = (cfg.max_file_mb as u64).saturating_mul(1024 * 1024);
+    if file_size > max_bytes {
+        return Err(format!(
+            "{} is {:.1} MiB (cap is {} MiB). Use tcpdump/tshark directly or raise PCAP_MAX_FILE_MB.",
+            fpath
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            file_size as f64 / 1024.0 / 1024.0,
+            cfg.max_file_mb
+        ));
+    }
+    Ok(file_size)
+}
+
 pub fn load_pcap(
     filename: &str,
     offset: usize,
@@ -310,18 +353,10 @@ pub fn load_pcap(
             abs_display(&fpath).display()
         );
     }
-    let file_size = match fpath.metadata() {
-        Ok(m) => m.len(),
-        Err(e) => return format!("load_pcap error: {e}"),
+    let file_size = match check_max_file_size(&fpath, cfg) {
+        Ok(n) => n,
+        Err(e) => return format!("load_pcap: {e}"),
     };
-    if file_size > (cfg.max_file_mb as u64) * 1024 * 1024 {
-        return format!(
-            "load_pcap: {} is {:.1} MiB (cap is {} MiB). Use tcpdump/tshark directly or raise PCAP_MAX_FILE_MB.",
-            fpath.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-            file_size as f64 / 1024.0 / 1024.0,
-            cfg.max_file_mb
-        );
-    }
 
     let limit = if limit == 0 { 50 } else { limit };
     let opts = SearchOpts {
@@ -347,14 +382,15 @@ pub fn load_pcap(
     }
 }
 
-/// Structured search lane: same resolution as load_pcap, returns the
-/// SearchOutcome (JSON-friendly) instead of text.
+/// Structured search lane: same resolution and size guard as load_pcap,
+/// returns the SearchOutcome (JSON-friendly) instead of text.
 pub fn pcap_search(
     filename: &str,
     opts: &SearchOpts,
     cfg: &PcapConfig,
 ) -> Result<SearchOutcome, String> {
     let fpath = resolve_path(filename, cfg);
+    let _ = check_max_file_size(&fpath, cfg)?;
     search_frames(&fpath, opts)
 }
 
@@ -460,6 +496,8 @@ pub fn sniff_to_pcap(
     if let Err(e) = std::fs::create_dir_all(&cfg.dir) {
         return format!("sniff_to_pcap error: {e}");
     }
+    // TODO: validate safe_name(filename) BEFORE capturing, hash SHA-256 while
+    // writing, and write via temp file + atomic rename.
     let name = if filename.trim().is_empty() {
         stamp_compact()
     } else {
@@ -609,6 +647,7 @@ mod tests {
             lines[0],
             "Loaded 2 packet(s) from t.pcap (showing 0–0 of 2):"
         );
+        // TODO: remove dead no-op assertion.
         assert_eq!(lines[1].trim_start(), lines[1].trim_start(), "noop");
         assert!(lines[1].starts_with("  size: "));
         assert_eq!(
@@ -813,5 +852,25 @@ mod tests {
             fname.chars().skip(13).take(6).all(|ch| ch.is_ascii_digit()),
             "{fname}"
         );
+    }
+
+    #[test]
+    fn save_pcap_enforces_max_packets_per_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cfg(dir.path());
+        c.max_packets_per_file = 1;
+        let out = save_pcap(&[frame(b"a"), frame(b"b")], "cap.pcap", &c);
+        assert!(out.contains("PCAP_MAX_PACKETS_PER_FILE"), "{out}");
+    }
+
+    #[test]
+    fn pcap_search_enforces_max_file_mb() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cfg(dir.path());
+        let saved = save_pcap(&[frame(b"hello")], "s.pcap", &c);
+        assert!(saved.starts_with("Saved 1"), "{saved}");
+        c.max_file_mb = 0;
+        let err = pcap_search("s.pcap", &SearchOpts::default(), &c).unwrap_err();
+        assert!(err.contains("PCAP_MAX_FILE_MB"), "{err}");
     }
 }

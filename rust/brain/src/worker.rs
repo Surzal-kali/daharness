@@ -29,23 +29,37 @@ const DEFAULT_EXEC_CEILING: f64 = 3600.0;
 /// so the tracker always fires first. BRAIN_WORKER_TIMEOUT (seconds) overrides — 0
 /// disables the backstop entirely (a wedged worker then pins its connection, an
 /// operator's explicit choice).
-fn backstop_timeout() -> Option<Duration> {
-    if let Some(raw) = std::env::var_os("BRAIN_WORKER_TIMEOUT") {
-        if let Ok(secs) = raw.to_string_lossy().trim().parse::<f64>() {
-            return if secs > 0.0 {
-                Some(Duration::from_secs_f64(secs))
-            } else {
-                None
-            };
+fn backstop_timeout_from(worker_override: Option<&str>, exec_ceiling: Option<&str>) -> Option<Duration> {
+    if let Some(raw) = worker_override {
+        if let Ok(secs) = raw.trim().parse::<f64>() {
+            if secs.is_finite() {
+                if secs <= 0.0 {
+                    return None;
+                }
+                if let Ok(dur) = Duration::try_from_secs_f64(secs) {
+                    return Some(dur);
+                }
+            }
         }
-        // Invalid override falls through to the ceiling-derived default.
+        // Invalid, non-finite, or overflowing override falls through to the
+        // ceiling-derived default.
     }
-    let ceiling = std::env::var_os("BRAIN_EXEC_CEILING")
-        .map(|raw| raw.to_string_lossy().trim().parse::<f64>().unwrap_or(0.0))
-        .unwrap_or(0.0);
-    Some(Duration::from_secs_f64(
-        if ceiling > 0.0 { ceiling } else { DEFAULT_EXEC_CEILING } + 30.0,
-    ))
+    let ceiling = exec_ceiling
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .filter(|secs| secs.is_finite() && *secs > 0.0)
+        .unwrap_or(DEFAULT_EXEC_CEILING);
+    Duration::try_from_secs_f64(ceiling + 30.0)
+        .ok()
+        .or_else(|| Some(Duration::from_secs_f64(DEFAULT_EXEC_CEILING + 30.0)))
+}
+
+fn backstop_timeout() -> Option<Duration> {
+    let worker_raw = std::env::var_os("BRAIN_WORKER_TIMEOUT");
+    let ceiling_raw = std::env::var_os("BRAIN_EXEC_CEILING");
+    backstop_timeout_from(
+        worker_raw.as_deref().and_then(|s| s.to_str()),
+        ceiling_raw.as_deref().and_then(|s| s.to_str()),
+    )
 }
 
 /// Forward one already-validated message to the Python worker and return its
@@ -82,5 +96,27 @@ pub async fn forward(worker_path: &Path, message: &str) -> std::io::Result<Strin
             )),
         },
         None => exchange.await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backstop_timeout_handles_non_finite_and_overflow() {
+        let default = Some(Duration::from_secs_f64(DEFAULT_EXEC_CEILING + 30.0));
+        assert_eq!(backstop_timeout_from(None, None), default);
+        assert_eq!(backstop_timeout_from(Some("0"), None), None);
+        assert_eq!(backstop_timeout_from(Some("-5"), None), None);
+        assert_eq!(backstop_timeout_from(Some("15"), None), Some(Duration::from_secs(15)));
+        assert_eq!(backstop_timeout_from(Some("inf"), None), default);
+        assert_eq!(backstop_timeout_from(Some("-inf"), None), default);
+        assert_eq!(backstop_timeout_from(Some("NaN"), None), default);
+        assert_eq!(backstop_timeout_from(Some("1e308"), None), default);
+        assert_eq!(backstop_timeout_from(None, Some("inf")), default);
+        assert_eq!(backstop_timeout_from(None, Some("1e308")), default);
+        assert_eq!(backstop_timeout_from(None, Some("NaN")), default);
+        assert_eq!(backstop_timeout_from(None, Some("60")), Some(Duration::from_secs(90)));
     }
 }

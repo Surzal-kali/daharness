@@ -75,6 +75,7 @@ fn write(rest: &[String]) {
             die(&e.to_string());
         }
     }
+    // TODO: replace unwrap() with die() so I/O errors exit cleanly.
     w.flush().unwrap();
     println!("wrote {} frame(s) to {}", w.count(), path);
 }
@@ -91,17 +92,18 @@ fn count(rest: &[String]) {
 }
 
 fn read(rest: &[String], structured: bool) {
-    let Some(path) = rest.iter().find(|a| !a.starts_with("--")).cloned() else {
+    let mut opts = SearchOpts::default();
+    let mut offset = 0usize;
+    let mut limit = if structured { 0usize } else { 50usize };
+    let mut json = false;
+    let Some(path) = parse_flags(rest, &mut opts, &mut offset, &mut limit, &mut json) else {
         usage();
         return;
     };
-    let mut opts = SearchOpts::default();
-    let mut offset = 0usize;
-    let mut limit = 50usize;
-    let mut json = false;
-    parse_flags(rest, &mut opts, &mut offset, &mut limit, &mut json);
 
     if structured {
+        opts.offset = offset;
+        opts.limit = limit;
         match pcap::pcap_search(&path, &opts, &PcapConfig::with_dir(".")) {
             Ok(out) => {
                 if json {
@@ -161,7 +163,10 @@ fn parse_flags(
     offset: &mut usize,
     limit: &mut usize,
     json: &mut bool,
-) {
+) -> Option<String> {
+    // TODO: reject invalid integer flags / missing values / unknown flags instead
+    // of silently falling back to defaults.
+    let mut path: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let take = |i: &mut usize, args: &[String]| -> Option<String> {
@@ -192,14 +197,18 @@ fn parse_flags(
             }
             "--limit" => {
                 if let Some(v) = take(&mut i, args) {
-                    *limit = v.parse().unwrap_or(50);
+                    *limit = v.parse().unwrap_or(if *limit == 0 { 0 } else { 50 });
                 }
             }
             "--json" => *json = true,
+            arg if !arg.starts_with("--") && path.is_none() => {
+                path = Some(arg.to_string());
+            }
             _ => {}
         }
         i += 1;
     }
+    path
 }
 
 fn json_outcome(out: &pcap::SearchOutcome) -> serde_json::Value {
@@ -260,6 +269,7 @@ fn bpf(_rest: &[String]) {
 /// open the always-present loopback device purely for the compile step.
 #[cfg(feature = "capture")]
 fn bpf_compile(f: &str) -> Result<(), String> {
+    // TODO: consider Capture::dead(...) to validate BPF without CAP_NET_RAW.
     let mut cap = libpcap::Capture::from_device("lo")
         .map_err(|e| e.to_string())?
         .open()

@@ -10,10 +10,12 @@ default = ["capture"]
 # libpcap-dev + pkg-config exist. Boxes without them (some deb lanes) build
 # with `--no-default-features`: the codec/dissection/search core is
 # dependency-free and links nothing.
+# TODO: clarify this is libpcap-free (sha2, regex, serde_json remain).
 capture = ["dep:libpcap"]
 
 [dependencies]
 sha2 = "0.10"
+# TODO: move serde_json to [dev-dependencies] (only examples/pcapinfo.rs uses it).
 serde_json = "1"
 regex = "1"
 libpcap = { package = "pcap", version = "2", optional = true }

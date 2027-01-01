@@ -1,4 +1,6 @@
-# pcap — dadeb's pcap forensic lane, Rust port (the rustening)
+# pcap
+
+<!-- TODO: reconcile doc drift: --no-default-features is libpcap-free (not dependency-free), filter excludes hex, regex is always case-insensitive and filter overrides globally, SearchOutcome fields differ, and default dir is pcaps/ (not pcap/). --> — dadeb's pcap forensic lane, Rust port (the rustening)
 
 Rust port of the pcap half of [`utils/packetcraft.py`](../../utils/packetcraft.py):
 `save_pcap` / `load_pcap` / `list_pcaps` / `sniff_to_pcap`, plus the rustening

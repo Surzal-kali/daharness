@@ -52,11 +52,23 @@ fn u16be(b: &[u8], off: usize) -> Option<u16> {
     Some(u16::from_be_bytes([b[off], b[off + 1]]))
 }
 
+// TODO: split dissect.rs (1100+ lines) into dissect/{l2,l3,l4,app}.rs submodules.
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+fn push_hex_byte(out: &mut String, b: u8) {
+    out.push(HEX_LOWER[(b >> 4) as usize] as char);
+    out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
+}
+
 fn mac(b: &[u8]) -> String {
-    b.iter()
-        .map(|x| format!("{x:02x}"))
-        .collect::<Vec<_>>()
-        .join(":")
+    let mut s = String::with_capacity(b.len().saturating_mul(3));
+    for (i, &x) in b.iter().enumerate() {
+        if i > 0 {
+            s.push(':');
+        }
+        push_hex_byte(&mut s, x);
+    }
+    s
 }
 
 fn ipv4(b: &[u8]) -> String {
@@ -65,8 +77,8 @@ fn ipv4(b: &[u8]) -> String {
 
 pub fn hex_string(frame: &[u8]) -> String {
     let mut s = String::with_capacity(frame.len() * 2);
-    for b in frame {
-        s.push_str(&format!("{b:02x}"));
+    for &b in frame {
+        push_hex_byte(&mut s, b);
     }
     s
 }
@@ -92,6 +104,7 @@ pub fn printable_runs(bytes: &[u8]) -> Vec<String> {
         if (0x20..=0x7e).contains(&b) {
             cur.push(b as char);
         } else {
+            // TODO: use cur.len() instead of cur.chars().count() on ASCII-only bytes.
             if cur.chars().count() >= 4 {
                 out.push(std::mem::take(&mut cur));
             } else {
@@ -167,16 +180,21 @@ impl<'a> Builder<'a> {
 /// Dissect one Ethernet-linktype frame (with the bare-L3 heuristic) — the
 /// entry point for our own writer's captures and the hex/`dissect_packet`
 /// lane. For frames read from a capture file, prefer
-/// [`dissect_frame_linktype`] with the file header's `network`.
+/// Maximum stacked 802.1Q/802.1ad VLAN tags parsed before stopping.
+const MAX_VLAN_TAGS: usize = 4;
+
+/// [`dissect_frame_linktype`] with bare-IP fallback for raw crafted hex input.
 pub fn dissect_frame(frame: &[u8]) -> FrameView {
-    dissect_frame_linktype(frame, LINKTYPE_ETHERNET)
+    let mut b = Builder::new(frame);
+    dissect_ether_or_bare(&mut b);
+    b.finish()
 }
 
 /// Dissect one frame according to its capture linktype.
 pub fn dissect_frame_linktype(frame: &[u8], linktype: u32) -> FrameView {
     let mut b = Builder::new(frame);
     match linktype {
-        LINKTYPE_ETHERNET => dissect_ether_or_bare(&mut b),
+        LINKTYPE_ETHERNET => dissect_ether(&mut b),
         LINKTYPE_RAW => parse_bare_ip(&mut b, 0),
         LINKTYPE_IPV4 => parse_ipv4(&mut b, 0),
         LINKTYPE_IPV6 => parse_ipv6(&mut b, 0),
@@ -193,15 +211,11 @@ pub fn dissect_frame_linktype(frame: &[u8], linktype: u32) -> FrameView {
     b.finish()
 }
 
+/// Hex-input convenience: recognize bare IPv4/IPv6 when ethertype is unknown,
+/// otherwise parse as Ethernet. Real LINKTYPE_ETHERNET captures must call
+/// `dissect_ether` directly so `4x:`/`6x:` dst MACs are never misread as IP.
 fn dissect_ether_or_bare(b: &mut Builder) {
     let frame = b.frame;
-    // L2 vs bare-L3 discrimination (python `_packet_from_hex`, narrowed):
-    // a recognized ethertype pins an ether frame; an unrecognized-ethertype
-    // frame whose first nibble is 4/6 and long enough to hold a full L3
-    // header reinterprets as bare IP/IPv6 craft output; anything else with
-    // >= 14 bytes stays an (unknown-L3) ether frame → Ether / Raw. Python
-    // instead routes unrecognized-ethertype frames with ANY other nibble to
-    // garbage IP() — this narrowing keeps real raw Ether frames visible.
     let etype_known = frame.len() >= 14
         && matches!(
             u16be(frame, 12).unwrap_or(0),
@@ -216,6 +230,11 @@ fn dissect_ether_or_bare(b: &mut Builder) {
     if bare6 {
         return parse_ipv6(b, 0);
     }
+    dissect_ether(b);
+}
+
+fn dissect_ether(b: &mut Builder) {
+    let frame = b.frame;
     if frame.len() < 14 {
         return; // too short for anything: finish() renders Raw
     }
@@ -229,8 +248,13 @@ fn dissect_ether_or_bare(b: &mut Builder) {
     let mut cursor = 14;
 
     // VLAN stacking (0x8100 / 0x88a8): 2-byte TCI + real ethertype. A tag
-    // cut off by the capture ends the walk (no L3 dispatch).
+    // cut off by the capture or past MAX_VLAN_TAGS ends the walk.
+    let mut vlan_depth = 0usize;
     while matches!(l3_type, 0x8100 | 0x88a8) {
+        if vlan_depth >= MAX_VLAN_TAGS {
+            l3_type = 0;
+            break;
+        }
         let (Some(tci), Some(inner)) = (u16be(frame, cursor), u16be(frame, cursor + 2)) else {
             l3_type = 0;
             break;
@@ -239,12 +263,14 @@ fn dissect_ether_or_bare(b: &mut Builder) {
         b.field("vlan.id", (tci & 0x0fff).to_string());
         l3_type = inner;
         cursor += 4;
+        vlan_depth += 1;
     }
     b.end_l2(cursor);
     l3_by_ethertype(b, l3_type, cursor);
 }
 
 fn l3_by_ethertype(b: &mut Builder, etype: u16, off: usize) {
+    // TODO: walk 0x8100/0x88a8 VLAN tags for SLL/SLL2 captures as well.
     match etype {
         0x0800 => parse_ipv4(b, off),
         0x86dd => parse_ipv6(b, off),
@@ -453,8 +479,9 @@ fn parse_tcp(b: &mut Builder, off: usize, end: usize, src: &str, dst: &str) {
         return;
     }
     let payload = &f[hstart..end];
-    // DNS over TCP: 2-byte length prefix covering exactly the message.
-    if payload.len() >= 14
+    // DNS over TCP: gate on port 53 + 2-byte length prefix covering the message.
+    if (sport == 53 || dport == 53)
+        && payload.len() >= 14
         && u16be(payload, 0)
             .map(|n| (n as usize + 2) == payload.len())
             .unwrap_or(false)
@@ -518,36 +545,48 @@ fn parse_dns(b: &mut Builder, msg: &[u8]) {
     let mut labels: Vec<String> = Vec::new();
     let mut pos = 12usize;
     let mut jumps = 0usize;
+    let mut total_wire_len = 0usize;
     loop {
         if jumps > 64 || pos >= msg.len() {
             return; // malformed; keep the transport-only summary
         }
         let len = msg[pos];
         if len & 0xC0 == 0xC0 {
-            // compression pointer: absolute offset into the message
+            // compression pointer: must jump strictly backward (RFC 1035) to
+            // prevent forward/cycle pointer amplification.
             if pos + 2 > msg.len() {
                 return;
             }
-            let target = (((len & 0x3f) as usize) << 8 | msg[pos + 1] as usize).min(msg.len());
-            if target == pos {
+            let target = ((len & 0x3f) as usize) << 8 | msg[pos + 1] as usize;
+            if target >= pos {
                 return;
             }
             pos = target;
             jumps += 1;
             continue;
         }
+        if len & 0xC0 != 0 {
+            // Reserved label types (0x40..=0xbf) are invalid in standard DNS.
+            return;
+        }
         if len == 0 {
             pos += 1;
             break;
         }
-        if pos + 1 + len as usize > msg.len() {
+        let label_len = len as usize;
+        // RFC 1035 max domain name wire length is 255 bytes (incl. length+root).
+        total_wire_len = total_wire_len.saturating_add(1 + label_len);
+        if total_wire_len > 255 || pos + 1 + label_len > msg.len() {
             return;
         }
-        labels.push(String::from_utf8_lossy(&msg[pos + 1..pos + 1 + len as usize]).into_owned());
-        pos += 1 + len as usize;
+        labels.push(String::from_utf8_lossy(&msg[pos + 1..pos + 1 + label_len]).into_owned());
+        pos += 1 + label_len;
     }
+    let Some(qtype) = u16be(msg, pos) else {
+        return;
+    };
     let qname = format!("{}.", labels.join("."));
-    let qtype = u16be(msg, pos).unwrap_or(0);
+    // TODO: sanitize control chars/ANSI escapes in untrusted qname/HTTP strings.
     b.field("dns.qname", qname.clone());
     let qtype_name = DNS_QTYPES
         .iter()
@@ -652,6 +691,7 @@ fn parse_http(b: &mut Builder, payload: &[u8]) {
         .position(|&c| c == b' ')
         .unwrap_or(payload.len());
     let method = &payload[..first_word_end];
+    // TODO: restrict HTTP/1.x check to request line only and validate HTTP/ response prefix.
     let ok = HTTP_METHODS.iter().any(|m| m.as_bytes() == method)
         && payload
             .windows(9)
@@ -1114,5 +1154,62 @@ mod tests {
         let v = dissect_frame_linktype(&f, 127); // 802.11 radiotap
         assert_eq!(v.summary, "Raw (linktype 127 not dissected)");
         assert!(v.fields.contains(&("frame.linktype".into(), "127".into())));
+    }
+
+    #[test]
+    fn linktype_ethernet_with_4x_mac_and_unknown_ethertype_stays_ether_raw() {
+        let mut f = vec![0u8; 24];
+        f[0] = 0x4c; // Apple OUI collision with IPv4 version nibble 4
+        f[12..14].copy_from_slice(&0x88ccu16.to_be_bytes()); // LLDP
+        let v = dissect_frame_linktype(&f, LINKTYPE_ETHERNET);
+        assert_eq!(v.summary, "Ether / Raw");
+        assert!(v.fields.contains(&("eth.type".into(), "0x88cc".into())));
+    }
+
+    #[test]
+    fn vlan_stacking_is_capped() {
+        let mut f = vec![0u8; 14 + 8 * 4 + 2];
+        f[12..14].copy_from_slice(&0x8100u16.to_be_bytes());
+        for i in 0..8 {
+            let off = 14 + i * 4;
+            f[off..off + 2].copy_from_slice(&0x000au16.to_be_bytes());
+            f[off + 2..off + 4].copy_from_slice(&0x8100u16.to_be_bytes());
+        }
+        let v = dissect_frame_linktype(&f, LINKTYPE_ETHERNET);
+        let vlan_count = v.fields.iter().filter(|(k, _)| k == "vlan.id").count();
+        assert_eq!(vlan_count, MAX_VLAN_TAGS);
+    }
+
+    #[test]
+    fn dns_rejects_forward_pointer_reserved_label_and_truncated_qtype() {
+        let udp_dns = |dns: &[u8]| {
+            let mut udp = vec![0u8, 53, 0, 53, 0, (8 + dns.len()) as u8, 0, 0];
+            udp.extend_from_slice(dns);
+            dissect_frame(&eth_ip_proto(17, &udp))
+        };
+
+        // Forward compression pointer at offset 12 -> offset 16
+        let v = udp_dns(&[0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0, 0x10, 0, 1, 0]);
+        assert!(!v.fields.iter().any(|(k, _)| k == "dns.qname"));
+
+        // Reserved label type 0x40
+        let v = udp_dns(&[0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x40, b'a', 0, 0, 1]);
+        assert!(!v.fields.iter().any(|(k, _)| k == "dns.qname"));
+
+        // Truncated qtype (only 1 byte after root label)
+        let v = udp_dns(&[0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0]);
+        assert!(!v.fields.iter().any(|(k, _)| k == "dns.qname"));
+    }
+
+    #[test]
+    fn non_port_53_tcp_does_not_trigger_dns_parse() {
+        let mut tcp = vec![
+            0x30, 0x39, 0x00, 0x50, 0, 0, 0, 0, 0, 0, 0, 0, 0x50, 0x18, 0, 0, 0, 0, 0, 0,
+        ];
+        // Length prefix 17 + 17 bytes starting like a DNS query header
+        tcp.extend_from_slice(&17u16.to_be_bytes());
+        tcp.extend_from_slice(&[0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1]);
+        let v = dissect_frame(&eth_ip_proto(6, &tcp));
+        assert!(!v.fields.iter().any(|(k, _)| k == "dns.id"));
     }
 }

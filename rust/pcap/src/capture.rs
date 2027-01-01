@@ -99,6 +99,7 @@ pub fn sniff(
     let mut cap = libpcap::Capture::from_device(interface)
         .map_err(|e| CaptureError::Open(e.to_string()))?
         .promisc(true)
+        // TODO: reuse crate::format::MAX_SNAPLEN instead of hardcoding 262_144.
         .snaplen(262_144)
         .immediate_mode(true) // deliver per-packet, not per ring block
         .timeout(500) // ms — pcap binding takes i32, not a Duration
@@ -122,6 +123,7 @@ pub fn sniff(
         match cap.next_packet() {
             Ok(pkt) => {
                 let ts = &pkt.header.ts;
+                // TODO: clamp negative ts_usec defensively and cap count inside sniff().
                 out.push(CapturedPacket {
                     ts_sec: ts.tv_sec as u32,
                     ts_usec: ts.tv_usec as u32,

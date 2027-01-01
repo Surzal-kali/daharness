@@ -35,6 +35,9 @@ pub struct SearchMeta {
     pub total: usize,
     /// frames+gaps in the full expanded include set (matches ± context)
     pub expanded: usize,
+    /// expanded display positions consumed up through this page (independent of
+    /// dropped leading gap markers, so pagination never re-emits or loops).
+    pub next_offset: usize,
     /// entries in the returned window (frames + gaps)
     pub displayed: usize,
 }
@@ -71,6 +74,8 @@ pub fn compile_regex(pattern: &str) -> Result<Regex, String> {
 }
 
 fn surfaces(view: &FrameView) -> Vec<String> {
+    // TODO: test summary -> ascii -> fields lazily with short-circuiting
+    // instead of cloning/allocating all surfaces upfront per frame.
     let fields = view
         .fields
         .iter()
@@ -92,106 +97,111 @@ fn frame_matches(view: &FrameView, filter_lower: Option<&str>, re: Option<&Regex
     }
 }
 
+struct BufferedFrame {
+    index: usize,
+    ts_sec: u32,
+    ts_usec: u32,
+    view: FrameView,
+    data: Vec<u8>,
+}
+
 pub fn search_frames<P: AsRef<std::path::Path>>(
     path: P,
     opts: &SearchOpts,
 ) -> Result<SearchOutcome, String> {
-    // pass 1: total count + matching frame indices
     let mut reader = PcapReader::open(&path).map_err(|e| e.to_string())?;
     let linktype = reader.header().network;
-    let mut total = 0usize;
-    let mut match_indices = Vec::new();
     let filter_lower = opts.filter.as_ref().map(|f| f.to_lowercase());
     let re = match &opts.regex {
         Some(p) => Some(compile_regex(p)?),
         None => None,
     };
-    loop {
-        let rec = reader.next_record().map_err(|e| e.to_string())?;
-        let Some(rec) = rec else { break };
-        if frame_matches(
-            &dissect_frame_linktype(&rec.data, linktype),
-            filter_lower.as_deref(),
-            re.as_ref(),
-        ) {
-            match_indices.push(total);
-        }
-        total += 1;
-    }
 
-    // expanded display list: matches ± context, `...` between non-contiguous
     let context = opts.context_frames;
-    let mut include = std::collections::BTreeSet::new();
-    for &m in &match_indices {
-        for i in m.saturating_sub(context)..=(m + context).min(total.saturating_sub(1)) {
-            include.insert(i);
-        }
-    }
-    let mut entries_plan: Vec<Option<usize>> = Vec::new(); // None = Gap
-    let mut last: Option<usize> = None;
-    for &i in &include {
-        match last {
-            Some(prev) if i != prev + 1 => entries_plan.push(None),
-            _ => {}
-        }
-        entries_plan.push(Some(i));
-        last = Some(i);
-    }
-
-    let expanded_len = entries_plan.len();
-    let start = opts.offset.min(expanded_len);
-    let end = if opts.limit == 0 {
-        expanded_len
+    let start = opts.offset;
+    let window_end = if opts.limit == 0 {
+        usize::MAX
     } else {
-        (opts.offset.checked_add(opts.limit).unwrap_or(expanded_len)).min(expanded_len)
+        opts.offset.saturating_add(opts.limit)
     };
-    let paged = opts.offset > 0 || (opts.limit > 0 && expanded_len > opts.limit);
 
-    // window plan (frame indices to capture, positions for gap emission)
-    let mut wanted: Vec<(usize, bool)> = Vec::new(); // (frame_idx, is_gap_before)
-    for entry in &entries_plan[start..end] {
-        match entry {
-            Some(idx) => wanted.push((*idx, false)),
-            None if !wanted.is_empty() => wanted.push((usize::MAX, true)), // gap marker rides last
-            None => {}                                                     // leading gap dropped
-        }
-    }
+    // Single streaming pass: avoids double I/O/dissection, eliminates the
+    // between-pass TOCTOU window, and never computes `m + context` (overflow-
+    // safe even when `context_frames == usize::MAX`).
+    let mut total = 0usize;
+    let mut matches = 0usize;
+    let mut expanded = 0usize;
+    let mut last_emitted: Option<usize> = None;
+    let mut flush_remaining = 0usize;
+    let mut pending_ctx: std::collections::VecDeque<BufferedFrame> =
+        std::collections::VecDeque::new();
+    let mut entries: Vec<OutcomeEntry> = Vec::new();
 
-    // pass 2: stream to the wanted frames (monotonic walk)
-    let mut reader = PcapReader::open(&path).map_err(|e| e.to_string())?;
-    let mut entries = Vec::new();
-    let mut idx = 0usize;
-    let mut wanted_iter = wanted.iter();
-    let mut next = wanted_iter.next().copied();
-    while let Some((want_idx, _)) = next {
-        if want_idx == usize::MAX {
-            entries.push(OutcomeEntry::Gap);
-            next = wanted_iter.next().copied();
-            continue;
+    let mut emit = |bf: BufferedFrame| {
+        if let Some(prev) = last_emitted {
+            if bf.index != prev.saturating_add(1) {
+                let gap_pos = expanded;
+                expanded = expanded.saturating_add(1);
+                if gap_pos >= start && gap_pos < window_end && !entries.is_empty() {
+                    entries.push(OutcomeEntry::Gap);
+                }
+            }
         }
+        let pos = expanded;
+        expanded = expanded.saturating_add(1);
+        last_emitted = Some(bf.index);
+        if pos >= start && pos < window_end {
+            entries.push(OutcomeEntry::Frame {
+                index: bf.index,
+                ts_sec: bf.ts_sec,
+                ts_usec: bf.ts_usec,
+                summary: bf.view.summary,
+                fields: bf.view.fields,
+                ascii: bf.view.ascii,
+                hex: hex_string(&bf.data),
+            });
+        }
+    };
+
+    loop {
         let Some(rec) = reader.next_record().map_err(|e| e.to_string())? else {
             break;
         };
-        if idx == want_idx {
-            let view = dissect_frame_linktype(&rec.data, linktype);
-            entries.push(OutcomeEntry::Frame {
-                index: idx,
-                ts_sec: rec.ts_sec,
-                ts_usec: rec.ts_usec,
-                summary: view.summary,
-                fields: view.fields,
-                ascii: view.ascii,
-                hex: hex_string(&rec.data),
-            });
-            next = wanted_iter.next().copied();
-        } else if idx > want_idx {
-            // can't happen (monotonic plan), but stay honest instead of looping
-            entries.push(OutcomeEntry::Gap);
-            next = wanted_iter.next().copied();
+        let view = dissect_frame_linktype(&rec.data, linktype);
+        let is_match = frame_matches(&view, filter_lower.as_deref(), re.as_ref());
+        let bf = BufferedFrame {
+            index: total,
+            ts_sec: rec.ts_sec,
+            ts_usec: rec.ts_usec,
+            view,
+            data: rec.data,
+        };
+        total += 1;
+
+        if is_match {
+            matches += 1;
+            while let Some(prev) = pending_ctx.pop_front() {
+                emit(prev);
+            }
+            emit(bf);
+            flush_remaining = context;
+        } else if flush_remaining > 0 {
+            emit(bf);
+            flush_remaining -= 1;
+        } else if context > 0 {
+            if pending_ctx.len() == context {
+                pending_ctx.pop_front();
+            }
+            pending_ctx.push_back(bf);
         }
-        idx += 1;
     }
 
+    let next_offset = if opts.limit == 0 {
+        expanded
+    } else {
+        opts.offset.saturating_add(opts.limit).min(expanded)
+    };
+    let paged = opts.offset > 0 || (opts.limit > 0 && expanded > opts.limit);
     let displayed = entries.len();
     Ok(SearchOutcome {
         entries,
@@ -202,9 +212,10 @@ pub fn search_frames<P: AsRef<std::path::Path>>(
             offset: opts.offset,
             limit: opts.limit,
             paged,
-            matches: match_indices.len(),
+            matches,
             total,
-            expanded: expanded_len,
+            expanded,
+            next_offset,
             displayed,
         },
     })
@@ -427,5 +438,62 @@ mod tests {
             .chars()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
         assert_eq!(hex.len(), 2 * (14 + "needle-hit".len()));
+    }
+
+    #[test]
+    fn context_usize_max_does_not_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = setup(dir.path());
+        let out = search_frames(
+            &path,
+            &SearchOpts {
+                filter: Some("needle".into()),
+                regex: None,
+                context_frames: usize::MAX,
+                offset: 0,
+                limit: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(out.meta.matches, 2);
+        assert_eq!(out.meta.expanded, 6);
+        assert_eq!(out.entries.len(), 6);
+    }
+
+    #[test]
+    fn leading_gap_pagination_advances_next_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = setup(dir.path());
+        // Matches at 2 and 4 -> with context 0: [Frame(2), Gap, Frame(4)], expanded = 3.
+        let p1 = search_frames(
+            &path,
+            &SearchOpts {
+                filter: Some("needle".into()),
+                regex: None,
+                context_frames: 0,
+                offset: 1,
+                limit: 2,
+            },
+        )
+        .unwrap();
+        // Leading gap dropped from entries, but next_offset MUST advance to 3.
+        assert_eq!(p1.entries.len(), 1);
+        assert_eq!(p1.meta.expanded, 3);
+        assert_eq!(p1.meta.next_offset, 3);
+
+        let p2 = search_frames(
+            &path,
+            &SearchOpts {
+                filter: Some("needle".into()),
+                regex: None,
+                context_frames: 0,
+                offset: 1,
+                limit: 1,
+            },
+        )
+        .unwrap();
+        assert!(p2.entries.is_empty());
+        assert_eq!(p2.meta.matches, 2);
+        assert_eq!(p2.meta.next_offset, 2);
     }
 }

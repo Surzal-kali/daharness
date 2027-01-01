@@ -43,11 +43,12 @@ impl PcapConfig {
     }
 
     pub fn new() -> Self {
+        // TODO: trim PCAP_DIR/PACKET_CRAFT when storing; add from_env()/env_usize() tests.
         let dir = match std::env::var("PCAP_DIR") {
             Ok(v) if !v.trim().is_empty() => PathBuf::from(v),
             _ => match std::env::var("WORKSPACE_ROOT") {
                 Ok(root) if !root.trim().is_empty() => Path::new(&root).join("pcaps"),
-                _ => PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../pcaps",)),
+                _ => PathBuf::from("pcaps"),
             },
         };
         Self {

@@ -18,24 +18,24 @@ use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// Refusal messages for a wrong magic: pcapng gets the convert-with-editcap
-/// hint, garbage gets the magics we can parse (pcapng files are the common
-/// "weird" capture; nanosecond pcaps are parsed, not refused).
+/// hint, unknown files do NOT echo raw bytes back (avoids a 4-byte prefix
+/// disclosure oracle on arbitrary paths).
 fn bad_magic(magic: &[u8; 4]) -> PcapFormatError {
-    let hex_str: String = magic.iter().map(|b| format!("{b:02x}")).collect();
     if *magic == PCAPNG_MAGIC {
-        PcapFormatError::BadMagic(format!(
-            "magic bytes {hex_str} — pcapng is not supported; \
-             use tcpdump/tshark or convert with editcap -F pcap"
-        ))
+        PcapFormatError::BadMagic(
+            "pcapng is not supported; use tcpdump/tshark or convert with editcap -F pcap"
+                .to_string(),
+        )
     } else {
-        PcapFormatError::BadMagic(format!(
-            "magic bytes {hex_str} — expected a1b2c3d4/d4c3b2a1 (pcap) or \
-             a1b23c4d/4d3cb2a1 (nanosecond pcap)"
-        ))
+        PcapFormatError::BadMagic(
+            "expected a1b2c3d4/d4c3b2a1 (pcap) or a1b23c4d/4d3cb2a1 (nanosecond pcap)".to_string(),
+        )
     }
 }
 
 fn short_magic(partial: &[u8], e: std::io::Error) -> PcapFormatError {
+    // BUG: read_exact leaves buf contents unspecified on UnexpectedEof; report
+    // exact byte count read via read_available instead.
     let hex_str: String = partial.iter().map(|b| format!("{b:02x}")).collect();
     PcapFormatError::BadMagic(format!("magic bytes {hex_str} (file too short: {e})"))
 }
@@ -44,6 +44,7 @@ pub const GLOBAL_HEADER_SIZE: usize = 24;
 pub const RECORD_HEADER_SIZE: usize = 16;
 /// libpcap MAXIMUM_SNAPLEN — also the incl_len sanity cap.
 pub const MAX_SNAPLEN: u32 = 262_144;
+// TODO: deduplicate LINKTYPE_ETHERNET with dissect::LINKTYPE_ETHERNET.
 pub const LINKTYPE_ETHERNET: u32 = 1;
 
 const LE_MAGIC: [u8; 4] = [0xd4, 0xc3, 0xb2, 0xa1];
@@ -146,13 +147,26 @@ impl PcapWriter {
         Ok(Self { file, count: 0 })
     }
 
-    /// incl_len == orig_len == data.len().
+    /// incl_len == orig_len == data.len(). Rejects lengths > MAX_SNAPLEN so
+    /// PcapWriter cannot emit files that PcapReader/count_records refuse.
     pub fn write_record(&mut self, ts_sec: u32, ts_usec: u32, data: &[u8]) -> std::io::Result<()> {
+        let len = u32::try_from(data.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("record length {} exceeds u32::MAX", data.len()),
+            )
+        })?;
+        if len > MAX_SNAPLEN {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("record length {len} exceeds MAX_SNAPLEN ({MAX_SNAPLEN})"),
+            ));
+        }
         let mut hdr = [0u8; RECORD_HEADER_SIZE];
         hdr[0..4].copy_from_slice(&ts_sec.to_le_bytes());
         hdr[4..8].copy_from_slice(&ts_usec.to_le_bytes());
-        hdr[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
-        hdr[12..16].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        hdr[8..12].copy_from_slice(&len.to_le_bytes());
+        hdr[12..16].copy_from_slice(&len.to_le_bytes());
         self.file.write_all(&hdr)?;
         self.file.write_all(data)?;
         self.count += 1;
@@ -167,6 +181,7 @@ impl PcapWriter {
         self.file.flush()
     }
 
+    // TODO: unused public API — confirm before removing.
     pub fn into_inner(self) -> std::io::Result<File> {
         self.file.into_inner().map_err(|e| e.into_error())
     }
@@ -278,6 +293,8 @@ impl<R: Read> PcapReader<R> {
     /// payload stops cleanly and flips `truncated`. Oversized incl_len is a
     /// hard error.
     pub fn next_record(&mut self) -> Result<Option<Record>, PcapFormatError> {
+        // TODO: short-circuit when self.truncated is already true, normalize
+        // microsecond ts_usec >= 1_000_000, and reuse a scratch buffer.
         let mut hdr = [0u8; RECORD_HEADER_SIZE];
         let got = self.read_available(&mut hdr)?;
         if got == 0 {
@@ -334,6 +351,8 @@ impl<R: Read> PcapReader<R> {
 
 /// Frame count without materializing payload bytes (seek-walk).
 pub fn count_records<P: AsRef<Path>>(path: P) -> Result<usize, PcapFormatError> {
+    // TODO: return BadMagic on <24-byte files, share decode_magic() with
+    // from_reader(), and use SeekFrom::Current instead of SeekFrom::Start.
     let mut f = File::open(path.as_ref())?;
     let mut header = [0u8; GLOBAL_HEADER_SIZE];
     f.read_exact(&mut header)?;
@@ -371,6 +390,7 @@ pub fn count_records<P: AsRef<Path>>(path: P) -> Result<usize, PcapFormatError> 
 
 /// Dissect every frame per the file's linktype, preserving 0-based
 /// position — the shared walk both the search pipeline and tests use.
+// TODO: unused public API — confirm before removing.
 pub fn dissected_frames<P: AsRef<Path>>(
     path: P,
 ) -> Result<Vec<(usize, crate::dissect::FrameView, u32, u32)>, PcapFormatError> {
@@ -653,5 +673,16 @@ mod tests {
         assert!(msg.contains("a1b2c3d4"), "{msg}");
         assert!(msg.contains("nanosecond"), "{msg}");
         assert!(!msg.contains("pcapng"), "{msg}");
+        assert!(!msg.contains("deadbeef"), "{msg}");
+    }
+
+    #[test]
+    fn writer_rejects_oversized_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.pcap");
+        let mut w = PcapWriter::create(&path).unwrap();
+        let data = vec![0u8; MAX_SNAPLEN as usize + 1];
+        let err = w.write_record(1, 0, &data).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

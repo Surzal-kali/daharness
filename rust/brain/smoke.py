@@ -24,6 +24,8 @@ def pack(payload: bytes) -> bytes:
 
 
 def read_msg(s: socket.socket) -> bytes:
+    # BUG: s.recv(4) does not loop for short reads, EOF raises struct.error or
+    # returns silently truncated data, and the socket has no timeout.
     (n,) = struct.unpack("!I", s.recv(4))
     buf = b""
     while len(buf) < n:

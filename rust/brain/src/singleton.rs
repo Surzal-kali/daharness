@@ -19,11 +19,11 @@
 //!   * unlink-on-exit, but only if the socket on disk is still the inode WE
 //!     bound.
 
-use nix::fcntl::{Flock, FlockArg};
+use nix::fcntl::{Flock, FlockArg, OFlag};
 use nix::sys::stat::{umask, Mode};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use tokio::net::UnixListener;
@@ -55,6 +55,8 @@ pub struct SingletonGuard {
 
 impl Drop for SingletonGuard {
     fn drop(&mut self) {
+        // BUG: fs::metadata follows symlinks; switch to fs::symlink_metadata so
+        // a symlink swapped onto socket_path cannot redirect the inode check.
         if let Ok(meta) = fs::metadata(&self.socket_path) {
             if meta.ino() == self.bound_ino {
                 let _ = fs::remove_file(&self.socket_path);
@@ -94,6 +96,9 @@ pub fn acquire_and_bind(socket_path: &Path) -> io::Result<(UnixListener, Singlet
     };
 
     // --- stale socket: probe before unlinking -------------------------------
+    // BUG: socket_path.exists() follows symlinks (dangling symlink bypasses
+    // this check and fails bind() with EADDRINUSE; live symlink gets probed/
+    // unlinked). Switch to fs::symlink_metadata(socket_path).
     if socket_path.exists() {
         if StdUnixStream::connect(socket_path).is_ok() {
             return Err(io::Error::new(
@@ -120,6 +125,8 @@ pub fn acquire_and_bind(socket_path: &Path) -> io::Result<(UnixListener, Singlet
     // A Unix socket is created with mode 0o777 & ~umask, so swapping the umask
     // around bind lands the final mode atomically — no bind-then-chmod race
     // window (e.g. umask 0o007 -> a 0o770 socket). Restore the umask either way.
+    // TODO: umask() mutates process-global state (safe only while
+    // single-threaded at startup; guard or avoid in parallel tests).
     let previous = umask(Mode::from_bits_truncate(lane_umask as _));
     let bound = UnixListener::bind(socket_path);
     umask(previous);
@@ -137,21 +144,104 @@ pub fn acquire_and_bind(socket_path: &Path) -> io::Result<(UnixListener, Singlet
     ))
 }
 
-/// Open the lockfile in the socket dir; fall back to a uid-scoped /tmp lock if
-/// the shared dir is unwritable (poisoned ownership / immutable bit / MAC), so
-/// a bad shared lock can't wedge the sidecar — the singleton then applies
-/// per-uid. Best-effort chmod to the lane's lock permission.
+/// Open a lockfile with O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC (no O_TRUNC),
+/// matching listeners/thebrain.py `_open_lock_nofollow`. Rejects symlinks and
+/// applies permissions on the open fd (`fchmod`) to avoid path-based TOCTOU.
+fn open_lock_nofollow(path: &Path, perm: u32) -> io::Result<File> {
+    let flags = OFlag::O_NOFOLLOW.bits() | OFlag::O_CLOEXEC.bits();
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(perm)
+        .custom_flags(flags)
+        .open(path)?;
+    // Best-effort fchmod so existing lockfiles match the lane's trust level.
+    let _ = file.set_permissions(fs::Permissions::from_mode(perm));
+    Ok(file)
+}
+
+/// Open the lockfile in the socket dir; fall back to a uid-scoped /tmp lock
+/// (always 0o600 — never widened to the shared dir's perm) if the shared dir
+/// is unwritable (poisoned ownership / immutable bit / MAC / symlink), so a bad
+/// shared lock can't wedge the sidecar — the singleton then applies per-uid.
 fn open_lockfile(sock_dir: &Path, lock_perm: u32) -> io::Result<File> {
     let shared = sock_dir.join("brain.lock");
-    let (file, path) = match File::create(&shared) {
-        Ok(f) => (f, shared),
+    match open_lock_nofollow(&shared, lock_perm) {
+        Ok(f) => Ok(f),
         Err(_) => {
             let uid = nix::unistd::geteuid().as_raw();
             let fallback = PathBuf::from(format!("/tmp/brain.lock-{uid}"));
-            let f = File::create(&fallback)?;
-            (f, fallback)
+            open_lock_nofollow(&fallback, 0o600)
         }
-    };
-    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(lock_perm));
-    Ok(file)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_tmp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("daharness-brain-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn open_lock_nofollow_rejects_symlink_and_preserves_target() {
+        let dir = unique_tmp_dir("nofollow");
+        let target = dir.join("target.txt");
+        fs::write(&target, b"keep-me").unwrap();
+        let link = dir.join("brain.lock");
+        symlink(&target, &link).unwrap();
+
+        let res = open_lock_nofollow(&link, 0o600);
+        assert!(res.is_err(), "expected symlink lockfile to be rejected");
+        assert_eq!(fs::read(&target).unwrap(), b"keep-me");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_lock_nofollow_sets_mode_without_truncating() {
+        let dir = unique_tmp_dir("notrunc");
+        let path = dir.join("brain.lock");
+        fs::write(&path, b"existing").unwrap();
+
+        let f = open_lock_nofollow(&path, 0o600).unwrap();
+        let meta = f.metadata().unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        drop(f);
+        assert_eq!(fs::read(&path).unwrap(), b"existing");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_lockfile_fallback_uses_0600_even_for_world_writable_perm() {
+        let dir = unique_tmp_dir("fallback");
+        let target = dir.join("victim");
+        fs::write(&target, b"untouched").unwrap();
+        // Force shared brain.lock to fail with ELOOP via a symlink.
+        let link = dir.join("brain.lock");
+        symlink(&target, &link).unwrap();
+
+        let uid = nix::unistd::geteuid().as_raw();
+        let fallback = PathBuf::from(format!("/tmp/brain.lock-{uid}"));
+        let existed = fallback.exists();
+        if let Ok(f) = open_lockfile(&dir, 0o666) {
+            let mode = f.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            drop(f);
+            if !existed {
+                let _ = fs::remove_file(&fallback);
+            }
+        }
+        assert_eq!(fs::read(&target).unwrap(), b"untouched");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
