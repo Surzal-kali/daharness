@@ -73,6 +73,24 @@ def set_wal(conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA journal_mode=WAL")  # surface the real error
 
 
+def _proc_fd_chmod(path: Path, target: int, fd: int) -> None:
+    os.chmod(f"/proc/self/fd/{fd}", target)
+
+
+def _use_opath_proc_fd() -> bool:
+    """True when Linux O_PATH + /proc/self/fd is available.
+
+    CRITICAL: opening a SQLite DB or ``-shm`` sidecar with ``O_RDONLY`` and
+    closing that descriptor releases ALL POSIX ``fcntl`` advisory locks held
+    by this process on that inode — including WAL's dead-man-switch lock on
+    ``-shm``, letting a peer process reset/truncate ``-shm`` and triggering
+    ``SIGBUS`` in ``libsqlite3``. An ``O_PATH`` descriptor carries no record
+    locks, does not follow symlinks with ``O_NOFOLLOW``, and never blocks on
+    FIFOs; ``/proc/self/fd/<fd>`` keeps the chmod/chown pinned to that inode.
+    """
+    return bool(getattr(os, "O_PATH", 0)) and os.path.isdir("/proc/self/fd")
+
+
 def reconcile_sqlite_modes(db_path: str | os.PathLike[str], *, group_rw: int = 0o060) -> None:
     """Ensure ``db_path`` (+ its WAL sidecars, if present) is group-rw and
     not world-accessible.
@@ -81,24 +99,46 @@ def reconcile_sqlite_modes(db_path: str | os.PathLike[str], *, group_rw: int = 0
     no-op (missing file, read-only mount, non-owner caller — the file was
     already readable or someone else owns the heal). Skips symlinks, sets
     group read/write bits, and strips world bits (``0o007``) left by a
-    ``022`` umask; never widens owner bits.
+    ``022`` umask; never widens owner bits. Never drops POSIX ``fcntl``
+    locks held by open SQLite connections in this process.
     """
     _group_read = 0o040
     p = Path(db_path)
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    o_path = getattr(os, "O_PATH", 0)
+    use_opath = _use_opath_proc_fd()
     for suffix in ("", "-wal", "-shm", "-journal"):
         f = p.with_name(p.name + suffix)
         fd: int | None = None
         try:
-            fd = os.open(f, os.O_RDONLY | o_nofollow | o_nonblock)
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                continue
-            mode = st.st_mode & 0o777
-            target = (mode | group_rw | _group_read) & ~0o007
-            if target != mode:
-                os.fchmod(fd, target)
+            if use_opath:
+                fd = os.open(f, o_path | o_nofollow)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                mode = st.st_mode & 0o777
+                target = (mode | group_rw | _group_read) & ~0o007
+                if target != mode:
+                    _proc_fd_chmod(f, target, fd)
+            else:
+                # Non-Linux fallback: avoid opening (and dropping locks on)
+                # healthy regular files or following symlinks/FIFOs.
+                lst = os.lstat(f)
+                if not stat.S_ISREG(lst.st_mode):
+                    continue
+                mode = lst.st_mode & 0o777
+                target = (mode | group_rw | _group_read) & ~0o007
+                if target == mode:
+                    continue
+                fd = os.open(f, os.O_RDONLY | o_nofollow | o_nonblock)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                mode = st.st_mode & 0o777
+                target = (mode | group_rw | _group_read) & ~0o007
+                if target != mode:
+                    os.fchmod(fd, target)
         except FileNotFoundError:
             continue
         except OSError:
@@ -123,26 +163,41 @@ def repair_root_owned_sqlite(
     """Chown root-owned regular SQLite DB files (``-wal``/``-shm``/``-journal``)
     back to ``target_uid:target_gid`` without following symlinks.
 
-    Uses ``O_NOFOLLOW | O_NONBLOCK`` + ``fstat`` + ``fchown`` so group members
-    in a shared setgid state directory cannot redirect a root ``chown`` via a
-    symlink, TOCTOU swap, or named pipe.  Returns ``(repaired, failed)`` lists
-    of paths.
+    Uses ``O_PATH | O_NOFOLLOW`` + ``fstat`` + ``/proc/self/fd/<fd>`` ``chown``
+    on Linux (falling back to ``O_RDONLY | O_NOFOLLOW | O_NONBLOCK`` +
+    ``fchown`` elsewhere) so group members in a shared setgid state directory
+    cannot redirect a root ``chown`` via a symlink, TOCTOU swap, or named
+    pipe, and without releasing SQLite's POSIX ``fcntl`` locks.  Returns
+    ``(repaired, failed)`` lists of paths.
     """
     repaired: list[Path] = []
     failed: list[Path] = []
     p = Path(db_path)
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    o_path = getattr(os, "O_PATH", 0)
+    use_opath = _use_opath_proc_fd()
     for suffix in ("", "-wal", "-shm", "-journal"):
         f = p.with_name(p.name + suffix)
         fd: int | None = None
         try:
-            fd = os.open(f, os.O_RDONLY | o_nofollow | o_nonblock)
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_uid != 0:
-                continue
-            os.fchown(fd, target_uid, target_gid)
-            repaired.append(f)
+            if use_opath:
+                fd = os.open(f, o_path | o_nofollow)
+                st = os.fstat(fd)
+                if stat.S_ISLNK(st.st_mode):
+                    failed.append(f)
+                    continue
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != 0:
+                    continue
+                os.chown(f"/proc/self/fd/{fd}", target_uid, target_gid)
+                repaired.append(f)
+            else:
+                fd = os.open(f, os.O_RDONLY | o_nofollow | o_nonblock)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != 0:
+                    continue
+                os.fchown(fd, target_uid, target_gid)
+                repaired.append(f)
         except FileNotFoundError:
             continue
         except OSError:

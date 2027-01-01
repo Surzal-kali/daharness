@@ -106,6 +106,22 @@ def _proc_marker(job_id, jobs_dir, sleep_s, exit_code, timed_out):
     st._mark_finished(job_id, exit_code=exit_code, timed_out=timed_out)
 
 
+def _join_checked(procs, timeout=30):
+    """Join workers and fail with their exit codes instead of timing out on Queue.get()."""
+    for p in procs:
+        p.join(timeout=timeout)
+    bad = [
+        (p.pid, p.exitcode, p.is_alive())
+        for p in procs
+        if p.is_alive() or p.exitcode != 0
+    ]
+    for p in procs:
+        if p.is_alive():
+            p.terminate()
+            p.join(timeout=5)
+    assert not bad, f"worker process failed (pid, exitcode, alive): {bad}"
+
+
 class TestMultiprocessSlotCeiling:
     """THE test the old suite could not express: two PROCESSES racing the
     same host's slot ceiling must admit exactly the ceiling, never more."""
@@ -126,8 +142,7 @@ class TestMultiprocessSlotCeiling:
         ]
         for p in procs:
             p.start()
-        for p in procs:
-            p.join(timeout=30)
+        _join_checked(procs, timeout=30)
         got = [q.get(timeout=5) for _ in range(4)]
 
         s = FleetScheduler(store_dir=fleet_dir)
@@ -174,8 +189,7 @@ class TestMultiprocessSlotCeiling:
         procs = [mp.Process(target=_proc_same_shape, args=(fleet_dir, q)) for _ in range(3)]
         for p in procs:
             p.start()
-        for p in procs:
-            p.join(timeout=30)
+        _join_checked(procs, timeout=30)
         got = [q.get(timeout=5) for _ in range(3)]
         assert got.count("acquired") == 1
         assert got.count("duplicate") == 2
@@ -196,9 +210,7 @@ class TestMultiprocessSlotCeiling:
         ]
         for p in procs:
             p.start()
-        verdicts = []
-        for p in procs:
-            p.join(timeout=15)
+        _join_checked(procs, timeout=15)
         # Re-query the state instead of piping return values (join order
         # makes Queue ordering unreliable for identical verdicts).
         final = FleetScheduler(store_dir=fleet_dir)
@@ -300,7 +312,7 @@ class TestThreadHammer:
         pa = mp.Process(target=_proc_marker, args=(r["job_id"], jobs_dir, 0.2, -9, True))
         pb = mp.Process(target=_proc_marker, args=(r["job_id"], jobs_dir, 0.6, 0, False))
         pa.start(); pb.start()
-        pa.join(timeout=15); pb.join(timeout=15)
+        _join_checked([pa, pb], timeout=15)
         fresh = JobStore(jobs_dir=jobs_dir)
         row = fresh.conn.execute(
             "SELECT timed_out, exit_code FROM jobs WHERE job_id = ?", (r["job_id"],)
