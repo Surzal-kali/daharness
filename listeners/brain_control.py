@@ -46,8 +46,20 @@ async def list_tool_executions() -> dict:
     transport=TransportType.BRAIN_DISPATCH,
 )
 async def kill_tool_execution(exec_id: str, force: bool = False, reason: str = "") -> dict:
-    from listeners.execution_tracker import EXECUTION_TRACKER
+    from listeners.execution_tracker import CURRENT_SESSION, EXECUTION_TRACKER
+
+    use_force = bool(force)
+    if use_force:
+        caller = str(CURRENT_SESSION.get() or "0")
+        if caller != "0":
+            return {
+                "status": "Failed",
+                "error": (
+                    f"force=True is operator-only (session '0'); "
+                    f"caller session is '{caller}'."
+                ),
+            }
 
     return await EXECUTION_TRACKER.kill(
-        str(exec_id), force=bool(force), reason=str(reason or "manual kill")
+        str(exec_id), force=use_force, reason=str(reason or "manual kill")
     )

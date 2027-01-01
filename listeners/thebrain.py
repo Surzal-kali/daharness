@@ -227,7 +227,7 @@ def scan_tools(scan_path: str) -> str:
             if not (candidate.name.endswith(".py") and candidate.name != "thebrain.py"):
                 continue
             if candidate.parent == path or path.is_file():
-                parts: List[str] = []
+                parts: list[str] = []
             else:
                 parts = [p for p in candidate.parent.relative_to(path).parts
                          if p not in ("", ".")]
@@ -243,7 +243,7 @@ def scan_tools(scan_path: str) -> str:
 
                 # Collect metadata for the response
                 for tool_id in registry.tools:
-                    if tool_id.startswith(module_path):
+                    if tool_id == module_path or tool_id.startswith(module_path + "."):
                         found_tools.append(f"{tool_id}:{registry.metadata[tool_id]['doc']}")
             except (Exception, SystemExit) as e:
                 # SystemExit: a naive script calling argparse.parse_args()
@@ -323,6 +323,11 @@ MAX_MESSAGE_SIZE = 10 * 1024 * 1024  # guard against bogus/oversized length head
 lib = None
 try:
     lib = ctypes.CDLL(LIB_PATH)
+    # Configure argtypes/restype once at load time (avoid thread-safety races
+    # from mutating ctypes metadata on every event forward).
+    if hasattr(lib, "send_event"):
+        lib.send_event.argtypes = [ctypes.POINTER(FrameworkEvent)]
+        lib.send_event.restype = None
 except OSError as _lib_err:
     logging.getLogger(__name__).debug(
         "optional C event gate %s not loadable (%s) — unknown Brain events "
@@ -347,9 +352,7 @@ def _send_event_to_c(event) -> None:
             "no C forwarding available", event.event_type)
         return
     try:
-        lib.send_event.argtypes = [ctypes.POINTER(FrameworkEvent)]
-        lib.send_event.restype = None
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         loop.run_in_executor(None, lib.send_event, ctypes.byref(event))
     except (AttributeError, OSError, RuntimeError):
         logging.getLogger(__name__).debug(
@@ -378,23 +381,24 @@ async def read_message(reader: asyncio.StreamReader) -> bytes:
     return await reader.readexactly(length)
 
 def _cleanup_brain_log():
-    """Truncate /tmp/brain.log on Brain exit.
+    """Truncate Brain log files (/tmp/brain.log and uid-scoped fallback) on exit.
 
-    Runs from start_brain()'s finally, which is reached on every controlled
-    exit path: serve_forever() returning, and SIGINT/SIGTERM (both routed
-    through task cancellation so the finally unwinds). SIGKILL still skips it.
-    Truncates in place rather than unlinking so a concurrent reader never
-    races on a vanished file; the inode stays, contents are emptied.
+    Uses O_NOFOLLOW so a symlink planted in /tmp cannot redirect truncation.
+    Runs from start_brain()'s finally on controlled exits (SIGKILL skips it).
     """
-    log_path = "/tmp/brain.log"
-    try:
-        if os.path.exists(log_path):
-            with open(log_path, "w") as fh:
-                fh.truncate(0)
+    for log_path in ("/tmp/brain.log", f"/tmp/brain-{os.geteuid()}.log"):
+        try:
+            fd = os.open(log_path, os.O_WRONLY | os.O_NOFOLLOW)
+            try:
+                os.ftruncate(fd, 0)
+            finally:
+                os.close(fd)
             print(f"[+] Cleared {log_path} on exit")
-    except OSError as e:
-        # Best-effort: never let log cleanup mask or abort a real shutdown.
-        print(f"[!] Could not clear {log_path}: {e}")
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            # Best-effort: never let log cleanup mask or abort a real shutdown.
+            print(f"[!] Could not clear {log_path}: {e}")
 
 
 def socket_lane_perms(dir_mode: int) -> tuple[int, int, int]:
@@ -469,16 +473,20 @@ async def start_brain():
     except OSError:
         _dir_mode = 0
     _lane_umask, _sock_perm, _lock_perm = socket_lane_perms(_dir_mode)
+    def _open_lock_nofollow(path: str):
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, _lock_perm)
+        return os.fdopen(fd, "r+")
+
     try:
-        lock_fh = open(os.path.join(sock_dir, "brain.lock"), "w")
         lock_path = os.path.join(sock_dir, "brain.lock")
+        lock_fh = _open_lock_nofollow(lock_path)
     except OSError:
         # Shared lockfile unwritable (poisoned ownership / immutable bit /
-        # MAC). Fall back to a uid-scoped lockfile in /tmp so a bad shared
-        # lock can't kill the sidecar; the singleton guard then applies
+        # MAC / symlink). Fall back to a uid-scoped lockfile in /tmp so a bad
+        # shared lock can't kill the sidecar; the singleton guard then applies
         # per-uid.
         lock_path = f"/tmp/brain.lock-{os.geteuid()}"
-        lock_fh = open(lock_path, "w")
+        lock_fh = _open_lock_nofollow(lock_path)
     # Ensure the lock file matches the lane's sharing shape (see the
     # socket-dir comment above) so a second instance can contest the
     # singleton only at the same trust level the socket itself allows.
@@ -506,6 +514,7 @@ async def start_brain():
         probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             if probe.connect_ex(socket_path) == 0:
+                lock_fh.close()
                 raise RuntimeError(
                     f"{socket_path} already has a live listener; refusing to start a second Brain"
                 )
@@ -518,6 +527,7 @@ async def start_brain():
             # it; we're non-root and the socket dir lacks write permission).
             # We can't remove it, but we also can't bind over it.  Fail with
             # a clear message so the operator knows to delete it manually.
+            lock_fh.close()
             raise RuntimeError(
                 f"Stale socket {socket_path} is owned by a different user and "
                 f"cannot be removed.  Run: "
@@ -528,28 +538,38 @@ async def start_brain():
     # bootstrap only reports "ready" once tools are actually callable.
     _startup_scan()
 
+    read_timeout = float(os.getenv("BRAIN_READ_TIMEOUT", "30"))
+
     async def handle_client(reader, writer):
         try:
-            data = await read_message(reader)
-        except (asyncio.IncompleteReadError, ValueError) as e:
+            data = await asyncio.wait_for(read_message(reader), timeout=read_timeout)
+        except (asyncio.IncompleteReadError, TimeoutError, ValueError) as e:
             print(f"Dropped connection: {e}")
             writer.close()
             return
 
         try:
-            message = data.decode()
+            message = data.decode(errors="replace")
 
             # Parse the event triplet: "event|session_id|data"
             try:
                 event_type, session_id, payload = message.split('|', 2)
                 session_id = int(session_id)
             except ValueError:
-                print(f"Malformed event received: {message}")
+                print(f"Malformed event received ({len(data)} bytes)")
                 writer.write(pack_message(b"Error: Malformed event"))
                 await writer.drain()
                 return
 
-            print(f"Received {event_type} for session {session_id}: {payload}")
+            # Metadata-only log: actual args/results live in the Postgres
+            # journal + 0600 scratch store; avoid dumping credentials or large
+            # blobs into /tmp/brain.log.
+            tool_hint = payload.split("|", 1)[0] if event_type == "CALL_TOOL" else ""
+            print(
+                f"Received {event_type} for session {session_id}"
+                + (f" tool={tool_hint}" if tool_hint else "")
+                + f" ({len(payload)} bytes)"
+            )
 
             # Create the event struct. The FrameworkEvent.data field is a fixed
             # c_char*1024 buffer inherited from the legacy C plugin (frameit.so
@@ -620,6 +640,10 @@ async def start_brain():
                 os.unlink(socket_path)
         except (FileNotFoundError, OSError):
             pass
+        try:
+            lock_fh.close()
+        except OSError:
+            pass
         _cleanup_brain_log()
 
 def _is_allowed_scan_path(scan_path: Path) -> bool:
@@ -630,14 +654,18 @@ def _is_allowed_scan_path(scan_path: Path) -> bool:
 
 
 async def dispatch(event, full_payload=None):
-    event_type = event.event_type.decode().strip('\x00')
+    event_type = event.event_type.decode(errors="replace").strip('\x00')
 
     # full_payload is the un-truncated message body the wire transport
     # delivered (pack_message/read_message already handle arbitrary sizes via
     # the "!I" big-endian length prefix). When absent (e.g. a legacy caller
     # that only has the FrameworkEvent struct), fall back to the struct's
     # 1024-byte buffer -- the old, truncating behaviour.
-    payload_str = full_payload if full_payload is not None else event.data.decode().strip('\x00')
+    payload_str = (
+        full_payload
+        if full_payload is not None
+        else event.data.decode(errors="replace").strip('\x00')
+    )
 
     # Handle tool discovery: "SCAN_TOOLS|session_id|path/to/scan"
     if event_type == "SCAN_TOOLS":
@@ -702,7 +730,7 @@ async def dispatch(event, full_payload=None):
                         # only for payloads that never looked like JSON. A
                         # malformed JSON OBJECT must NOT silently become garbage
                         # positional args (fuzz 2026-09-20 hang root cause).
-                        if "{" in args_str or '"' in args_str:
+                        if any(ch in args_str for ch in ("{", "[", '"')):
                             return json.dumps({
                                 "status": "error",
                                 "tool_id": tool_id,
@@ -820,8 +848,11 @@ async def dispatch(event, full_payload=None):
                     _identity_wrapped = None
                     _inner_agent = None
                 kind = "async" if inspect.iscoroutinefunction(tool) else "thread"
+                try:
+                    ceiling = float(os.getenv("BRAIN_EXEC_CEILING", "3600"))
+                except ValueError:
+                    ceiling = 3600.0
                 exec_id = EXECUTION_TRACKER.begin(tool_id, event.session_id, kind)
-                ceiling = float(os.getenv("BRAIN_EXEC_CEILING", "3600"))
                 try:
                     if kind == "async":
                         task = asyncio.ensure_future(
@@ -890,16 +921,21 @@ async def dispatch(event, full_payload=None):
                     if _agent_ctx is not None:
                         _agent_ctx.__exit__(None, None, None)
 
-                print(f"[+] Tool {tool_id} executed successfully: {result}")
                 # JSON status envelope — the harness parses this structurally
                 # instead of string-matching on "SUCCESS"/"ERROR".  The result
                 # is included as-is when JSON-serializable, stringified
                 # otherwise so structured callers can read typed fields.
                 try:
-                    json.dumps(result)
+                    serialized_str = json.dumps(result)
                     serializable_result = result
                 except (TypeError, ValueError):
                     serializable_result = str(result)
+                    serialized_str = json.dumps(serializable_result)
+                # Metadata-only log (full payload lives in scratch/journal).
+                print(
+                    f"[+] Tool {tool_id} ({exec_id}) succeeded "
+                    f"type={type(result).__name__} size={len(serialized_str)}B"
+                )
                 return json.dumps({
                     "status": "success",
                     "tool_id": tool_id,

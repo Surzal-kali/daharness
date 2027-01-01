@@ -391,7 +391,11 @@ class TCPListener:
             _listener_port=port,
             _auto_answer=auto_answer,
         )
-        server = await asyncio.start_server(handler, host, port)
+        try:
+            server = await asyncio.start_server(handler, host, port)
+        except Exception:
+            _sm.close(sid)
+            raise
 
         addr = server.sockets[0].getsockname()
         print(f"[*] Listening on {addr}... Press Ctrl+C to stop."
@@ -459,7 +463,9 @@ class TCPListener:
         # task, not whichever listener was opened last.  Fall back to the
         # legacy flat attr for listeners opened before this fix landed.
         cfg = self._listeners.pop(handle, None)
-        task = (cfg or {}).get("task") or getattr(self, "_server_task", None)
+        task = (cfg or {}).get("task")
+        if task is None and getattr(self, "_handle", None) == handle:
+            task = getattr(self, "_server_task", None)
         if task is not None and not task.done():
             task.cancel()
             try:
@@ -502,6 +508,7 @@ class TCPListener:
         "returned (last N). Use clear_listener_data to wipe the buffer.",
         accepted_handle_kinds=["listener"],
         next_hints=["send_to_listener"],
+        untrusted_target=True,
     )
     def read_listener(self, handle: str = "", since: float = 0.0, limit: int = 50):
         """Retrieve data received by a listener (or all listeners).

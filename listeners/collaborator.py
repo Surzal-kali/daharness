@@ -78,6 +78,7 @@ _STORE_CAP = 5000        # max in-memory callbacks kept for polling
 _ACTIVE_ID_CAP = 1000    # max minted ids tracked for redirect validation
 _MAX_REDIRECT_TO = 2048  # cap on the `to` value we will 302 to
 _MAX_LOG_HEADERS = 16    # header lines captured per callback
+_HIT_FILE_MAX_BYTES = 50 * 1024 * 1024  # cap durable collab_hits.jsonl growth
 
 
 def _detect_local_ip() -> str:
@@ -112,26 +113,43 @@ def _parse_dns_qname(data: bytes) -> str | None:
     return ".".join(labels) if labels else None
 
 
-def _build_dns_response(query: bytes, answer_ip: str) -> bytes:
-    """Build a DNS A-record response for the given query."""
-    # Header: copy query header, set QR=1 (response), AA=1, ANCOUNT=1
+def _build_dns_response(query: bytes, answer_ip: str) -> bytes | None:
+    """Build a DNS response for the given query.
+
+    Returns None on malformed questions. Only answers QTYPE=A (1) with an
+    IPv4 A record; other qtypes receive a clean NOERROR/ANCOUNT=0 reply.
+    """
+    if len(query) < 13:
+        return None
+    # Walk the QNAME safely — reject compression pointers and truncated labels.
+    q_end = 12
+    while True:
+        if q_end >= len(query):
+            return None
+        label_len = query[q_end]
+        if label_len == 0:
+            break
+        if (label_len & 0xC0) or label_len > 63 or q_end + 1 + label_len >= len(query):
+            return None
+        q_end += 1 + label_len
+    if q_end + 5 > len(query):
+        return None
+    qtype, _qclass = struct.unpack_from("!HH", query, q_end + 1)
+    question = query[12 : q_end + 5]
+
+    # Header: copy query header, set QR=1 (response), AA=1
     header = bytearray(query[:12])
     header[2] |= 0x80  # QR
     header[3] |= 0x04  # AA
     header[6] = 0
-    header[7] = 1  # ANCOUNT
-
-    # Find the end of the question section
-    q_end = 12
-    while q_end < len(query) and query[q_end] != 0:
-        q_end += query[q_end] + 1
-    q_end += 5  # null byte + QTYPE(2) + QCLASS(2)
-
-    # Answer: pointer to QNAME (0xC00C = offset 12), TYPE A, CLASS IN, TTL 60
-    answer = struct.pack("!HHHIH", 0xC00C, 1, 1, 60, 4)
-    answer += socket.inet_aton(answer_ip)
-
-    return bytes(header) + query[12:q_end] + answer
+    if qtype == 1:
+        header[7] = 1  # ANCOUNT=1
+        # Answer: pointer to QNAME (0xC00C = offset 12), TYPE A, CLASS IN, TTL 60
+        answer = struct.pack("!HHHIH", 0xC00C, 1, 1, 60, 4)
+        answer += socket.inet_aton(answer_ip)
+        return bytes(header) + question + answer
+    header[7] = 0  # ANCOUNT=0 for non-A queries (AAAA, TXT, ANY, etc.)
+    return bytes(header) + question
 
 
 # --- callback store ----------------------------------------------------------
@@ -148,21 +166,31 @@ class CallbackStore:
             self._callbacks.append(entry)
             if len(self._callbacks) > _STORE_CAP:
                 del self._callbacks[: len(self._callbacks) - _STORE_CAP]
-        self._append_jsonl(entry)
+        try:
+            loop = asyncio.get_running_loop()
+            loop.run_in_executor(None, self._append_jsonl, entry)
+        except RuntimeError:
+            self._append_jsonl(entry)
 
     @staticmethod
     def _append_jsonl(entry: dict[str, Any]) -> None:
-        """Best-effort durable evidence line under scope/ (gitignored).
+        """Best-effort durable evidence line under scope/ (gitignored, 0600).
 
         Never fatal: a full disk or read-only tree must not take down the
         listener — the in-memory store still serves collab_poll.
         """
         try:
-            hits = (resolve_workspace_root() / "scope"
-                    / "collab_hits.jsonl")
+            hits = resolve_workspace_root() / "scope" / "collab_hits.jsonl"
             hits.parent.mkdir(parents=True, exist_ok=True)
-            with hits.open("a", encoding="utf-8") as f:
+            if hits.exists() and hits.stat().st_size >= _HIT_FILE_MAX_BYTES:
+                return
+            fd = os.open(hits, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, default=str) + "\n")
+            try:
+                os.chmod(hits, 0o600)
+            except OSError:
+                pass
         except Exception:
             logging.getLogger(__name__).debug("swallowed exception in _append_jsonl", exc_info=True)
 
@@ -197,7 +225,7 @@ class _DNSProtocol(asyncio.DatagramProtocol):
             })
         try:
             response = _build_dns_response(data, self._answer_ip)
-            if self._transport:
+            if response and self._transport:
                 self._transport.sendto(response, addr)
         except Exception:
             # malformed query — log what we can, don't crash
@@ -366,29 +394,33 @@ class CollaboratorListener:
         """Start HTTP, HTTPS, and DNS servers. Returns a collab: handle."""
         loop = asyncio.get_running_loop()
 
-        # HTTP
-        self._http_server = await asyncio.start_server(
-            self._handle_http, "0.0.0.0", _HTTP_PORT,
-        )
-
-        # HTTPS (reuse certs from utils/plugins/certs)
-        ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        cert = _CERT_DIR / "cert.pem"
-        key = _CERT_DIR / "key.pem"
-        if cert.is_file() and key.is_file():
-            ssl_ctx.load_cert_chain(str(cert), str(key))
-            self._https_server = await asyncio.start_server(
-                lambda r, w: self._handle_http(r, w, proto="https"),
-                "0.0.0.0", _HTTPS_PORT,
-                ssl=ssl_ctx,
+        try:
+            # HTTP
+            self._http_server = await asyncio.start_server(
+                self._handle_http, "0.0.0.0", _HTTP_PORT,
             )
-        # If certs are missing, skip HTTPS (don't crash — HTTP + DNS still work)
 
-        # DNS
-        self._dns_transport, _ = await loop.create_datagram_endpoint(
-            lambda: _DNSProtocol(self.store, self.local_ip),
-            local_addr=("0.0.0.0", _DNS_PORT),
-        )
+            # HTTPS (reuse certs from utils/plugins/certs)
+            cert = _CERT_DIR / "cert.pem"
+            key = _CERT_DIR / "key.pem"
+            if cert.is_file() and key.is_file():
+                ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                ssl_ctx.load_cert_chain(str(cert), str(key))
+                self._https_server = await asyncio.start_server(
+                    lambda r, w: self._handle_http(r, w, proto="https"),
+                    "0.0.0.0", _HTTPS_PORT,
+                    ssl=ssl_ctx,
+                )
+            # If certs are missing, skip HTTPS (don't crash — HTTP + DNS still work)
+
+            # DNS
+            self._dns_transport, _ = await loop.create_datagram_endpoint(
+                lambda: _DNSProtocol(self.store, self.local_ip),
+                local_addr=("0.0.0.0", _DNS_PORT),
+            )
+        except Exception:
+            await self.stop()
+            raise
 
         # Background serve tasks
         self._tasks.append(asyncio.create_task(self._http_server.serve_forever()))
@@ -420,11 +452,14 @@ class CollaboratorListener:
         if self._http_server:
             self._http_server.close()
             await self._http_server.wait_closed()
+            self._http_server = None
         if self._https_server:
             self._https_server.close()
             await self._https_server.wait_closed()
+            self._https_server = None
         if self._dns_transport:
             self._dns_transport.close()
+            self._dns_transport = None
 
         # Minted ids die with the listener — /r/<id> stops 302ing.
         self.active_ids.clear()
@@ -506,8 +541,9 @@ async def collab_start():
             f"Collaborator already running (handle: {_collab._handle}). "
             "Use collab_generate for callback URLs, collab_poll to check results."
         )
-    _collab = CollaboratorListener()
-    handle = await _collab.start()
+    listener = CollaboratorListener()
+    handle = await listener.start()
+    _collab = listener
     domain_note = (
         f"Domain: {_PUBLIC_BASE_URL} (public mode; lab DNS "
         f"*.{_COLLAB_DOMAIN} still answers locally). "
@@ -556,6 +592,7 @@ def collab_generate():
     "whose qname (DNS), host, or path (HTTP) contains that id are returned, "
     "giving per-payload correlation without eyeballing every qname.",
     next_hints=["report_finding"],
+    untrusted_target=True,
 )
 def collab_poll(since: float = 0.0, id: str = ""):
     """Poll for OOB callbacks received since the given Unix timestamp.
@@ -595,14 +632,15 @@ async def collab_stop(handle: str = ""):
                 listener. If omitted, stops the current singleton.
     """
     global _collab
-    if _collab is None:
+    c = _collab
+    if c is None:
         return "Collaborator not running."
-    if handle and _collab._handle and handle != _collab._handle:
+    if handle and c._handle and handle != c._handle:
         return (
             f"Refusing to stop: handle {handle!r} does not match the current "
-            f"listener's handle {_collab._handle!r}. This handle may be stale "
+            f"listener's handle {c._handle!r}. This handle may be stale "
             "from a previous session."
         )
-    msg = await _collab.stop()
     _collab = None
+    msg = await c.stop()
     return msg

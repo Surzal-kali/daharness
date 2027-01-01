@@ -79,6 +79,31 @@ def _descendants(pid: int) -> set:
         return set()
 
 
+def _is_zombie(pid: int) -> bool:
+    """True if ``pid`` is a zombie (already exited, awaiting wait())."""
+    if psutil is not None:
+        try:
+            return psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+        except Exception:
+            return False
+    try:
+        with open(f"/proc/{pid}/stat") as fh:
+            after = fh.read().rsplit(") ", 1)[-1].split()
+        return after[0] == "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def _pid_create_time(pid: int) -> float | None:
+    """Return process start timestamp (for PID-reuse fencing), or None."""
+    if psutil is not None:
+        try:
+            return float(psutil.Process(pid).create_time())
+        except Exception:
+            return None
+    return None
+
+
 class ExecutionTracker:
     """Registry of the Brain's running tool executions."""
 
@@ -91,35 +116,40 @@ class ExecutionTracker:
 
     def begin(self, tool_id: str, session_id: Any, kind: str) -> str:
         """Register an execution; returns its exec_id (E-N)."""
+        baseline = _descendants(os.getpid())
+        started = time.time()
         with self._lock:
             self._counter += 1
             exec_id = f"E-{self._counter}"
-        self._running[exec_id] = {
-            "tool_id": tool_id,
-            "session": str(session_id),
-            "kind": kind,  # "async" (cancellable Task) | "thread" (executor)
-            "started": time.time(),
-            # Descendant PIDs at start: at kill time, children NOT in this
-            # snapshot are attributed to this execution (baseline-diff).
-            "baseline_pids": _descendants(os.getpid()),
-            "task": None,
-            "future": None,
-            "status": "running",
-        }
+            self._running[exec_id] = {
+                "tool_id": tool_id,
+                "session": str(session_id),
+                "kind": kind,  # "async" (cancellable Task) | "thread" (executor)
+                "started": started,
+                # Descendant PIDs at start: at kill time, children NOT in this
+                # snapshot are attributed to this execution (baseline-diff).
+                "baseline_pids": baseline,
+                "task": None,
+                "future": None,
+                "status": "running",
+            }
         return exec_id
 
     def attach_task(self, exec_id: str, task: "asyncio.Task") -> None:
-        info = self._running.get(exec_id)
-        if info is not None:
-            info["task"] = task
+        with self._lock:
+            info = self._running.get(exec_id)
+            if info is not None:
+                info["task"] = task
 
     def attach_future(self, exec_id: str, future: Any) -> None:
-        info = self._running.get(exec_id)
-        if info is not None:
-            info["future"] = future
+        with self._lock:
+            info = self._running.get(exec_id)
+            if info is not None:
+                info["future"] = future
 
     def finish(self, exec_id: str) -> None:
-        self._running.pop(exec_id, None)
+        with self._lock:
+            self._running.pop(exec_id, None)
 
     def set_caller_session(self, session_id: Any) -> None:
         CURRENT_SESSION.set(str(session_id))
@@ -128,18 +158,19 @@ class ExecutionTracker:
 
     def list_executions(self) -> dict[str, Any]:
         now = time.time()
-        executions = []
-        for exec_id, info in sorted(self._running.items()):
-            executions.append(
-                {
-                    "exec_id": exec_id,
-                    "tool_id": info["tool_id"],
-                    "session": info["session"],
-                    "kind": info["kind"],
-                    "age_s": round(now - info["started"], 1),
-                    "status": info["status"],
-                }
-            )
+        with self._lock:
+            snapshot = sorted(self._running.items())
+        executions = [
+            {
+                "exec_id": exec_id,
+                "tool_id": info["tool_id"],
+                "session": info["session"],
+                "kind": info["kind"],
+                "age_s": round(now - info["started"], 1),
+                "status": info["status"],
+            }
+            for exec_id, info in snapshot
+        ]
         return {"executions": executions, "count": len(executions)}
 
     # --- kill ----------------------------------------------------------------
@@ -157,7 +188,11 @@ class ExecutionTracker:
           the executor thread is abandoned (Python cannot force-kill threads).
         - same-session only unless force=True (operator-level).
         """
-        info = self._running.get(exec_id)
+        with self._lock:
+            info = self._running.get(exec_id)
+            other_starts = [
+                v["started"] for k, v in self._running.items() if k != exec_id
+            ]
         if info is None:
             return {
                 "status": "Failed",
@@ -184,6 +219,7 @@ class ExecutionTracker:
             "cancel_observed": None,
             "children_sigterm": [],
             "children_sigkill": [],
+            "ambiguous_children_skipped": [],
             "abandoned_thread": False,
         }
 
@@ -195,21 +231,44 @@ class ExecutionTracker:
             verdict["cancel_observed"] = bool(done)
 
         # Kill child processes this execution spawned (baseline diff).
+        # Guard against two hazards:
+        #   1) Collateral kill: if another execution is active and started
+        #      at/before the child's create_time, ownership is ambiguous —
+        #      skip it and report instead of killing a sibling tool's child.
+        #   2) PID reuse: fence SIGKILL against the create_time recorded
+        #      before SIGTERM, and skip already-exited zombies.
         baseline = set(info.get("baseline_pids") or ())
-        new_children = sorted(_descendants(os.getpid()) - baseline)
-        for pid in new_children:
+        candidates = sorted(_descendants(os.getpid()) - baseline)
+        earliest_other = min(other_starts) if other_starts else None
+        tracked_children: list[tuple[int, float | None]] = []
+        for pid in candidates:
+            if _is_zombie(pid):
+                continue
+            ctime = _pid_create_time(pid)
+            if earliest_other is not None:
+                # Without psutil create_time we cannot prove ownership when
+                # another execution overlaps, so err on the side of safety.
+                if ctime is None or ctime >= earliest_other:
+                    verdict["ambiguous_children_skipped"].append(pid)
+                    continue
             try:
                 os.kill(pid, signal.SIGTERM)
                 verdict["children_sigterm"].append(pid)
+                tracked_children.append((pid, ctime))
             except OSError:
                 pass
-        if new_children:
+        if tracked_children:
             await asyncio.sleep(KILL_GRACE_S)
-            for pid in new_children:
+            for pid, orig_ctime in tracked_children:
+                if _is_zombie(pid):
+                    continue
                 alive = False
                 if psutil is not None:
                     try:
-                        alive = psutil.Process(pid).is_running()
+                        proc = psutil.Process(pid)
+                        if orig_ctime is not None and proc.create_time() != orig_ctime:
+                            continue  # PID was reused by an unrelated process
+                        alive = proc.is_running()
                     except Exception:
                         alive = False
                 else:
@@ -226,12 +285,14 @@ class ExecutionTracker:
             fut.cancel()
             verdict["abandoned_thread"] = True
 
-        self._running.pop(exec_id, None)
+        with self._lock:
+            self._running.pop(exec_id, None)
         verdict["status"] = "Success"
         logger.warning(
-            "[EXEC_KILL] %s %s session=%s reason=%s sigterm=%s sigkill=%s abandoned_thread=%s",
+            "[EXEC_KILL] %s %s session=%s reason=%s sigterm=%s sigkill=%s skipped=%s abandoned_thread=%s",
             exec_id, info["tool_id"], info["session"], reason or "manual kill",
             verdict["children_sigterm"], verdict["children_sigkill"],
+            verdict["ambiguous_children_skipped"],
             verdict["abandoned_thread"],
         )
         return verdict

@@ -204,3 +204,183 @@ def test_raw_scan_cpp_compiles_cleanly_and_validates_inputs(tmp_path):
     assert lib.raw_syn_scan(b"not-an-ip", b"127.0.0.1", 80, 100) == -1
     assert lib.raw_syn_scan(b"127.0.0.1", b"127.0.0.1", 0, 100) == -1
     assert lib.raw_syn_scan(b"127.0.0.1", b"127.0.0.1", 80, 0) == -1
+
+
+# --- Batch 2 regression tests -------------------------------------------------
+
+def test_brain_control_blocks_force_for_non_operator():
+    import listeners.brain_control as bc
+    import listeners.execution_tracker as et
+
+    tok = et.CURRENT_SESSION.set("42")
+    try:
+        res = asyncio.run(bc.kill_tool_execution("E-999", force=True))
+        assert res["status"] == "Failed"
+        assert "operator-only" in res["error"]
+    finally:
+        et.CURRENT_SESSION.reset(tok)
+
+
+def test_execution_tracker_skips_ambiguous_sibling_child(monkeypatch):
+    import listeners.execution_tracker as et
+
+    tracker = et.ExecutionTracker()
+    killed = []
+    monkeypatch.setattr(et, "_descendants", lambda _pid: set())
+    e1 = tracker.begin("tool.a", "1", "async")
+    e2 = tracker.begin("tool.b", "2", "async")
+    # Simulate a child spawned AFTER e2 started
+    monkeypatch.setattr(et, "_descendants", lambda _pid: {55555})
+    monkeypatch.setattr(et, "_is_zombie", lambda _pid: False)
+    monkeypatch.setattr(et, "_pid_create_time", lambda _pid: tracker._running[e2]["started"] + 0.1)
+    monkeypatch.setattr(et.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+
+    tok = et.CURRENT_SESSION.set("1")
+    try:
+        verdict = asyncio.run(tracker.kill(e1))
+    finally:
+        et.CURRENT_SESSION.reset(tok)
+        tracker.finish(e2)
+
+    assert verdict["status"] == "Success"
+    assert verdict["ambiguous_children_skipped"] == [55555]
+    assert killed == []
+
+
+def test_call_tool_rejects_malformed_json_list_and_logs_metadata_only(capsys):
+    secret = "SUPER_SECRET_PASSWORD_12345"
+    tb.registry.register("test.echo_secret", lambda: {"pw": secret}, "d")
+    try:
+        bad_payload = "test.echo_secret|[1, 2"
+        ev_bad = _make_event("CALL_TOOL", bad_payload)
+        out_bad = json.loads(asyncio.run(tb.dispatch(ev_bad, full_payload=bad_payload)))
+        assert out_bad["status"] == "error"
+        assert "Malformed arguments" in out_bad["error"]
+
+        ok_payload = "test.echo_secret|{}"
+        ev_ok = _make_event("CALL_TOOL", ok_payload)
+        out_ok = json.loads(asyncio.run(tb.dispatch(ev_ok, full_payload=ok_payload)))
+        assert out_ok["status"] == "success"
+        captured = capsys.readouterr().out
+        assert secret not in captured
+    finally:
+        tb.registry.tools.pop("test.echo_secret", None)
+        tb.registry.metadata.pop("test.echo_secret", None)
+
+
+def test_call_tool_bad_ceiling_env_does_not_leak_tracker(monkeypatch):
+    monkeypatch.setenv("BRAIN_EXEC_CEILING", "not-a-number")
+    tb.registry.register("test.ceiling_env", lambda: "ok", "d")
+    try:
+        before = tb.EXECUTION_TRACKER.list_executions()["count"]
+        payload = "test.ceiling_env|{}"
+        ev = _make_event("CALL_TOOL", payload)
+        out = json.loads(asyncio.run(tb.dispatch(ev, full_payload=payload)))
+        assert out["status"] == "success"
+        after = tb.EXECUTION_TRACKER.list_executions()["count"]
+        assert after == before
+    finally:
+        tb.registry.tools.pop("test.ceiling_env", None)
+        tb.registry.metadata.pop("test.ceiling_env", None)
+
+
+def test_dispatch_tolerates_invalid_utf8_struct_bytes():
+    ev = tb.FrameworkEvent()
+    ev.event_type = b"\xff\xfe"
+    ev.session_id = 1
+    ev.data = b"\xff\xfe"
+    ev.data_len = 2
+    assert asyncio.run(tb.dispatch(ev)) is None
+
+
+def test_untrusted_target_set_on_listener_and_collab_poll():
+    assert getattr(listening.TCPListener.read_listener, "_untrusted_target", False) is True
+    assert getattr(collab.collab_poll, "_untrusted_target", False) is True
+
+
+def test_open_listener_closes_session_when_bind_fails(monkeypatch):
+    tl = listening.TCPListener()
+    before_ids = set(listening._sm.list_sessions()) if hasattr(listening._sm, "list_sessions") else None
+
+    async def _fail_start(*_a, **_kw):
+        raise OSError("address already in use")
+
+    monkeypatch.setattr(asyncio, "start_server", _fail_start)
+    with pytest.raises(OSError, match="address already in use"):
+        asyncio.run(tl.open_listener("127.0.0.1", 0))
+
+    if before_ids is not None:
+        assert set(listening._sm.list_sessions()) == before_ids
+
+
+def test_dns_response_handles_qtypes_and_rejects_malformed():
+    def _dns_query(name: str, qtype: int) -> bytes:
+        hdr = struct.pack("!HHHHHH", 0xABCD, 0x0100, 1, 0, 0, 0)
+        q = b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\x00"
+        return hdr + q + struct.pack("!HH", qtype, 1)
+
+    a_resp = collab._build_dns_response(_dns_query("x.oob.lab", 1), "10.0.0.1")
+    assert a_resp is not None and struct.unpack_from("!H", a_resp, 6)[0] == 1
+
+    aaaa_resp = collab._build_dns_response(_dns_query("x.oob.lab", 28), "10.0.0.1")
+    assert aaaa_resp is not None and struct.unpack_from("!H", aaaa_resp, 6)[0] == 0
+
+    # Compression pointer in question section -> rejected
+    bad = struct.pack("!HHHHHH", 1, 0x0100, 1, 0, 0, 0) + b"\xc0\x0c\x00\x01\x00\x01"
+    assert collab._build_dns_response(bad, "10.0.0.1") is None
+
+
+def test_collab_append_jsonl_creates_0600_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(collab, "resolve_workspace_root", lambda: tmp_path)
+    collab.CallbackStore._append_jsonl({"proto": "http", "path": "/x"})
+    hits = tmp_path / "scope" / "collab_hits.jsonl"
+    assert hits.is_file()
+    assert (hits.stat().st_mode & 0o777) == 0o600
+
+
+def test_nbss_read_handles_eof_and_4byte_0x82_and_24bit_len():
+    import socket
+
+    s1, s2 = socket.socketpair()
+    try:
+        # 0x81 session request followed by truncated EOF -> returns None (no infinite loop)
+        s2.sendall(b"\x81\x00\x00\x10" + b"ABC")
+        s2.shutdown(socket.SHUT_WR)
+        assert responder.SMB2CaptureSink._read_nbss(s1) is None
+    finally:
+        s1.close()
+        s2.close()
+
+    s1, s2 = socket.socketpair()
+    try:
+        # Valid 0x81 then 0x00 direct-hosted message -> sends 4-byte 0x82 0x00 0x00 0x00
+        s2.sendall(b"\x81\x00\x00\x04abcd" + b"\x00\x00\x00\x04PING")
+        s2.shutdown(socket.SHUT_WR)
+        assert responder.SMB2CaptureSink._read_nbss(s1) == b"PING"
+        assert s2.recv(4) == b"\x82\x00\x00\x00"
+    finally:
+        s1.close()
+        s2.close()
+
+    s1, s2 = socket.socketpair()
+    try:
+        # Oversized NBSS frame -> rejected
+        s2.sendall(b"\x00\x7f\x00\x00")
+        assert responder.SMB2CaptureSink._read_nbss(s1) is None
+    finally:
+        s1.close()
+        s2.close()
+
+
+def test_read_captures_zero_limit_returns_empty(monkeypatch, tmp_path):
+    cap = tmp_path / "captures.jsonl"
+    cap.write_text('{"a": 1}\n{"a": 2}\n', encoding="utf-8")
+    monkeypatch.setattr(responder, "capture_file", lambda: cap)
+    assert responder._read_captures(0) == []
+    assert responder._read_captures(-5) == []
+    assert len(responder._read_captures(1)) == 1
+
+
+def test_four45_capable_respects_custom_port():
+    ok, why = responder._four45_capable(bind_ip="127.0.0.1", port=0)
+    assert ok is True, why
