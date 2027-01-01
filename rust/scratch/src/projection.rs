@@ -441,13 +441,12 @@ mod tests {
 
     #[test]
     fn empty_filter_pattern_does_not_override_regex() {
-        let re = compile_regex("match").unwrap();
         let (out, meta) = project(
             json!({"rows": ["nope", "match-1", "skip"]}),
             0,
             0,
             Some(""),
-            Some(&re),
+            Some("match"),
             0,
         );
         assert_eq!(out["rows"], json!(["match-1"]));

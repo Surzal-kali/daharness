@@ -163,10 +163,7 @@ pub fn search_frames<P: AsRef<std::path::Path>>(
         }
     };
 
-    loop {
-        let Some(rec) = reader.next_record().map_err(|e| e.to_string())? else {
-            break;
-        };
+    while let Some(rec) = reader.next_record().map_err(|e| e.to_string())? {
         let view = dissect_frame_linktype(&rec.data, linktype);
         let is_match = frame_matches(&view, filter_lower.as_deref(), re.as_ref());
         let bf = BufferedFrame {
