@@ -52,9 +52,9 @@ def _cors_verdict(acao: str | None, acac: str | None, origin_sent: str) -> tuple
     """Pure verdict fn: (verdict, severity_hint) from response headers."""
     if not acao:
         return "no_access_control_allow_origin", "clean"
-    # BUG [ ]: Substring check matches "null" inside "nullable.example.com" and attacker suffixes; use exact case-insensitive match.
-    reflected = origin_sent in acao
-    wildcard = "*" in acao
+    acao_norm = acao.strip().lower()
+    reflected = acao_norm == origin_sent.strip().lower()
+    wildcard = acao_norm == "*"
     credentialed = (acac or "").strip().lower() == "true"
     if reflected and credentialed:
         return (

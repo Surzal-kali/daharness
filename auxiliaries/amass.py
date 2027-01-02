@@ -566,12 +566,11 @@ def amass_status(job_id):
     poll = poll_job(job_id, tool_name="amass")
     status = poll.get("status", "unknown")
 
-    # BUG [ ]: job_store returns status="failed" on timeout/non-zero exit; gating on != "done" skips home-DB/CT retrieval.
-    if status != "done":
-        # Still running — return the poll result as-is.
+    if status not in ("done", "failed"):
+        # Still running (or unknown) — return the poll result as-is.
         return poll
 
-    # --- Job is done: retrieve names (once, cache the result) ---
+    # --- Job is done (or exited/timed out): retrieve names (once, cache) ---
     if not meta["retrieved"]:
         domain = meta["domain"]
         names = _get_names(domain)
@@ -585,7 +584,7 @@ def amass_status(job_id):
     if not names:
         result = {
             "job_id": job_id,
-            "status": "done",
+            "status": "failed" if status == "failed" else "done",
             "subdomains": [],
             "note": (
                 "amass returned no subdomains and all free CT sources "
@@ -610,6 +609,7 @@ def amass_status(job_id):
         resp = {
             "job_id": job_id,
             "status": "done",
+            "job_status": status,
             "subdomains": names,
             "total_discovered": len(names),
             "elapsed": poll.get("elapsed"),
@@ -626,11 +626,12 @@ def amass_status(job_id):
 
     in_patterns, out_patterns = scope
     in_scope = [s for s in names if _in_scope(s, in_patterns, out_patterns)]
-    # TODO [ ]: Convert in_scope to a set to avoid O(N*M) list membership scans on large domains.
-    out_of_scope = [s for s in names if s not in in_scope]
+    in_scope_set = set(in_scope)
+    out_of_scope = [s for s in names if s not in in_scope_set]
     return {
         "job_id": job_id,
         "status": "done",
+        "job_status": status,
         "subdomains": in_scope,
         "out_of_scope": out_of_scope,
         "total_discovered": len(names),
@@ -943,12 +944,11 @@ def subdomain_enum_status(job_id):
     poll = poll_job(job_id, tool_name="amass")
     status = poll.get("status", "unknown")
 
-    # BUG [ ]: job_store returns status="failed" on timeout/non-zero exit; gating on != "done" skips home-DB/CT retrieval.
-    if status != "done":
-        # Still running — return the poll result as-is.
+    if status not in ("done", "failed"):
+        # Still running (or unknown) — return the poll result as-is.
         return poll
 
-    # --- Job is done: retrieve names (once, cache the result) ---
+    # --- Job is done (or exited/timed out): retrieve names (once, cache) ---
     if not meta["retrieved"]:
         domain = meta["domain"]
         names = _get_names(domain)
@@ -961,7 +961,7 @@ def subdomain_enum_status(job_id):
     if not names:
         return {
             "job_id": job_id,
-            "status": "done",
+            "status": "failed" if status == "failed" else "done",
             "subdomains": [],
             "alive": [],
             "out_of_scope": [],
@@ -994,8 +994,8 @@ def subdomain_enum_status(job_id):
     else:
         in_patterns, out_patterns = scope
         in_scope = [s for s in names if _in_scope(s, in_patterns, out_patterns)]
-        # TODO [ ]: Convert in_scope to a set to avoid O(N*M) list membership scans on large domains.
-        out_of_scope = [s for s in names if s not in in_scope]
+        in_scope_set = set(in_scope)
+        out_of_scope = [s for s in names if s not in in_scope_set]
         scope_warning = None
 
     # DNS resolution (alive check) — only on in-scope subs.
@@ -1020,9 +1020,10 @@ def subdomain_enum_status(job_id):
     alive = [r["host"] for r in resolved if r["alive"] and not r["oos"]]
     alive_oos = [r["host"] for r in resolved if r["alive"] and r["oos"]]
 
-    return {
+    result = {
         "job_id": job_id,
         "status": "done",
+        "job_status": status,
         "subdomains": in_scope,
         "alive": alive,
         "alive_oos": alive_oos,
@@ -1036,7 +1037,6 @@ def subdomain_enum_status(job_id):
         "elapsed": poll.get("elapsed"),
         "timed_out": poll.get("timed_out", False),
     }
-    # BUG [ ]: Unreachable dead code referencing undefined `result` — silently drops scope_warning from subdomain_enum_status.
     if scope_warning:
         result["warning"] = scope_warning
     return result

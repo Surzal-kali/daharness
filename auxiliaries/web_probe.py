@@ -262,10 +262,10 @@ def probe_web(
             "batch the run.",
         }
 
-    # BUG [ ]: Upfront check_scan(targets) treats space-separated URLs as one spec; validate each parsed entry individually.
-    _sc_ok, _sc_reason = check_scan(targets)
-    if not _sc_ok:
-        raise ScopeGateError(f"scope gate: {_sc_reason}")
+    for entry in entries:
+        _sc_ok, _sc_reason = check_scan(entry)
+        if not _sc_ok:
+            raise ScopeGateError(f"scope gate: {_sc_reason} ({entry})")
 
     jobs: list[str] = []
     for entry in entries:
@@ -281,8 +281,8 @@ def probe_web(
     results: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     skipped_deadline = 0
-    # BUG [ ]: On wall_cap TimeoutError, context manager calls pool.shutdown(wait=True), stalling past wall_cap.
-    with ThreadPoolExecutor(max_workers=max(1, min(threads, 96))) as pool:
+    pool = ThreadPoolExecutor(max_workers=max(1, min(threads, 96)))
+    try:
         futs = {pool.submit(_fetch_one, u, timeout, insecure): u for u in jobs}
         try:
             for fut in as_completed(futs, timeout=max(1.0, float(wall_cap))):
@@ -293,12 +293,13 @@ def probe_web(
                 else:
                     errors.append({"url": url, "error": err or "unknown"})
         except TimeoutError:
-            # Wall cap hit: keep what completed; the remainder is counted below.
-            pass
-        for fut in futs:
-            if not fut.done():
-                skipped_deadline += 1
-        skipped_deadline += len(jobs) - len(results) - len(errors) - skipped_deadline
+            # Wall cap hit: keep what completed; cancel queued futures and do not block.
+            for fut in futs:
+                if not fut.done():
+                    fut.cancel()
+        skipped_deadline = len(jobs) - len(results) - len(errors)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     alive = [r for r in results if 0 < (r.get("status") or 0) < 600]
     return {

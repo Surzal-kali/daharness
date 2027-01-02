@@ -64,7 +64,7 @@ from utils.job_store import (
 _DEFERRED_PARSERS: list[tuple[str, Callable[[str], dict[str, Any]]]] = []
 
 
-def register_verdict_parser(tool_name: str, parser: Callable[[str], dict[str, Any]]) -> None:
+def register_verdict_parser(tool_name: str, parser: Callable[..., dict[str, Any]]) -> None:
     """Register a verdict parser for a tool used by ``poll_job``.
 
     Called by tool modules at import time (module-level, after the parser
@@ -103,7 +103,7 @@ def launch_job(
     tool_name: str,
     timeout: float = 1800.0,
     log_dir: str | None = None,
-    verdict_parser: Callable[[str], dict[str, Any]] | None = None,
+    verdict_parser: Callable[..., dict[str, Any]] | None = None,
     env: dict[str, str] | None = None,
     agent_id: str | None = None,
     target: str | None = None,

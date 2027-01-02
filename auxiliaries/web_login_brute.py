@@ -37,6 +37,7 @@ from typing import Any
 import requests
 
 from constants import framework_tool
+from utils.gated_http import gated_request
 from utils.scope_gate import check_scan, ScopeGateError
 
 MAX_ATTEMPTS_CAP = 5000
@@ -68,10 +69,40 @@ def _gate(url: str) -> None:
         raise ScopeGateError(f"scope gate: {reason}")
 
 
-def _origin(url: str) -> str:
+def _origin(url: str, host_header: str = "") -> str:
     from urllib.parse import urlparse
     p = urlparse(url)
-    return f"{p.scheme}://{p.netloc}"
+    netloc = host_header.strip() if host_header else p.netloc
+    return f"{p.scheme}://{netloc}"
+
+
+def _is_login_redirect_failure(location: str, post_url: str, referer: str) -> bool:
+    """Return True if a 3xx Location looks like a bounce back to the login form."""
+    if not location:
+        return False
+    from urllib.parse import parse_qsl, urljoin, urlparse
+    target = urlparse(urljoin(post_url, location))
+    query_items = parse_qsl(target.query, keep_blank_values=True)
+    for k, v in query_items:
+        kl = k.lower()
+        vl = v.lower()
+        if kl in {"err", "error", "fail", "failed", "invalid", "denied"}:
+            return True
+        if kl == "auth" and vl in {"0", "false", "fail", "failed"}:
+            return True
+    target_path = target.path.rstrip("/") or "/"
+    for ref in (post_url, referer):
+        if not ref:
+            continue
+        rp = urlparse(ref)
+        ref_path = rp.path.rstrip("/") or "/"
+        if (
+            target.netloc.lower() == rp.netloc.lower()
+            and target_path == ref_path
+            and target_path != "/"
+        ):
+            return True
+    return False
 
 
 def _host_headers(host_header: str) -> dict[str, str] | None:
@@ -182,10 +213,15 @@ def web_login_probe(url: str, timeout: float = 8.0, insecure: bool = False,
         # disabled the body is a bare 3xx stub with no <form>, which is the
         # root cause of "no forms available" refusals.  The BRUTE POST stays
         # redirect-locked (3xx = success oracle); this GET is discovery only.
-        r = s.get(url, headers=_host_headers(host_header),
-                  timeout=float(timeout), verify=not insecure,
-                  # BUG [ ]: Direct Session.get/post bypasses per-hop redirect and form-action scope-gate checks (use gated_get + _gate(post_url)).
-                  allow_redirects=True)
+        r, _hops = gated_request(
+            "GET",
+            url,
+            headers=_host_headers(host_header),
+            timeout=(5.0, float(timeout)),
+            verify=not insecure,
+            allow_redirects=True,
+            session=s,
+        )
         form = _extract_form(r.text)
         redirected = r.url != url
         action_url = _resolve_action(r.url, form["action"])
@@ -200,6 +236,8 @@ def web_login_probe(url: str, timeout: float = 8.0, insecure: bool = False,
             f"username field candidates: {form['username_fields']}\n"
             f"cookies: {s.cookies.get_dict()}"
         )
+    except ScopeGateError:
+        raise
     except Exception as e:
         return f"web_login_probe error: {e}"
 
@@ -215,8 +253,7 @@ def web_login_brute(url: str, username: str,
                     wordlist: str = "", max_attempts: int = 500,
                     rate: float = 10.0, timeout: float = 8.0,
                     insecure: bool = False, success_marker: str = "",
-                    # BUG [ ]: fail_marker is accepted but never checked; any 3xx (even /login?err=1) triggers a false HIT; Origin ignores host_header.
-    fail_marker: str = "",
+                    fail_marker: str = "",
                     success_statuses: str = "301,302,303,307,308",
                     host_header: str = ""):
     """POST-brute a login form for one username.
@@ -259,10 +296,15 @@ def web_login_brute(url: str, username: str,
         # "does not look like a login form" refusal — the "no forms
         # available" symptom.  The BRUTE POST below stays redirect-locked
         # (3xx = success oracle); this GET is discovery only.
-        r = s.get(url, headers=_host_headers(host_header),
-                  timeout=float(timeout), verify=not insecure,
-                  # BUG [ ]: Direct Session.get/post bypasses per-hop redirect and form-action scope-gate checks (use gated_get + _gate(post_url)).
-                  allow_redirects=True)
+        r, _hops = gated_request(
+            "GET",
+            url,
+            headers=_host_headers(host_header),
+            timeout=(5.0, float(timeout)),
+            verify=not insecure,
+            allow_redirects=True,
+            session=s,
+        )
         form = _extract_form(r.text)
         if not form["hidden"] and not form["action"] and "<form" not in r.text.lower():
             # Rich diagnostic: tell the operator WHY no form was found so
@@ -282,11 +324,13 @@ def web_login_brute(url: str, username: str,
         # Resolve the form action relative to the (possibly redirected) page
         # URL.  Many forms POST to a different endpoint than the page URL.
         post_url = _resolve_action(r.url, form["action"])
+        _gate(post_url)
         referer = r.url
-        origin = _origin(r.url)
+        origin = _origin(r.url, host_header)
         success_set = {int(x) for x in str(success_statuses).split(",") if x.strip()}
         started = time.monotonic()
         fired = 0
+        body = ""
         with open(wl_path, encoding="latin-1", errors="replace") as fh:
             for i, line in enumerate(fh):
                 if fired >= attempts_cap:
@@ -315,10 +359,19 @@ def web_login_brute(url: str, username: str,
                     return f"web_login_brute error after {fired} attempts: {e}"
                 fired += 1
                 body = r.text or ""
-                hit = (int(r.status_code) in success_set
-                       or (success_marker and success_marker in body))
+                loc = r.headers.get("Location", "")
+                if fail_marker and fail_marker in body:
+                    hit = False
+                elif success_marker and success_marker in body:
+                    hit = True
+                elif int(r.status_code) in success_set:
+                    if 300 <= int(r.status_code) < 400:
+                        hit = not _is_login_redirect_failure(loc, post_url, referer)
+                    else:
+                        hit = True
+                else:
+                    hit = False
                 if hit:
-                    loc = r.headers.get("Location", "")
                     return (
                         f"web_login_brute HIT after {fired} attempt(s): "
                         f"{username} / {candidate}\n"
@@ -327,7 +380,6 @@ def web_login_brute(url: str, username: str,
                     )
         elapsed = time.monotonic() - started
         csrf_note = ""
-        # BUG [ ]: UnboundLocalError on `body` when the wordlist is empty/blank-only (initialize body = "" before loop).
         if "csrf" in body.lower() and fired > 1:
             csrf_note = (" NOTE: 'csrf' appears in failure bodies — if the app "
                          "rotates the token per request, v2 needs a form "
@@ -366,10 +418,15 @@ def web_login_test(url: str, username: str, password: str,
     _gate(url)
     try:
         s = requests.Session()
-        r = s.get(url, headers=_host_headers(host_header),
-                  timeout=float(timeout), verify=not insecure,
-                  # BUG [ ]: Direct Session.get/post bypasses per-hop redirect and form-action scope-gate checks (use gated_get + _gate(post_url)).
-                  allow_redirects=True)
+        r, _hops = gated_request(
+            "GET",
+            url,
+            headers=_host_headers(host_header),
+            timeout=(5.0, float(timeout)),
+            verify=not insecure,
+            allow_redirects=True,
+            session=s,
+        )
         form = _extract_form(r.text)
         if not form["hidden"]:
             return ("web_login_test error: no hidden fields found — "
@@ -377,12 +434,13 @@ def web_login_test(url: str, username: str, password: str,
                     f"{f' (redirected to {r.url})' if r.url != url else ''}"
                     f". Run web_login_probe on the URL to inspect the page.")
         post_url = _resolve_action(r.url, form["action"])
+        _gate(post_url)
         data = dict(form["hidden"])
         data[username_field] = username
         data[password_field] = password
         r = s.post(post_url, data=data, timeout=float(timeout), verify=not insecure,
                    allow_redirects=False,
-                   headers={"Referer": r.url, "Origin": _origin(r.url),
+                   headers={"Referer": r.url, "Origin": _origin(r.url, host_header),
                             **(_host_headers(host_header) or {})})
         return (
             f"web_login_test {url} user={username!r}\n"
@@ -391,5 +449,7 @@ def web_login_test(url: str, username: str, password: str,
             f"len={len(r.text)}\n"
             f"body head: {r.text[:300]!r}"
         )
+    except ScopeGateError:
+        raise
     except Exception as e:
         return f"web_login_test error: {e}"

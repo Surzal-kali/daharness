@@ -145,8 +145,9 @@ class BurpMCPClient:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread: threading.Thread | None = None
         self._connected = False
-        # HACK [ ]: Dead lock — guard _ensure_loop() with this lock and run SSE session lifetime in one owner task (fixes cross-task anyio cancel-scope teardown).
-        self._connect_lock = threading.Lock()  # guards get_instance-style reentry
+        self._owner_task: asyncio.Task | None = None
+        self._stop_event: asyncio.Event | None = None
+        self._connect_lock = threading.Lock()  # guards _ensure_loop() creation
         # Async connect serialization, created lazily on the background loop
         # (asyncio.Lock binds to the running loop on first use). Without this,
         # concurrent _ensure_connected() callers each tear down the session
@@ -165,14 +166,15 @@ class BurpMCPClient:
         before we enter the ``sse_client`` context manager.  We run it in a
         daemon thread so it persists across sync tool calls.
         """
-        if self._loop is not None and not self._loop.is_closed():
+        with self._connect_lock:
+            if self._loop is not None and not self._loop.is_closed():
+                return self._loop
+            self._loop = asyncio.new_event_loop()
+            self._loop_thread = threading.Thread(
+                target=self._run_loop, daemon=True, name="burp-mcp-loop"
+            )
+            self._loop_thread.start()
             return self._loop
-        self._loop = asyncio.new_event_loop()
-        self._loop_thread = threading.Thread(
-            target=self._run_loop, daemon=True, name="burp-mcp-loop"
-        )
-        self._loop_thread.start()
-        return self._loop
 
     def _run_loop(self) -> None:
         assert self._loop is not None
@@ -237,75 +239,94 @@ class BurpMCPClient:
 
     # -- connection lifecycle ----------------------------------------------
 
-    async def _connect(self) -> None:
-        """Open the SSE transport + ClientSession and run ``initialize()``.
+    async def _session_owner(
+        self,
+        ready_fut: asyncio.Future,
+        stop_event: asyncio.Event,
+    ) -> None:
+        """Own the SSE + ClientSession AsyncExitStack in a single asyncio task.
 
-        Uses an ``AsyncExitStack`` so we can keep the context managers alive
-        across calls (they're async context managers, not plain objects).
-        On failure, the stack is torn down so a retry starts clean.
+        ``anyio`` requires cancel scopes to be entered and exited in the same
+        task; keeping both enter and ``aclose()`` inside this coroutine prevents
+        cross-task teardown errors during reconnect or timeout cancellation.
         """
         from contextlib import AsyncExitStack
         from mcp.client.sse import sse_client
         from mcp.client.session import ClientSession
 
-        # Tear down any stale session first.
-        await self._disconnect()
-
         stack = AsyncExitStack()
         try:
-            # Bound the ENTIRE connect (SSE handshake + ClientSession +
-            # initialize()). The BApp can accept the TCP/SSE connection and
-            # emit its ``endpoint`` event but then wedge on the JSON-RPC
-            # ``initialize()`` POST (parked approval dialog, Burp GUI thread
-            # blocked by the operator's manual work, target unreachable).
-            # The MCP SDK sends that POST with NO read timeout — ``sse_client``'s
-            # ``timeout`` param covers the SSE stream, not the initialize POST
-            # — so without this bound ``initialize()`` hangs forever, pinning
-            # the single background loop and freezing every burp_* call (and,
-            # through the gateway/Brain, Open Web UI).
-            async def _do_connect():
-                read_stream, write_stream = await stack.enter_async_context(
-                    sse_client(
-                        self._url,
-                        timeout=BURP_MCP_CONNECT_TIMEOUT,
-                        sse_read_timeout=BURP_MCP_READ_TIMEOUT,
-                    )
+            read_stream, write_stream = await stack.enter_async_context(
+                sse_client(
+                    self._url,
+                    timeout=BURP_MCP_CONNECT_TIMEOUT,
+                    sse_read_timeout=BURP_MCP_READ_TIMEOUT,
                 )
-                session = await stack.enter_async_context(
-                    ClientSession(read_stream, write_stream)
-                )
-                await session.initialize()
-                return session
-
-            session = await asyncio.wait_for(
-                _do_connect(), timeout=BURP_MCP_CONNECT_TIMEOUT
             )
+            session = await stack.enter_async_context(
+                ClientSession(read_stream, write_stream)
+            )
+            await session.initialize()
             self._session = session
             self._cm_stack = stack
+            await self._refresh_tools()
             self._connected = True
-            # Cache the tool inventory so wrappers can probe availability
-            # (e.g. Pro-only Collaborator tools).
-            await self._refresh_tools() 
-        except (TimeoutError, asyncio.CancelledError) as e:
-            # Timeout: the BApp accepted the SSE connection but did not
-            # complete the MCP handshake within BURP_MCP_CONNECT_TIMEOUT.
-            # CancelledError: _submit's timeout fired and cancelled the
-            # task — the connect coroutine is being unwound.  In both
-            # cases, tear down the partial AsyncExitStack so a retry
-            # starts clean.  Without this, a cancelled connect leaves the
-            # sse_client / ClientSession context managers half-open,
-            # pinning the background loop's task group forever.
+            if not ready_fut.done():
+                ready_fut.set_result(None)
+            await stop_event.wait()
+        except asyncio.CancelledError:
+            if not ready_fut.done():
+                ready_fut.set_exception(
+                    BurpMCPError(
+                        "connect_failed",
+                        f"Connect to Burp MCP at {self._url} was cancelled "
+                        f"(the _submit timeout fired during the handshake). "
+                        "The partial session was torn down; the next call "
+                        "will retry cleanly.",
+                    )
+                )
+            raise
+        except Exception as e:
+            if not ready_fut.done():
+                ready_fut.set_exception(e)
+        finally:
             try:
                 await stack.aclose()
             except Exception:
-                logging.getLogger(__name__).debug("swallowed exception in _connect", exc_info=True)
+                logging.getLogger(__name__).debug(
+                    "swallowed exception in _session_owner", exc_info=True
+                )
             self._session = None
             self._cm_stack = None
             self._connected = False
+            self._available_tools = {}
+            self._owner_task = None
+            self._stop_event = None
+
+    async def _connect(self) -> None:
+        """Open the SSE transport + ClientSession inside a dedicated owner task."""
+        await self._disconnect()
+
+        loop = asyncio.get_running_loop()
+        ready_fut: asyncio.Future = loop.create_future()
+        stop_event = asyncio.Event()
+        owner = asyncio.create_task(self._session_owner(ready_fut, stop_event))
+        self._owner_task = owner
+        self._stop_event = stop_event
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(ready_fut), timeout=BURP_MCP_CONNECT_TIMEOUT
+            )
+        except (TimeoutError, asyncio.CancelledError) as e:
+            stop_event.set()
+            owner.cancel()
+            try:
+                await owner
+            except (asyncio.CancelledError, Exception):
+                logging.getLogger(__name__).debug(
+                    "swallowed exception in _connect", exc_info=True
+                )
             if isinstance(e, asyncio.CancelledError):
-                # _submit cancelled the connect — don't masquerade as a
-                # timeout.  Re-raise as a connect failure with a clear
-                # message so the caller knows the connect was interrupted.
                 raise BurpMCPError(
                     "connect_failed",
                     f"Connect to Burp MCP at {self._url} was cancelled "
@@ -323,15 +344,23 @@ class BurpMCPClient:
                 "toggles (or pre-approve the target) in the MCP tab, then call "
                 "burp_reconnect.",
             ) from e
-        except Exception as e:
-            # Clean up the partial stack so a retry is clean.
+        except BurpMCPError:
+            stop_event.set()
             try:
-                await stack.aclose()
-            except Exception:
-                logging.getLogger(__name__).debug("swallowed exception in _connect", exc_info=True)
-            self._session = None
-            self._cm_stack = None
-            self._connected = False
+                await owner
+            except (asyncio.CancelledError, Exception):
+                logging.getLogger(__name__).debug(
+                    "swallowed exception in _connect", exc_info=True
+                )
+            raise
+        except Exception as e:
+            stop_event.set()
+            try:
+                await owner
+            except (asyncio.CancelledError, Exception):
+                logging.getLogger(__name__).debug(
+                    "swallowed exception in _connect", exc_info=True
+                )
             raise BurpMCPError(
                 "connect_failed",
                 f"Could not connect to Burp MCP at {self._url}: {e}. "
@@ -341,16 +370,32 @@ class BurpMCPClient:
             ) from e
 
     async def _disconnect(self) -> None:
-        if self._cm_stack is not None:
+        owner = self._owner_task
+        stop_event = self._stop_event
+        if owner is not None:
+            if stop_event is not None:
+                stop_event.set()
+            else:
+                owner.cancel()
+            try:
+                await owner
+            except (asyncio.CancelledError, Exception):
+                logging.getLogger(__name__).debug(
+                    "swallowed exception in _disconnect", exc_info=True
+                )
+        elif self._cm_stack is not None:
             try:
                 await self._cm_stack.aclose()
             except Exception:
                 logging.getLogger(__name__).debug(
-                    "swallowed exception in _disconnect", exc_info=True)
+                    "swallowed exception in _disconnect", exc_info=True
+                )
         self._cm_stack = None
         self._session = None
         self._connected = False
         self._available_tools = {}
+        self._owner_task = None
+        self._stop_event = None
 
     async def _refresh_tools(self) -> None:
         """Populate ``_available_tools`` from the server's ``tools/list``."""
@@ -510,10 +555,28 @@ class BurpMCPClient:
         This is what the ``@framework_tool`` wrappers call.  Runs the async
         call on the background loop and blocks the calling (worker) thread.
         """
-        return self._submit(
-            self._call_tool_coro(name, arguments or {}, timeout),
-            timeout=timeout + 10 if timeout else None,
-        )
+        try:
+            return self._submit(
+                self._call_tool_coro(name, arguments or {}, timeout),
+                timeout=timeout + 10 if timeout else None,
+            )
+        except TimeoutError as e:
+            raise BurpMCPError(
+                "call_timeout",
+                f"{name}: timed out waiting for Burp MCP call "
+                f"(exceeded {timeout + 10 if timeout else 'configured'}s).",
+            ) from e
+
+    async def _reconnect_coro(self) -> None:
+        lock = await self._get_connect_lock()
+        async with lock:
+            try:
+                await self._disconnect()
+            except Exception:
+                logging.getLogger(__name__).debug(
+                    "swallowed exception in _reconnect_coro", exc_info=True
+                )
+            await self._connect()
 
     def reconnect(self) -> dict[str, Any]:
         """Force a clean disconnect + reconnect of the SSE session.
@@ -524,13 +587,8 @@ class BurpMCPClient:
         Returns a structured result dict so the ``burp_reconnect`` wrapper
         can surface it directly.
         """
-        # BUG [ ]: Bare TimeoutError from _submit() bypasses _burp_error_guard and reconnect(); also races _ensure_connected().
         try:
-            self._submit(self._disconnect(), timeout=BURP_MCP_CONNECT_TIMEOUT + 5)
-        except Exception:
-            logging.getLogger(__name__).debug("swallowed exception in reconnect", exc_info=True)
-        try:
-            self._submit(self._connect(), timeout=BURP_MCP_CONNECT_TIMEOUT + 5)
+            self._submit(self._reconnect_coro(), timeout=BURP_MCP_CONNECT_TIMEOUT + 10)
         except BurpMCPError as e:
             return {
                 "status": "Failed",
@@ -538,6 +596,14 @@ class BurpMCPClient:
                 "error": str(e),
                 "burp_code": e.code,
                 "hint": _BURP_ERROR_HINTS.get(e.code, ""),
+            }
+        except TimeoutError as e:
+            return {
+                "status": "Failed",
+                "reconnected": False,
+                "error": f"Reconnect timed out after {BURP_MCP_CONNECT_TIMEOUT + 10:.0f}s: {e}",
+                "burp_code": "connect_failed",
+                "hint": _BURP_ERROR_HINTS.get("connect_failed", ""),
             }
         return {
             "status": "Success",

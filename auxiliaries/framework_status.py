@@ -188,18 +188,18 @@ def framework_health() -> dict[str, Any]:
         from daharness.registry import ToolRegistry
         registry_db_path = ToolRegistry._registry_db_path()
         if registry_db_path.exists():
+            import contextlib
             import sqlite3
-            conn = sqlite3.connect(str(registry_db_path), timeout=2.0)
-            row = conn.execute(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='vs_tool_inventory'"
-            ).fetchone()
-            if row and row[0] > 0:
-                count_row = conn.execute(
-                    "SELECT COUNT(*) FROM vs_tool_inventory"
+            with contextlib.closing(sqlite3.connect(str(registry_db_path), timeout=2.0)) as conn:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='vs_tool_inventory'"
                 ).fetchone()
-                tool_count = int(count_row[0]) if count_row else 0
-                registry_up = True
-            conn.close()
+                if row and row[0] > 0:
+                    count_row = conn.execute(
+                        "SELECT COUNT(*) FROM vs_tool_inventory"
+                    ).fetchone()
+                    tool_count = int(count_row[0]) if count_row else 0
+                    registry_up = True
         # If the DB doesn't exist yet, the registry is "down" (not indexed).
         # This is an honest state, not an error — run `daharness-index` or
         # `python -m daharness.core` to build it.
@@ -265,10 +265,10 @@ def framework_health() -> dict[str, Any]:
     db_up = db_exists
     if db_exists:
         try:
+            import contextlib
             import sqlite3
-            conn = sqlite3.connect(str(db_path), timeout=2.0)
-            conn.execute("SELECT 1 FROM findings LIMIT 1")
-            conn.close()
+            with contextlib.closing(sqlite3.connect(str(db_path), timeout=2.0)) as conn:
+                conn.execute("SELECT 1 FROM findings LIMIT 1")
         except Exception as exc:
             db_up = False
             if not os.access(str(db_path), os.R_OK):
@@ -350,26 +350,35 @@ def _check_r2() -> dict[str, Any]:
     return {**r2, "available": available, "reason": reason}
 
 
-# HACK [ ]: Calls _check_path("jadx") instead of reusing auxiliaries.jadx.resolve_jadx_bin() / _java_available().
 def _check_jadx() -> dict[str, Any]:
-    """jadx + Java runtime + apk drop folder."""
-    jadx = _check_path("jadx")
-    if not jadx["available"]:
-        jadx["remediation"] = "install jadx (apt install jadx or the upstream release zip; needs JDK 11+)"
-        return jadx
-    java_ok = shutil.which("java") is not None
+    """jadx + Java runtime + apk drop folder (reuses jadx preflight helpers)."""
     try:
+        from auxiliaries._jadx_preflight import _java_available, resolve_jadx_bin
         from auxiliaries.jadx import APK_TARGETS_ROOT
     except Exception as exc:
-        APK_TARGETS_ROOT = None
-        jadx["extra"] = {"apk_root_probe_error": str(exc)}
+        return {
+            "available": False,
+            "path": None,
+            "reason": f"failed to import jadx preflight helpers: {exc}",
+            "remediation": "install jadx (apt install jadx or the upstream release zip; needs JDK 11+)",
+        }
+    jadx_bin = resolve_jadx_bin()
+    if not jadx_bin:
+        return {
+            "available": False,
+            "path": None,
+            "reason": "jadx not found via JADX_BIN, PATH, or common install paths",
+            "remediation": "install jadx (apt install jadx or the upstream release zip; needs JDK 11+)",
+        }
+    jadx: dict[str, Any] = {"available": True, "path": jadx_bin}
+    java_ok = _java_available()
     apk_ok = bool(APK_TARGETS_ROOT) and os.path.isdir(APK_TARGETS_ROOT)
     if java_ok and apk_ok:
         return {**jadx, "available": True,
-                "reason": f"jadx on PATH; java present; drop dir {APK_TARGETS_ROOT}"}
+                "reason": f"jadx at {jadx_bin}; java present; drop dir {APK_TARGETS_ROOT}"}
     if not java_ok:
         return {**jadx, "available": False,
-                "reason": "jadx on PATH but no java runtime",
+                "reason": f"jadx at {jadx_bin} but no java runtime",
                 "remediation": "install a JDK 11+ (apt install default-jdk)"}
     return {**jadx, "available": False,
             "reason": f"jadx + java OK but drop dir {APK_TARGETS_ROOT} is missing",
@@ -387,7 +396,6 @@ def _check_jadx() -> dict[str, Any]:
 # u32s — magic_etc (revision in the top byte, VFS_CAP_FLAGS_EFFECTIVE in
 # bit 0), then permitted/inheritable pairs; rev 3 appends rootid.
 _CAP_XATTR_SIZES = (12, 20, 24)   # XATTR_CAPS_SZ_1/2/3
-_VFS_CAP_REVISIONS = (1, 2, 3)
 _CAP_NET_RAW_BIT = 13
 _CAP_EFFECTIVE_FLAG = 0x000001
 
@@ -412,7 +420,9 @@ _CAP_NAMES = {
 }
 
 
-# BUG [ ]: Ignores words[3] (permitted_hi, caps 32-40) and skips blob length validation against revision sizes.
+_CAP_SIZE_BY_REV = {1: 12, 2: 20, 3: 24}
+
+
 def _parse_cap_xattr(blob: bytes) -> dict[str, Any]:
     """Decode a security.capability blob into exec-time-relevant facts.
 
@@ -427,12 +437,18 @@ def _parse_cap_xattr(blob: bytes) -> dict[str, Any]:
     words = struct.unpack("<%dI" % (len(blob) // 4), blob)
     magic_etc = words[0]
     revision = (magic_etc >> 24) & 0xFF
-    if revision not in _VFS_CAP_REVISIONS:
+    expected_size = _CAP_SIZE_BY_REV.get(revision)
+    if expected_size is None:
         return {"size": len(blob), "magic": f"0x{magic_etc:08x}",
                 "decode_error": f"unrecognized revision {revision}"}
-    net_raw = bool(words[1] & (1 << _CAP_NET_RAW_BIT))
-    effective = bool(magic_etc & _CAP_EFFECTIVE_FLAG)
+    if len(blob) != expected_size:
+        return {"size": len(blob), "revision": revision,
+                "decode_error": f"blob size {len(blob)} does not match revision {revision} (expected {expected_size})"}
     permitted_mask = int(words[1])
+    if revision >= 2:
+        permitted_mask |= int(words[3]) << 32
+    net_raw = bool(permitted_mask & (1 << _CAP_NET_RAW_BIT))
+    effective = bool(magic_etc & _CAP_EFFECTIVE_FLAG)
     permitted_names = [name for bit, name in _CAP_NAMES.items()
                        if permitted_mask & (1 << bit)]
     return {"size": len(blob), "revision": revision,
@@ -730,7 +746,8 @@ def _exec_targets(path: str) -> list[str]:
             head = fh.read(2)
         if head != b"#!":
             return [path]   # ELF (or raw binary): its own xattr decides
-        text = open(path, errors="replace").read()
+        with open(path, errors="replace") as fh:
+            text = fh.read()
     except OSError:
         return [path]
     targets = []
@@ -833,21 +850,20 @@ def _check_registry() -> dict[str, Any]:
         )
         return rec
     try:
+        import contextlib
         import sqlite3
-        conn = sqlite3.connect(str(db_path), timeout=2.0)
-        row = conn.execute(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
-            "AND name='vs_tool_inventory'"
-        ).fetchone()
-        if row and row[0] > 0:
-            count = conn.execute(
-                "SELECT COUNT(*) FROM vs_tool_inventory"
-            ).fetchone()[0]
-            conn.close()
-            rec["available"] = True
-            rec["reason"] = f"registry DB at {db_path} ({count} tools)"
-            return rec
-        conn.close()
+        with contextlib.closing(sqlite3.connect(str(db_path), timeout=2.0)) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+                "AND name='vs_tool_inventory'"
+            ).fetchone()
+            if row and row[0] > 0:
+                count = conn.execute(
+                    "SELECT COUNT(*) FROM vs_tool_inventory"
+                ).fetchone()[0]
+                rec["available"] = True
+                rec["reason"] = f"registry DB at {db_path} ({count} tools)"
+                return rec
     except Exception as exc:
         rec["available"] = False
         rec["reason"] = f"registry DB exists but unreadable: {exc}"
@@ -859,22 +875,11 @@ def _check_registry() -> dict[str, Any]:
     return rec
 
 
-# HACK [ ]: Duplicates utils/engagement.py:_host_candidates(); also close open()/sqlite3 connections in context managers in this file.
 def _pg_host_candidates() -> list[str]:
-    """Postgres endpoints to probe, ordered — mirrors utils.engagement's
-    _host_candidates so the doctor and the engagement lane resolve the
-    cluster the same way. An explicit HARNESS_DB_HOST pins the single
-    candidate (except the wildcard binds 0.0.0.0/::/* which name no
-    client endpoint); the default order is 127.0.0.1 (host lanes hit on
-    the first try) then 172.28.0.1 (the workbench-bridge gateway, how
-    every published container lane reaches the host-native cluster).
-    The compose-era 'postgres' service name retired 2026-10-21 with the
-    compose postgres service.
-    """
-    explicit = os.getenv("HARNESS_DB_HOST", "").strip()
-    if explicit and explicit not in ("0.0.0.0", "::", "*"):
-        return [explicit]
-    return ["127.0.0.1", "172.28.0.1"]
+    """Delegate Postgres endpoint resolution to ``utils.engagement._host_candidates``."""
+    from utils.engagement import _host_candidates
+
+    return _host_candidates()
 
 
 def _check_postgres() -> dict[str, Any]:

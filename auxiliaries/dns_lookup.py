@@ -233,8 +233,8 @@ def ptr_lookup(ips: str, timeout: float = 5.0) -> dict[str, Any]:
             names = [str(r).rstrip(".") for r in answers]
         except ImportError:
             try:
-                # BUG [ ]: gethostbyaddr(...)[2] is ipaddrlist (the IP itself), not [0] primary host / [1] aliases.
-                names = list(socket.gethostbyaddr(str(ip))[2])
+                host, aliases, _addrs = socket.gethostbyaddr(str(ip))
+                names = list(dict.fromkeys(n.rstrip(".") for n in (host, *aliases) if n))
             except (socket.herror, socket.gaierror, OSError):
                 names = []
         except Exception as e:  # noqa: BLE001 - NXDOMAIN/etc. are fine

@@ -281,15 +281,87 @@ def _host_from_raw_request(raw_request: str) -> str | None:
     return urlparse(targets[0]).hostname
 
 
-# BUG [ ]: Compares only armed-state mtime (misses manifest edits) and writes sidecar non-atomically without restricted mode.
+def _scope_fingerprint(state_p: Any) -> dict[str, Any] | None:
+    """Return a fingerprint covering both the armed state file and its manifest."""
+    import json as _json
+    from pathlib import Path
+
+    p = Path(state_p)
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+    fp: dict[str, Any] = {
+        "armed_mtime_ns": st.st_mtime_ns,
+        "armed_size": st.st_size,
+        "manifest_mtime_ns": None,
+        "manifest_size": None,
+        "manifest_path": None,
+    }
+    try:
+        state = _json.loads(p.read_text(encoding="utf-8"))
+        handle = (state.get("handle") or "").strip()
+        platform = (state.get("platform") or "h1").strip().lower()
+        if handle:
+            candidates = [p.parent / f"{platform}_{handle}.json"]
+            try:
+                from auxiliaries.program_scope import _scope_cache_path
+
+                candidates.append(Path(_scope_cache_path(handle, platform)))
+            except Exception:  # noqa: BLE001 - optional manifest cache lookup
+                import logging
+                logging.getLogger(__name__).debug(
+                    "swallowed exception in _scope_fingerprint cache lookup", exc_info=True
+                )
+            for cand in candidates:
+                try:
+                    mst = cand.stat()
+                    fp["manifest_path"] = str(cand)
+                    fp["manifest_mtime_ns"] = mst.st_mtime_ns
+                    fp["manifest_size"] = mst.st_size
+                    break
+                except OSError:
+                    continue
+    except Exception:  # noqa: BLE001 - unreadable state still tracked via armed stat
+        import logging
+        logging.getLogger(__name__).debug(
+            "swallowed exception in _scope_fingerprint state read", exc_info=True
+        )
+    return fp
+
+
+def _write_sidecar_atomic(sidecar: Any, payload: dict[str, Any]) -> None:
+    """Write the drift-guard sidecar atomically with 0o600 permissions."""
+    import json as _json
+    import os
+    import tempfile
+    from pathlib import Path
+
+    target = Path(sidecar)
+    # tempfile.mkstemp creates the file with 0o600 on POSIX.
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".zap_protect_sync.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(_json.dumps(payload))
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def drift_guard(zap: ZAPClient) -> dict[str, Any] | None:
     """Detect armed-scope drift and auto-repair the ZAP mirror.
 
-    Compares the armed state file's mtime against the last-synced mtime
-    (sidecar ``.zap_protect_sync.json`` next to the state file). Called at
-    the top of every traffic-bearing ZAP client method (open_url, spider,
-    active_scan, ajax_spider, send_raw) so a scope change the operator made
-    without a re-sync is picked up BEFORE the next request fires:
+    Compares the armed state file and active manifest fingerprints against
+    the last-synced sidecar (``.zap_protect_sync.json`` next to the state
+    file). Called at the top of every traffic-bearing ZAP client method
+    (open_url, spider, active_scan, ajax_spider, send_raw) so a scope change
+    the operator made without a re-sync is picked up BEFORE the next request
+    fires:
 
     - scope CHANGED -> sync_protect_scope() re-mirrors the context and keeps
       mode=protect (layer-1 gate already reads live state at entry; this
@@ -311,20 +383,19 @@ def drift_guard(zap: ZAPClient) -> dict[str, Any] | None:
 
     state_p = Path(_state_path())
     sidecar = state_p.parent / ".zap_protect_sync.json"
-    try:
-        armed_mtime: float | None = state_p.stat().st_mtime
-    except OSError:
-        armed_mtime = None  # armed state file removed -> disarmed
+    current_fp = _scope_fingerprint(state_p)
 
-    last: float | None = None
+    last_fp: dict[str, Any] | None = None
     if sidecar.is_file():
         try:
-            last = float(_json.loads(sidecar.read_text()).get("armed_mtime") or 0)
+            raw_last = _json.loads(sidecar.read_text(encoding="utf-8"))
+            if isinstance(raw_last, dict):
+                last_fp = raw_last
         except Exception:  # noqa: BLE001 - unreadable sidecar = treat as stale
-            last = None
+            last_fp = None
 
-    if armed_mtime is None:
-        if last is None:
+    if current_fp is None:
+        if last_fp is None:
             return None  # never synced, nothing to restore
         try:
             zap.set_mode("standard")
@@ -333,12 +404,12 @@ def drift_guard(zap: ZAPClient) -> dict[str, Any] | None:
         except Exception as e:  # noqa: BLE001
             return {"drift": f"scope disarmed, but ZAP restore failed: {e}"}
 
-    if last == armed_mtime:
+    if last_fp == current_fp:
         return None  # mirror is fresh
     try:
         result = sync_protect_scope(zap)
         if result.get("status") == "Success":
-            sidecar.write_text(_json.dumps({"armed_mtime": armed_mtime}))
+            _write_sidecar_atomic(sidecar, current_fp)
             return {
                 "drift": "re-synced",
                 "mode": result.get("mode"),

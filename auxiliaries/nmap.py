@@ -306,21 +306,20 @@ def _parse_nmap_verdict(log_text: str) -> dict[str, Any]:
     m = re.search(r"Host is (up|down)", log_text, re.IGNORECASE)
     if m:
         host_state = m.group(1).lower()
-    # BUG [ ]: Unassigned re.search() leaves `m` as None, so host_state is always None on this branch.
-    elif re.search(r"Nmap scan report for .+ is (up|down)", log_text, re.IGNORECASE):
-        host_state = m.group(1).lower() if m else None
+    elif (m := re.search(r"Nmap scan report for .+ is (up|down)", log_text, re.IGNORECASE)):
+        host_state = m.group(1).lower()
 
     open_ports: list[str] = []
     # Match lines like: 22/tcp   open  ssh
     #                 80/tcp   open  http
     for line in log_text.splitlines():
         pm = re.match(
-            r"^(\d+/(?:tcp|udp))\s+(\w+)\s+(\S+)", line.strip()
+            r"^(\d+/(?:tcp|udp))\s+([\w|]+)\s+(\S+)", line.strip()
         )
         if pm:
             port, state, service = pm.groups()
-            # BUG [ ]: Appends closed/filtered ports to open_ports and misses open|filtered (regex uses \w+).
-            open_ports.append(f"{port}/{state}/{service}")
+            if state.lower() in ("open", "open|filtered"):
+                open_ports.append(f"{port}/{state}/{service}")
 
     return {
         "open_ports": open_ports,

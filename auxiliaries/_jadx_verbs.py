@@ -623,14 +623,13 @@ def _verb_tree(
                     continue
                 entry["files"] += 1
             entry["subdirs"] = sorted(d for d in dirnames if not d.startswith("."))
-        # total_files per dir = own files + every descendant's files
-        for dir_rel in list(counts):
-            total = counts[dir_rel]["files"]
-            prefix = dir_rel.rstrip(os.sep) + os.sep
-            for other, other_entry in counts.items():
-                if other.startswith(prefix):
-                    total += other_entry["files"]
-            counts[dir_rel]["total_files"] = total
+        # total_files per dir = own files + every descendant's files (O(D) bottom-up)
+        for dir_rel in counts:
+            counts[dir_rel]["total_files"] = counts[dir_rel]["files"]
+        for dir_rel in sorted(counts, key=lambda p: p.count(os.sep), reverse=True):
+            parent = os.path.dirname(dir_rel)
+            if parent and parent != "." and parent in counts:
+                counts[parent]["total_files"] += counts[dir_rel]["total_files"]
         # With a glob, dirs holding zero matching files are pure noise — drop
         # them. Unfiltered, keep them: a 0-file dir with subdirs is structure.
         if glob:
@@ -649,7 +648,7 @@ def _verb_tree(
             "tree_mode": "dirs",
             "summary": (
                 f"{total_dirs} director(ies) in workspace"
-                + (f", {sum(c['total_files'] for c in counts.values())} file(s)"
+                + (f", {sum(c['files'] for c in counts.values())} file(s)"
                    if not glob else "")
                 + (f" (showing {len(page)} from offset {offset})" if page_cap else "")
             ),
@@ -778,8 +777,7 @@ def _run_jadx_digest(result: dict[str, Any]) -> dict[str, Any]:
         if matches:
             match_lines = "\n  ".join(
                 f"{m.get('file', '?')}:{m.get('line', '?')}: "
-                # BUG [ ]: _verb_grep emits key "text", not "match" — drops 100% of grep match previews.
-                f"{str(m.get('match', ''))[:80]}"
+                f"{str(m.get('text', ''))[:80]}"
                 for m in matches[:10]
             )
             parts.append(f"top_matches:\n  {match_lines}")
@@ -798,20 +796,31 @@ def _run_jadx_digest(result: dict[str, Any]) -> dict[str, Any]:
         parts.append(f"cached={'yes' if cached else 'no'}")
 
     elif verb == "tree":
-        total_files = result.get("total_files", 0)
-        parts.append(f"total_files={total_files}")
+        tree_mode = result.get("tree_mode", "files")
+        if tree_mode == "dirs":
+            total_dirs = result.get("total_dirs", 0)
+            parts.append(f"total_dirs={total_dirs}")
+            dirs = result.get("dirs", [])
+            if dirs:
+                sample = "\n  ".join(
+                    f"{d.get('dir', '?')} ({d.get('total_files', d.get('files', 0))} files)"
+                    if isinstance(d, dict) else str(d)
+                    for d in dirs[:8]
+                )
+                parts.append(f"sample:\n  {sample}")
+        else:
+            files = result.get("files", [])
+            total_files = result.get("total_files", result.get("returned", len(files)))
+            parts.append(f"total_files={total_files}")
+            if files:
+                sample = "\n  ".join(str(p) for p in files[:8])
+                parts.append(f"sample:\n  {sample}")
         truncated = result.get("truncated", False)
         if truncated:
             parts.append("truncated=True")
             next_offset = result.get("next_offset")
             if next_offset:
                 parts.append(f"next_offset={next_offset}")
-        # Include a small sample of paths.
-        # BUG [ ]: _verb_tree emits "files" (or "dirs"+"total_dirs"), not "listing"/"total_files"; also double-counts subtree totals in O(D^2).
-        listing = result.get("listing", [])
-        if listing:
-            sample = "\n  ".join(str(p) for p in listing[:8])
-            parts.append(f"sample:\n  {sample}")
 
     elif verb in ("read", "manifest", "class"):
         # These verbs return content in 'output' — report size + truncation.

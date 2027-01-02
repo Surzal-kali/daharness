@@ -46,14 +46,19 @@ from typing import Any
 # is the codebase's first bs4 usage.  We import it lazily so the module
 # loads even if bs4 is somehow absent (degrading to a regex strip).
 
-# BUG [ ]: Non-greedy (.*?) truncates HTTP bodies containing literal ", messageAnnotations=".
+# Greedy (.*) so HTTP bodies containing literal ", messageAnnotations=" are not
+# truncated before the trailing Montoya annotation block.
 _BURP_RESPONSE_RE = re.compile(
-    r"HttpRequestResponse\{httpRequest=(.*?),\s*httpResponse=(.*?),\s*messageAnnotations=",
+    r"HttpRequestResponse\{httpRequest=(.*?),\s*httpResponse=(.*),\s*messageAnnotations=(?:Annotations\{|\s*null)",
     re.DOTALL,
 )
 # Fallback for response-only or differently-shaped toStrings.
 _BURP_RESPONSE_ONLY_RE = re.compile(
-    r"httpResponse=(.*?)(?:,\s*messageAnnotations=|$)",
+    r"httpResponse=(.*),\s*messageAnnotations=(?:Annotations\{|\s*null)",
+    re.DOTALL,
+)
+_BURP_RESPONSE_TAIL_RE = re.compile(
+    r"httpResponse=(.*)$",
     re.DOTALL,
 )
 
@@ -131,7 +136,7 @@ def _parse_burp_response(raw: str) -> dict[str, Any]:
         request_raw = m.group(1)
         response_raw = m.group(2)
     else:
-        m2 = _BURP_RESPONSE_ONLY_RE.search(raw)
+        m2 = _BURP_RESPONSE_ONLY_RE.search(raw) or _BURP_RESPONSE_TAIL_RE.search(raw)
         if m2:
             request_raw = ""
             response_raw = m2.group(1)
@@ -166,15 +171,24 @@ def _parse_burp_response(raw: str) -> dict[str, Any]:
         except ValueError:
             pass
 
-    response_headers: dict[str, str] = {}
+    response_headers: dict[str, str | list[str]] = {}
     content_type = ""
     for ln in header_lines[1:]:
         if ":" in ln:
             k, v = ln.split(":", 1)
             k = k.strip()
             v = v.strip()
-            # BUG [ ]: Overwrites duplicate headers (e.g. multiple Set-Cookie headers collapse to the last one).
-            response_headers[k] = v
+            existing_key = next(
+                (ek for ek in response_headers if ek.lower() == k.lower()), None
+            )
+            if existing_key is None:
+                response_headers[k] = v
+            else:
+                prev = response_headers[existing_key]
+                if isinstance(prev, list):
+                    prev.append(v)
+                else:
+                    response_headers[existing_key] = [prev, v]
             if k.lower() == "content-type":
                 content_type = v
 

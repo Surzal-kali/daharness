@@ -73,7 +73,7 @@ from __future__ import annotations
 import re
 import time
 from typing import Any
-from urllib.parse import urlencode, parse_qsl, urlsplit, urlunsplit
+from urllib.parse import urlencode, parse_qsl, quote, urlsplit, urlunsplit
 
 import requests
 
@@ -129,12 +129,11 @@ _SCHEME_PAYLOADS: tuple[str, ...] = (
 _METADATA_PATTERNS: tuple[tuple[str, str], ...] = (
     ("aws_ami_id", r"\bami-[0-9a-f]{8,}\b"),
     ("aws_instance_id", r"\bi-[0-9a-f]{8,}\b"),
-    # BUG [ ]: Bare "Token" / "compute" regexes match normal pages without baseline diffing (false CRITICAL/HIGH alerts).
-    ("aws_security_credentials", r"SecurityCredentials|AccessKeyId|SecretAccessKey|Token"),
+    ("aws_security_credentials", r'(?:SecurityCredentials|AccessKeyId|SecretAccessKey|"Token"\s*:\s*"[A-Za-z0-9+/=_-]{20,}")'),
     ("aws_account_id", r"\b\d{12}\b.*(?:aws|account|arn)"),
     ("gcp_project_id", r'"projectId"\s*:\s*"[a-z0-9-]+"'),
     ("gcp_access_token", r'"accessToken"\s*:\s*"[^"]{20,}"'),
-    ("azure_metadata", r"azEnvironment|subscriptionId|compute"),
+    ("azure_metadata", r'(?:azEnvironment|"subscriptionId"|"compute"\s*:\s*\{)'),
 )
 _PASSWD_LINE = re.compile(r"^(?:root|daemon|bin|nobody):[x*]:\d+:\d*:", re.MULTILINE)
 
@@ -161,8 +160,18 @@ def _inject(url: str, payload: str, param: str | None, method: str,
     data = None
     json_body = None
     if _FUZZ in url:
-        # BUG [ ]: Unencoded FUZZ replacement breaks query params (esp. redirect_to URLs); string POST bodies lack default Content-Type.
-        url = url.replace(_FUZZ, payload)
+        parts = urlsplit(url)
+        if _FUZZ in parts.query:
+            new_query = parts.query.replace(_FUZZ, quote(payload, safe=""))
+            url = urlunsplit((
+                parts.scheme.replace(_FUZZ, payload),
+                parts.netloc.replace(_FUZZ, payload),
+                parts.path.replace(_FUZZ, payload),
+                new_query,
+                parts.fragment.replace(_FUZZ, payload),
+            ))
+        else:
+            url = url.replace(_FUZZ, payload)
     elif param:
         parts = urlsplit(url)
         q = dict(parse_qsl(parts.query, keep_blank_values=True))
@@ -425,16 +434,34 @@ def scan_ssrf(
 
     # Baseline: a benign external URL to capture a "normal" signature.
     baseline_sig: dict[str, Any] | None = None
+    baseline_reflections: set[tuple[str, str]] = set()
     try:
         b_url, b_data, b_json = _inject(target, _BASELINE_URL, param or None,
                                         method, body or None)
+        b_headers = dict(scan_headers)
+        if isinstance(b_data, str) and b_data and not any(
+            k.lower() == "content-type" for k in b_headers
+        ):
+            stripped = b_data.lstrip()
+            b_headers["Content-Type"] = (
+                "application/json" if stripped.startswith(("{", "["))
+                else "application/x-www-form-urlencoded"
+            )
         t0 = time.time()
         b_resp, _h = gated_request(
             method, b_url, data=b_data, json=b_json, verify=not insecure,
             timeout=(5.0, timeout), allow_redirects=False,
-            headers=scan_headers,
+            headers=b_headers,
         )
         baseline_sig = _signature(b_resp, time.time() - t0, "")
+        b_body_txt = (
+            b_resp.text[:65536]
+            if b_resp.encoding is not None or b_resp.content
+            else ""
+        )
+        baseline_reflections = {
+            (h["kind"], h["match"]) for h in _detect_reflection(b_body_txt)
+        }
     except ScopeGateError:
         raise
     except Exception as e:  # noqa: BLE001
@@ -448,16 +475,28 @@ def scan_ssrf(
             time.sleep(eff_delay)
         f_url, f_data, f_json = _inject(target, p["value"], param or None,
                                         method, body or None)
+        f_headers = dict(scan_headers)
+        if isinstance(f_data, str) and f_data and not any(
+            k.lower() == "content-type" for k in f_headers
+        ):
+            stripped = f_data.lstrip()
+            f_headers["Content-Type"] = (
+                "application/json" if stripped.startswith(("{", "["))
+                else "application/x-www-form-urlencoded"
+            )
         t0 = time.time()
         try:
             resp, _h = gated_request(
                 method, f_url, data=f_data, json=f_json, verify=not insecure,
                 timeout=(5.0, timeout), allow_redirects=False,
-                headers=scan_headers,
+                headers=f_headers,
             )
             sig = _signature(resp, time.time() - t0, "")
             body_txt = resp.text[:65536] if resp.encoding is not None or resp.content else ""
-            reflections = _detect_reflection(body_txt)
+            reflections = [
+                h for h in _detect_reflection(body_txt)
+                if (h["kind"], h["match"]) not in baseline_reflections
+            ]
             errors = _detect_errors(body_txt)
         except ScopeGateError as e:
             sig = _signature(None, time.time() - t0, f"scope:{e}")

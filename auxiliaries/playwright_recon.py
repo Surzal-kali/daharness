@@ -37,17 +37,19 @@ Honest limits (docstring is the contract):
 
 from __future__ import annotations
 
+import os
 import time
 from typing import Any
+from urllib.parse import quote
 
 import requests
 
 from constants import framework_tool
 
-# BUG [ ]: Hardcodes 127.0.0.1:8484 instead of reading PLAYWRIGHT_SIDECAR_HOST/PORT; job_id is also unquoted in query strings.
-_HOST = "127.0.0.1"
-_PORT = 8484
-_BASE = f"http://{_HOST}:{_PORT}"
+_HOST = (os.getenv("PLAYWRIGHT_SIDECAR_HOST") or "127.0.0.1").strip()
+_PORT = (os.getenv("PLAYWRIGHT_SIDECAR_PORT") or "8484").strip()
+_URL_HOST = f"[{_HOST}]" if ":" in _HOST and not _HOST.startswith("[") else _HOST
+_BASE = f"http://{_URL_HOST}:{_PORT}"
 _TIMEOUT = (3.0, 60.0)
 
 
@@ -227,7 +229,7 @@ def playwright_crawl_status(job_id: str) -> dict[str, Any]:
     job_id = (job_id or "").strip()
     if not job_id:
         return {"status": "Failed", "error": "job_id required"}
-    return _get(f"/crawl/status?id={job_id}")
+    return _get(f"/crawl/status?id={quote(job_id, safe='')}")
 
 
 @framework_tool(
@@ -238,4 +240,4 @@ def playwright_crawl_stop(job_id: str) -> dict[str, Any]:
     job_id = (job_id or "").strip()
     if not job_id:
         return {"status": "Failed", "error": "job_id required"}
-    return _post(f"/crawl/stop?id={job_id}", {})
+    return _post(f"/crawl/stop?id={quote(job_id, safe='')}", {})

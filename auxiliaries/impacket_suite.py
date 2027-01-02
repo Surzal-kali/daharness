@@ -36,6 +36,7 @@
 
 import logging
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -242,8 +243,10 @@ def smb_enum_shares(target, username="", password="", domain=""):
         return f"SMB enumeration error: {e}"
 
 
+_SMB_MAX_READ_BYTES = 16 * 1024 * 1024
+
+
 @framework_tool("Read a file from an SMB share on a target (works against Samba and Windows).")
-# BUG [ ]: SMB handles/connections leak on error; max_bytes isn't clamped (negative skips loop, huge OOMs) and readFile over-reads by up to 8191 bytes.
 def smb_read_file(target, share, path, username="", password="", domain="", max_bytes=65536):
     """Read a single file from an SMB share.
 
@@ -264,6 +267,10 @@ def smb_read_file(target, share, path, username="", password="", domain="", max_
     if not _sc_ok:
         raise ScopeGateError(f"scope gate: {_sc_reason}")
 
+    cap = max(0, min(int(max_bytes), _SMB_MAX_READ_BYTES))
+    conn = None
+    tid = None
+    fid = None
     try:
         # Positional-only construction — see the note in smb_enum_shares:
         # remoteName=False as a kwarg TypeErrors ("multiple values") because
@@ -283,22 +290,46 @@ def smb_read_file(target, share, path, username="", password="", domain="", max_
         offset = 0
         chunks = []
         total = 0
-        while total < max_bytes:
-            data = conn.readFile(tid, fid, offset, 8192)
+        truncated = False
+        while total < cap:
+            to_read = min(8192, cap - total)
+            data = conn.readFile(tid, fid, offset, to_read)
             if not data:
                 break
-            chunks.append(data)
-            total += len(data)
-            offset += len(data)
-        conn.closeFile(tid, fid)
-        conn.disconnectTree(tid)
-        conn.logoff()
+            chunks.append(data[:to_read])
+            read_len = min(len(data), to_read)
+            total += read_len
+            offset += read_len
+        if cap > 0 and total >= cap:
+            truncated = True
         body = b"".join(chunks).decode("utf-8", errors="replace")
-        if total >= max_bytes:
-            body += f"\n...[truncated at {max_bytes} bytes]"
+        if truncated:
+            body += f"\n...[truncated at {cap} bytes]"
         return body or "(empty file)"
     except Exception as e:
         return f"SMB read error: {e}"
+    finally:
+        if conn is not None and tid is not None and fid is not None:
+            try:
+                conn.closeFile(tid, fid)
+            except Exception:
+                logging.getLogger(__name__).debug(
+                    "swallowed exception closing SMB file in smb_read_file", exc_info=True
+                )
+        if conn is not None and tid is not None:
+            try:
+                conn.disconnectTree(tid)
+            except Exception:
+                logging.getLogger(__name__).debug(
+                    "swallowed exception disconnecting SMB tree in smb_read_file", exc_info=True
+                )
+        if conn is not None:
+            try:
+                conn.logoff()
+            except Exception:
+                logging.getLogger(__name__).debug(
+                    "swallowed exception logging off SMB in smb_read_file", exc_info=True
+                )
 
 
 # --- impacket example-script wrappers (Windows targets) ------------------
@@ -571,10 +602,13 @@ def kerberoast(
     # lines so the secretary can pick up the hashes cleanly for cracking.
     lines = raw.splitlines() if raw else []
     hashes = [ln for ln in lines if ln.startswith("$krb5tgs$")]
-    # BUG [ ]: Keeps error/banner lines as spn_lines, returning status="Success" even on complete failure.
+    _spn_row_re = re.compile(r"^[A-Za-z0-9._-]+/[^\s]+")
     spn_lines = [
         ln for ln in lines
-        if ln.strip() and not ln.startswith("$") and not ln.startswith("[")
+        if _spn_row_re.match(ln.strip())
+        and not ln.lstrip().startswith((
+            "Impacket", "Traceback", "File ", "ERROR", "Kerberos ", "usage:",
+        ))
     ]
 
     result = {

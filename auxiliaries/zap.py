@@ -291,7 +291,6 @@ class ZAPClient:
 
         return cleared
 
-    # BUG [ ]: Early return when cfg is None runs before clear_ri_rules(), leaking prior program RoE headers/rate limits.
     def configure_scan_config(self, target: str,
                               scope_handle: str,
                               scope_platform: str) -> dict[str, Any] | None:
@@ -327,23 +326,24 @@ class ZAPClient:
         ``"rule_status"`` list (per-rule apply/clear outcome) for surfacing
         in the tool envelope, or ``None`` when no config applies.
         """
+        # --- Clear stale framework rules from previous scope switches -----
+        # Replacer/rate rules are daemon-global; without this, an Adobe
+        # session's X-Intigriti-Username header leaks into the next scan
+        # (including when the next program has no scan config).
+        rule_status: list[dict[str, str]] = list(self.clear_ri_rules())
+
         try:
             from auxiliaries.program_scope import get_scan_config
             cfg = get_scan_config(scope_handle, scope_platform)
         except Exception:
+            logging.getLogger(__name__).debug(
+                "swallowed exception in configure_scan_config", exc_info=True)
             return None
         if not cfg:
             return cfg
 
         from urllib.parse import urlparse
         host = urlparse(target if "://" in target else f"http://{target}").hostname or target
-
-        rule_status: list[dict[str, str]] = []
-
-        # --- Clear stale framework rules from previous scope switches -----
-        # Replacer/rate rules are daemon-global; without this, an Adobe
-        # session's X-Intigriti-Username header leaks into the next scan.
-        rule_status.extend(self.clear_ri_rules())
 
         # --- Replacer rules: inject headers into all requests ------------
         # Rate-only configs have no headers — skip this block cleanly.
@@ -589,7 +589,6 @@ class ZAPClient:
         parts[1] = f"https://{host}{parts[1]}"
         return " ".join(parts) + "\n" + rest
 
-    # BUG [ ]: max_depth != 5 skips setOptionMaxDepth, leaving lowered depth sticky globally on ZAP.
     def spider(self, url: str, max_depth: int = 5, recurse: bool = True) -> str:
         """Start the traditional crawler; returns the scan id (e.g. ``"0"``).
 
@@ -600,15 +599,15 @@ class ZAPClient:
         ``contextName``, ``subtreeOnly``.
         """
         _zap_scope_drift_guard()
-        # Set the global max-depth option before launching — the scan
-        # action has no maxDepth parameter of its own.
-        if max_depth != 5:
-            try:
-                self._get("spider/action/setOptionMaxDepth", Integer=str(max_depth))
-            except Exception:
-                # non-fatal: scan still runs with the previous depth
-                logging.getLogger(__name__).debug(
-                    "swallowed exception in spider", exc_info=True)
+        # Always set the global max-depth option before launching — the scan
+        # action has no maxDepth parameter of its own, so skipping when
+        # max_depth == 5 would leave a previously lowered depth sticky.
+        try:
+            self._get("spider/action/setOptionMaxDepth", Integer=str(max_depth))
+        except Exception:
+            # non-fatal: scan still runs with the previous depth
+            logging.getLogger(__name__).debug(
+                "swallowed exception in spider", exc_info=True)
         return self._get(
             "spider/action/scan", url=url,
             recurse=str(recurse).lower(),
@@ -775,8 +774,7 @@ class ZAPClient:
         # actually corresponds to ``url`` before grepping it, or we'd silently
         # grep a different page and the model would never know.
         target = _canonical(url)
-        # BUG [ ]: Substring check matches /application and /app?x=1 for target /app; use == with Host header fallback.
-        exact = [m for m in msgs if target in _canonical_from_envelope(m)]
+        exact = [m for m in msgs if target == _canonical_from_envelope(m)]
         if not exact:
             return {
                 "url": url,
@@ -1265,9 +1263,15 @@ def zap_send_raw(raw_request: str,
         _sc_ok, _sc_reason = check_scan(gate_target)
         if not _sc_ok:
             raise ScopeGateError(f"scope gate: {_sc_reason}")
-    # Model-written requests use \n; the wire needs \r\n. Normalize.
-    # BUG [ ]: Normalizes \n -> \r\n inside the HTTP body, corrupting Content-Length and LF-sensitive payloads.
-    wire = raw_request.replace("\r\n", "\n").replace("\n", "\r\n")
+    # Model-written requests use \n; normalize line endings ONLY in the header
+    # block so LF-sensitive bodies and Content-Length stay untouched.
+    sep_match = re.search(r"\r?\n\r?\n", raw_request)
+    if sep_match:
+        head = raw_request[: sep_match.start()].replace("\r\n", "\n").replace("\n", "\r\n")
+        body = raw_request[sep_match.end() :]
+        wire = f"{head}\r\n\r\n{body}"
+    else:
+        wire = raw_request.replace("\r\n", "\n").replace("\n", "\r\n")
     # Failures flow as ZAPAPIError -> _zap_error_guard structured dict.
     # Scheme-forced https probes of non-TLS origins are auto-retried once
     # over the scheme as written (plain http) inside send_raw; when the

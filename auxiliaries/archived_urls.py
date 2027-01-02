@@ -125,8 +125,7 @@ def _parse_rows(rows: list[list[str]]) -> dict[str, Any]:
         "interesting_files": buckets["interesting_files"][:250],
         "param_urls": buckets["param_urls"][:250],
         "admin_ish": buckets["admin_ish"][:250],
-        # BUG [ ]: Slices to _DISPLAY_CAP before returning, so archived caps at 500 and truncated_display is always False.
-        "all": buckets["all"][:_DISPLAY_CAP],
+        "all": buckets["all"],
         "oldest": ordered[0] if ordered else None,
         "newest": ordered[-1] if ordered else None,
     }
@@ -200,7 +199,8 @@ def archived_urls(
             if r.status_code == 200:
                 rows = r.json()
                 parsed = _parse_rows(rows if isinstance(rows, list) else [])
-                total = len(parsed.get("all", []))
+                all_urls = parsed.get("all", [])
+                total = len(all_urls)
                 return {
                     "status": "Success",
                     "domain": d,
@@ -211,7 +211,7 @@ def archived_urls(
                     "interesting_files": parsed["interesting_files"],
                     "param_urls": parsed["param_urls"],
                     "admin_ish": parsed["admin_ish"],
-                    "all": parsed["all"],
+                    "all": all_urls[:_DISPLAY_CAP],
                     "note": (
                         "Passive data from web.archive.org only — the target "
                         "was never contacted. Feed paths to run_ffuf; "

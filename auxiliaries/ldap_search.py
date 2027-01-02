@@ -168,8 +168,7 @@ def _parse_ldif(text: str) -> list[dict[str, Any]]:
             except Exception:
                 decoded = f"<base64 decode failed: {value[:40]}>"
             is_b64 = True
-        # BUG [ ]: Missing `":" not in line.split(":<", 1)[0]` guard — plain values containing ":<" mis-parse as URL attributes.
-        elif ":<" in line:
+        elif ":<" in line and line.split(":<", 1)[0] and ":" not in line.split(":<", 1)[0]:
             attr, _, value = line.partition(":<")
             attr = attr.strip()
             value = value.strip()

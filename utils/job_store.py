@@ -140,11 +140,41 @@ def _log_gc_interval() -> float:
 # polling store instances (found the hard way 2026-10-29: launch registered
 # 'sqlmap' on instance A; the poll looked it up on instance B and parsed
 # nothing).
-_PARSERS: dict[str, Callable[[str], dict[str, Any]]] = {}
+_PARSERS: dict[str, Callable[..., dict[str, Any]]] = {}
 _PARSERS_LOCK = threading.Lock()
 
 
 from utils.state_perms import set_wal as _set_wal
+
+
+def _invoke_verdict_parser(
+    parser: Callable[..., dict[str, Any]],
+    log_text: str,
+    command: list[str] | None,
+) -> Any:
+    import inspect
+
+    try:
+        params = inspect.signature(parser).parameters
+    except (TypeError, ValueError):
+        return parser(log_text)
+    if "command" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        return parser(log_text, command=command)
+    return parser(log_text)
+
+
+def _decode_command(raw_command: Any) -> list[str] | None:
+    if not raw_command:
+        return None
+    try:
+        parsed = json.loads(raw_command)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(parsed, list):
+        return [str(arg) for arg in parsed]
+    return None
 
 
 class JobStore:
@@ -624,7 +654,8 @@ class JobStore:
         parser = self._get_parser(row["tool"])
         if callable(parser):
             try:
-                verdict = parser(log_text)
+                cmd = _decode_command(row["command"])
+                verdict = _invoke_verdict_parser(parser, log_text, cmd)
                 if isinstance(verdict, dict):
                     result.update(verdict)
             except Exception:
@@ -1022,7 +1053,7 @@ class JobStore:
 
     # -- helpers -------------------------------------------------------------------
 
-    def _get_parser(self, tool_name: str) -> Callable[[str], dict[str, Any]] | None:
+    def _get_parser(self, tool_name: str) -> Callable[..., dict[str, Any]] | None:
         with _PARSERS_LOCK:
             return _PARSERS.get(tool_name)
 

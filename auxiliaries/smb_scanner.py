@@ -1,29 +1,12 @@
 import asyncio
+import logging
+import re
 from impacket.smbconnection import SMBConnection
 
-from constants import framework_tool, brain_socket_path
-from listeners.thebrain import pack_message
+from constants import framework_tool
 
-# BUG [ ]: Prototype registered as live tool — report_to_brain targets empty EVENT_HANDLERS, run_smb_recon returns None & splits str targets char-by-char, leaks SMBConnection.
+
 class SMBScanner:
-    def __init__(self, brain_socket=None):
-        self.brain_socket = brain_socket or str(brain_socket_path())
-
-    async def report_to_brain(self, event_type, session_id, data):
-        """Pipes the finding back to the Brain sidecar."""
-        try:
-            reader, writer = await asyncio.open_unix_connection(path=self.brain_socket)
-            # Using your framing logic: event|session_id|data
-            # We use a dummy session_id 0 for general recon events
-            payload = f"{event_type}|0|{data}"
-            
-            writer.write(pack_message(payload.encode()))
-            await writer.drain()
-            writer.close()
-            await writer.wait_closed()
-        except Exception as e:
-            print(f"[!] Brain reporting failed: {e}")
-
     @framework_tool("Test if a target is vulnerable to SMB Null Sessions.")
     def check_null_session(self, target, remoteName=False):
         """Attempts a Null Session connection to a target SMB share."""
@@ -31,32 +14,53 @@ class SMBScanner:
         _sc_ok, _sc_reason = check_scan(target)
         if not _sc_ok:
             raise ScopeGateError(f"scope gate: {_sc_reason}")
+        conn = None
         try:
             # timeout=2 to keep the scan moving
             conn = SMBConnection(target, target, timeout=2)
             # Attempt login with empty user and empty password
-            conn.login('', '') 
-            conn.logoff()
+            conn.login("", "")
             return True
         except Exception:
+            logging.getLogger(__name__).debug(
+                "swallowed exception in check_null_session", exc_info=True
+            )
             return False
-    
-    async def scan_subnet(self, targets: list):
-        """Iterates through targets and reports vulnerabilities."""
-        print(f"[*] Starting SMB Null Session scan on {len(targets)} targets...")
-        for target in targets:
-            # Run the blocking Impacket call in a thread to avoid freezing the loop
-            loop = asyncio.get_event_loop()
-            is_vuln = await loop.run_in_executor(None, self.check_null_session, target)
-            
-            if is_vuln:
-                print(f"[+] Target {target} is vulnerable to Null Sessions!")
-                await self.report_to_brain("vuln_found", 0, f"SMB_NULL_SESSION:{target}")
-            else:
-                print(f"[-] Target {target} secure.")
+        finally:
+            if conn is not None:
+                try:
+                    conn.logoff()
+                except Exception:
+                    try:
+                        conn.close()
+                    except Exception:
+                        logging.getLogger(__name__).debug(
+                            "swallowed exception closing SMBConnection", exc_info=True
+                        )
 
-# Integration Example for bootstrap.py
+    async def scan_subnet(self, targets) -> dict:
+        """Iterates through targets and returns null-session scan results."""
+        if isinstance(targets, str):
+            target_list = [t for t in re.split(r"[\s,]+", targets.strip()) if t]
+        else:
+            target_list = [str(t).strip() for t in (targets or []) if str(t).strip()]
+        loop = asyncio.get_running_loop()
+        results = []
+        vulnerable = []
+        for target in target_list:
+            is_vuln = await loop.run_in_executor(None, self.check_null_session, target)
+            results.append({"target": target, "null_session": is_vuln})
+            if is_vuln:
+                vulnerable.append(target)
+        return {
+            "status": "Success",
+            "checked": len(target_list),
+            "vulnerable": vulnerable,
+            "results": results,
+        }
+
+
 @framework_tool("Run an SMB Null Session scan on a list of targets.")
 async def run_smb_recon(targets):
     scanner = SMBScanner()
-    await scanner.scan_subnet(targets)
+    return await scanner.scan_subnet(targets)

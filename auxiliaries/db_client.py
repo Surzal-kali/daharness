@@ -125,14 +125,20 @@ class _DriverMissing(Exception):
 class _MssqlConn:
     """Adapter around impacket.tds.MSSQL; .close() so SessionManager tears it down."""
 
-    def __init__(self, ms: MSSQL):
+    def __init__(self, ms: MSSQL, fetch_cap: int = 5000):
         self._ms = ms
+        self._fetch_cap = fetch_cap
 
     def query(self, sql: str) -> tuple[list[dict[str, Any]], str | None]:
         try:
             rows = self._ms.batch(sql, tuplemode=False)
         except Exception as exc:  # socket timeout / dead connection
             return [], f"MSSQL query failed: {exc}"
+        if isinstance(rows, list) and len(rows) > self._fetch_cap:
+            # Note: impacket.tds.MSSQL.batch() buffers full reply before returning.
+            rows = rows[: self._fetch_cap]
+            trunc_msg = f"MSSQL result truncated at fetch_cap={self._fetch_cap}"
+            errors.append(trunc_msg)
         error: str | None = None
         errors: list[str] = []
         try:
@@ -161,10 +167,9 @@ class _MysqlConn:
 
     def query(self, sql: str) -> tuple[list[dict[str, Any]], str | None]:
         try:
-            # BUG [ ]: Cursor is never closed (use `with self._conn.cursor() as cur:`); Pg/MSSQL also fetch unbounded rows.
-            cur = self._conn.cursor()
-            cur.execute(sql)
-            rows = [dict(r) for r in cur.fetchmany(self._fetch_cap)]
+            with self._conn.cursor() as cur:
+                cur.execute(sql)
+                rows = [dict(r) for r in cur.fetchmany(self._fetch_cap)]
             return rows, None
         except Exception as exc:
             return [], f"MySQL query failed: {exc}"
@@ -179,15 +184,21 @@ class _MysqlConn:
 class _PgConn:
     """Adapter around pg8000.native.Connection (run() -> rows + columns)."""
 
-    def __init__(self, conn: Any):
+    def __init__(self, conn: Any, fetch_cap: int = 5000):
         self._conn = conn
+        self._fetch_cap = fetch_cap
 
     def query(self, sql: str) -> tuple[list[dict[str, Any]], str | None]:
         try:
             data = self._conn.run(sql)
+            truncated_note: str | None = None
+            if isinstance(data, list) and len(data) > self._fetch_cap:
+                # Note: pg8000.native.Connection.run() buffers full reply before returning.
+                data = data[: self._fetch_cap]
+                truncated_note = f"PostgreSQL result truncated at fetch_cap={self._fetch_cap}"
             names = [c["name"] for c in (self._conn.columns or [])]
             rows = [dict(zip(names, r)) for r in data]
-            return rows, None
+            return rows, truncated_note
         except Exception as exc:
             return [], f"PostgreSQL query failed: {exc}"
 
@@ -198,20 +209,26 @@ class _PgConn:
             logging.getLogger(__name__).debug("swallowed exception in close", exc_info=True)
 
 
-# BUG [ ]: Socket leaks when ms.connect() succeeds and ms.login() raises (call ms.disconnect() in except/finally).
 def _open_mssql(host, port, username, password, database, domain, hashes, timeout):
     """impacket.tds path - works with the impacket already in the venv."""
     ms = MSSQL(host, port=int(port))
-    ms.connect(timeout=float(timeout)) #Argument of type "float" cannot be assigned to parameter "timeout" of type "int" in function "connect" 
-    # login(database, username, password="", domain="", hashes=None,
-    #       useWindowsAuth=False); hashes = "lm:nt" hex pair for pass-the-hash.
-    ms.login(
-        database if database else None,
-        username,
-        password=password or "",
-        domain=domain or "",
-        hashes=hashes if hashes else None,
-    )
+    try:
+        ms.connect(timeout=float(timeout)) #Argument of type "float" cannot be assigned to parameter "timeout" of type "int" in function "connect" 
+        # login(database, username, password="", domain="", hashes=None,
+        #       useWindowsAuth=False); hashes = "lm:nt" hex pair for pass-the-hash.
+        ms.login(
+            database if database else None,
+            username,
+            password=password or "",
+            domain=domain or "",
+            hashes=hashes if hashes else None,
+        )
+    except Exception:
+        try:
+            ms.disconnect()
+        except Exception:
+            logging.getLogger(__name__).debug("swallowed exception in _open_mssql", exc_info=True)
+        raise
     return _MssqlConn(ms)
 
 
@@ -690,12 +707,15 @@ def db_schema_farm(
 
         databases: list[dict[str, Any]] = []
         tables_seen = 0
-        # BUG [ ]: Never reset per DB and doesn't stop querying subsequent DBs once caps are hit.
         tables_truncated = False
         columns_seen = 0
         columns_truncated = False
 
         for db in db_names:
+            if tables_seen >= max_tables:
+                tables_truncated = True
+                break
+            db_tables_truncated = False
             q_tables = (
                 f"SELECT s.name AS schema_name, t.name AS table_name, "
                 f"SUM(p.rows) AS row_count FROM {_brack(db)}.sys.tables AS t "
@@ -711,6 +731,7 @@ def db_schema_farm(
             entries: list[dict[str, Any]] = []
             for r in trows:
                 if tables_seen >= max_tables:
+                    db_tables_truncated = True
                     tables_truncated = True
                     break
                 entries.append(
@@ -722,35 +743,40 @@ def db_schema_farm(
                     }
                 )
                 tables_seen += 1
-            if tables_truncated:
+            if db_tables_truncated:
                 notes.append(f"tables truncated at max_tables={max_tables} (in {db})")
 
-            q_cols = (
-                f"SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE "
-                f"FROM {_brack(db)}.INFORMATION_SCHEMA.COLUMNS " #todo: red squigglies need explanation
-                f"ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION"
-            )
-            crows, cerr = conn.query(q_cols)
-            if cerr:
-                notes.append(f"{db}: column listing error: {cerr}")
             col_index: dict[tuple[str, str], list[str]] = {}
-            for r in crows:
-                if columns_seen >= max_columns:
-                    columns_truncated = True
-                    break
-                key = (str(r.get("TABLE_SCHEMA")), str(r.get("TABLE_NAME")))
-                col = f"{r.get('COLUMN_NAME')} ({r.get('DATA_TYPE')})"
-                col_index.setdefault(key, []).append(col)
-                columns_seen += 1
+            if columns_seen < max_columns:
+                q_cols = (
+                    f"SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE "
+                    f"FROM {_brack(db)}.INFORMATION_SCHEMA.COLUMNS " #todo: red squigglies need explanation
+                    f"ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION"
+                )
+                crows, cerr = conn.query(q_cols)
+                if cerr:
+                    notes.append(f"{db}: column listing error: {cerr}")
+                for r in crows:
+                    if columns_seen >= max_columns:
+                        columns_truncated = True
+                        break
+                    key = (str(r.get("TABLE_SCHEMA")), str(r.get("TABLE_NAME")))
+                    col = f"{r.get('COLUMN_NAME')} ({r.get('DATA_TYPE')})"
+                    col_index.setdefault(key, []).append(col)
+                    columns_seen += 1
+            else:
+                columns_truncated = True
             for e in entries:
                 e["columns"] = col_index.get((str(e["schema"]), str(e["table"])), [])
             databases.append(
                 {
                     "name": db,
                     "tables": entries,
-                    "tables_truncated": tables_truncated,
+                    "tables_truncated": db_tables_truncated,
                 }
             )
+            if tables_truncated and columns_truncated:
+                break
 
         samples: list[dict[str, Any]] = []
         if include_samples:

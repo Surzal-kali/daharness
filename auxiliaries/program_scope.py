@@ -250,7 +250,6 @@ def search_programs(query: str = "", platform: str = "all", limit: int = 10,
     "(from cache or live) if not already loaded.",
     next_hints=["run_nmap", "run_ffuf", "run_masscan", "zap_open_url"],
 )
-# BUG [ ]: Does not normalize platform case ("H1"/"Intigriti"), missing cache files and bypassing unsupported-platform guards.
 def check_scope(target: str, handle: str, platform: str = "h1") -> dict[str, Any]:
     """Test ``target`` against the loaded scope manifest for ``handle``.
 
@@ -266,6 +265,7 @@ def check_scope(target: str, handle: str, platform: str = "h1") -> dict[str, Any
             "program produced wrong-verdict bugs (see bugcheck ledger 2026-09-12)"
         )
     handle = str(handle).strip()
+    platform = str(platform or "h1").strip().lower()
     manifest = _load_cache(handle, platform)
     if manifest is None:
         manifest = load_program_scope(handle, refresh=False, platform=platform)
@@ -333,7 +333,6 @@ def check_scope(target: str, handle: str, platform: str = "h1") -> dict[str, Any
     "exclusions/weaknesses; judge from prose).",
     next_hints=["report_finding", "program_hacktivity"],
 )
-# BUG [ ]: Does not normalize platform case and matches empty category_or_cwe against the first exclusion.
 def check_reportable(category_or_cwe: str, handle: str,
                      platform: str = "h1") -> dict[str, Any]:
     """Test a finding category/CWE against the program's exclusion + weakness rules.
@@ -352,6 +351,7 @@ def check_reportable(category_or_cwe: str, handle: str,
     if not handle or not str(handle).strip():
         raise ValueError("handle is required: silent program default produced wrong-verdict bugs")
     handle = str(handle).strip()
+    platform = str(platform or "h1").strip().lower()
     if platform in ("bugcrowd", "intigriti"):
         return {"platform": platform, "handle": handle,
                 "status": "unsupported", "reportable": None,
@@ -362,7 +362,15 @@ def check_reportable(category_or_cwe: str, handle: str,
     if manifest is None:
         manifest = load_program_scope(handle, refresh=False, platform=platform)
 
-    needle = category_or_cwe.strip().lower()
+    needle = (category_or_cwe or "").strip().lower()
+    if not needle:
+        return {
+            "category_or_cwe": category_or_cwe,
+            "reportable": None,
+            "exclusion_hit": None,
+            "weakness_match": None,
+            "reason": "empty category_or_cwe — pass a category name or CWE id",
+        }
     cwe_norm = re.sub(r"[^0-9]", "", needle) if "cwe" in needle else None
 
     # 1. Excluded categories (scope_exclusions) — a hit means NOT reportable.

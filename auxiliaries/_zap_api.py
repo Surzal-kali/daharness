@@ -59,11 +59,22 @@ def _canonical(url: str) -> str:
 def _canonical_from_envelope(envelope: dict[str, Any]) -> str:
     """Recover the URL an envelope corresponds to from its requestHeader."""
     req = envelope.get("requestHeader", "")
-    # requestHeader starts with "GET <url> HTTP/1.1" -- take the second token.
-    parts = req.split()
-    if len(parts) >= 2:
-        return _canonical(parts[1])
-    return ""
+    lines = req.splitlines()
+    if not lines:
+        return ""
+    parts = lines[0].split()
+    if len(parts) < 2:
+        return ""
+    target = parts[1]
+    if "://" not in target:
+        for line in lines[1:]:
+            if line.lower().startswith("host:"):
+                host = line.split(":", 1)[1].strip()
+                if host:
+                    path = target if target.startswith("/") else f"/{target}"
+                    target = f"http://{host}{path}"
+                break
+    return _canonical(target)
 
 
 def _status_from_headers(response_header: str) -> str:

@@ -111,8 +111,11 @@ def _normalize_header_pairs(value: Any) -> dict[str, str]:
         # raw-request header-block form the model copies out of a Burp unit.
         if ":" in v:
             out: dict[str, str] = {}
-            # BUG [ ]: Splits on ',' and ';', corrupting Cookie/Accept/User-Agent header values.
-            for ln in re.split(r"[\n;,]+", v):
+            if "\n" in v or "\r" in v:
+                parts = re.split(r"\r?\n+", v)
+            else:
+                parts = re.split(r"\s*[,;]\s*(?=[A-Za-z0-9][A-Za-z0-9-]*:\s)", v)
+            for ln in parts:
                 if ":" in ln:
                     k, _, val = ln.partition(":")
                     k, val = k.strip(), val.strip()
@@ -178,11 +181,10 @@ def _csrf_inject(
     csrf = jar.csrf_for(host)
     injected: dict[str, Any] = {"form_field": None, "header": None}
     if csrf.get("header_value"):
-        headers.setdefault("X-CSRFToken", csrf["header_value"])
-        headers.setdefault("X-CSRF-TOKEN", csrf["header_value"])
+        if not any(k.lower() in {"x-csrftoken", "x-csrf-token"} for k in headers):
+            headers["X-CSRFToken"] = csrf["header_value"]
         injected["header"] = csrf["header_value"]
-    # BUG [ ]: Treats json_data={} as falsy; also sends duplicate CSRF headers and stores post-redirect tokens under initial host.
-    if csrf.get("form_name") and csrf.get("form_value") and not json_data:
+    if csrf.get("form_name") and csrf.get("form_value") and json_data is None:
         name, value = csrf["form_name"], csrf["form_value"]
         if isinstance(data, dict):
             if name not in data:
@@ -235,32 +237,35 @@ def _do_session_request(
 
     merged = _merge_headers(headers, None)
     session = requests.Session()
-    applied = jar.apply_to_session(session, url)
-    wire_headers = merged
+    try:
+        applied = jar.apply_to_session(session, url)
+        wire_headers = merged
 
-    injected = None
-    if csrf and (method or "").upper() == "POST":
-        injected = _csrf_inject(host, data, json_data, wire_headers)
-        if injected and injected.get("data") is not None:
-            data = injected["data"]  # body gained the CSRF form field
+        injected = None
+        if csrf and (method or "").upper() == "POST":
+            injected = _csrf_inject(host, data, json_data, wire_headers)
+            if injected and injected.get("data") is not None:
+                data = injected["data"]  # body gained the CSRF form field
 
-    resp, hops = gated_request(
-        method,
-        url,
-        headers=wire_headers,
-        data=data,
-        json=json_data,
-        files=files,
-        verify=not insecure,
-        timeout=(5.0, timeout),
-        max_hops=max_hops,
-        allow_redirects=follow_redirects,
-        session=session,
-    )
+        resp, hops = gated_request(
+            method,
+            url,
+            headers=wire_headers,
+            data=data,
+            json=json_data,
+            files=files,
+            verify=not insecure,
+            timeout=(5.0, timeout),
+            max_hops=max_hops,
+            allow_redirects=follow_redirects,
+            session=session,
+        )
 
-    final_url = hops[-1]["url"] if hops else url
-    received = jar.store_response_cookies(session.cookies, origin=final_url)
-    session.close()
+        final_url = hops[-1]["url"] if hops else url
+        final_host = _host_of(final_url) or host
+        received = jar.store_response_cookies(session.cookies, origin=final_url)
+    finally:
+        session.close()
 
     text = ""
     ctype = resp.headers.get("Content-Type", "")
@@ -273,12 +278,12 @@ def _do_session_request(
     if extract_tokens:
         for t in extract_csrf_tokens(text, dict(resp.headers)):
             jar.store_token(
-                host, t["name"], t["value"],
+                final_host, t["name"], t["value"],
                 token_type="csrf", origin=final_url, context=t["source"],
             )
             tokens_extracted.append(t)
 
-    domain_state = jar.list_state(host)
+    domain_state = jar.list_state(final_host)
     envelope: dict[str, Any] = {
         "status": "Success",
         "method": (method or "GET").upper(),

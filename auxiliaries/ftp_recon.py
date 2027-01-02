@@ -179,6 +179,24 @@ def _transfer_guard(size: int) -> str | None:
     return None
 
 
+class _TransferCapExceeded(Exception):
+    """Sentinel raised when a streaming FTP download exceeds MAX_TRANSFER_BYTES."""
+
+
+def _close_ftp(f) -> None:
+    import logging
+
+    try:
+        f.quit()
+    except Exception:
+        try:
+            f.close()
+        except Exception:
+            logging.getLogger(__name__).debug(
+                "swallowed exception in _close_ftp", exc_info=True
+            )
+
+
 @framework_tool(
     "Download a file over authenticated FTP (size-capped). Scope-gated.",
     next_hints=["report_finding to record the artifact"],
@@ -197,23 +215,56 @@ def ftp_get(host: str, username: str, password: str, remote: str, local: str,
         interface: Accepted for schema consistency; FTP uses plain TCP routing.
     """
     _gate(host)
+    f = None
+    partial_created = False
     try:
         f = _ftp_connect(host, int(port), float(timeout))
         f.login(username, password)
-        size = f.size(remote)
-        guard = _transfer_guard(int(size) if size is not None else -1)
-        if guard:
-            return f"ftp_get refused: {guard}"
-        # BUG [ ]: Unclosed file handle, unclosed FTP connection on error/refusal, and SIZE-less servers bypass _transfer_guard (no streaming cap).
-        f.retrbinary(f"RETR {remote}", open(local, "wb").write,
-                     blocksize=8192)
         try:
-            f.quit()
+            size = f.size(remote)
         except Exception:
-            f.close()
-        return f"ftp_get {host}:{remote} -> {local} ({size} bytes)"
+            import logging
+            logging.getLogger(__name__).debug(
+                "swallowed exception querying FTP SIZE in ftp_get", exc_info=True
+            )
+            size = None
+        if size is not None:
+            guard = _transfer_guard(int(size))
+            if guard:
+                return f"ftp_get refused: {guard}"
+        written = 0
+        with open(local, "wb") as fh:
+            partial_created = True
+
+            def _write_chunk(chunk: bytes) -> None:
+                nonlocal written
+                written += len(chunk)
+                if written > MAX_TRANSFER_BYTES:
+                    raise _TransferCapExceeded(
+                        f"refused: download exceeded the {MAX_TRANSFER_BYTES}-byte "
+                        "transfer cap (raise it by editing MAX_TRANSFER_BYTES)"
+                    )
+                fh.write(chunk)
+
+            f.retrbinary(f"RETR {remote}", _write_chunk, blocksize=8192)
+        return f"ftp_get {host}:{remote} -> {local} ({written} bytes)"
+    except _TransferCapExceeded as e:
+        if partial_created:
+            try:
+                os.unlink(local)
+            except OSError:
+                pass
+        return f"ftp_get refused: {e}"
     except Exception as e:
+        if partial_created:
+            try:
+                os.unlink(local)
+            except OSError:
+                pass
         return f"ftp_get error: {e}"
+    finally:
+        if f is not None:
+            _close_ftp(f)
 
 
 @framework_tool(

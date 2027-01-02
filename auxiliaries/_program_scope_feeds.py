@@ -142,8 +142,9 @@ def _build_manifest(handle: str) -> tuple[dict[str, Any], str | None]:
             out_of_scope_assets.append(entry)
 
     # scope exclusions (excluded report *categories*)
-    # BUG [ ]: Discards fetch errors and caches empty exclusions/weaknesses on transient 429/500 (false reportable=True).
-    _, exclusions, _ = _fetch_all_pages(f"/hackers/programs/{handle}/scope_exclusions")
+    _, exclusions, excl_err = _fetch_all_pages(f"/hackers/programs/{handle}/scope_exclusions")
+    if excl_err:
+        return ({}, f"scope_exclusions: {excl_err}")
     excluded_categories = [
         {
             "category": e.get("attributes", {}).get("category"),
@@ -153,7 +154,9 @@ def _build_manifest(handle: str) -> tuple[dict[str, Any], str | None]:
     ]
 
     # weaknesses (reportable CWE allowlist)
-    _, weaknesses, _ = _fetch_all_pages(f"/hackers/programs/{handle}/weaknesses")
+    _, weaknesses, weak_err = _fetch_all_pages(f"/hackers/programs/{handle}/weaknesses")
+    if weak_err:
+        return ({}, f"weaknesses: {weak_err}")
     weakness_list = [
         {
             "id": w.get("id"),
@@ -435,10 +438,13 @@ def _inti_map_domain(d: dict[str, Any]) -> dict[str, Any]:
     tier = (d.get("tier") or {}).get("value") or ""
     desc = d.get("description") or ""
 
-    # IP range without a CIDR mask → treat as /32 (single host)
+    # IP range without a CIDR mask → treat as single host (/32 IPv4, /128 IPv6)
     if atype == "CIDR" and "/" not in endpoint:
-        # BUG [ ]: Appends /32 to bare IPv6 literals instead of /128 (use ipaddress.ip_address(endpoint).max_prefixlen).
-        endpoint = f"{endpoint}/32"
+        import ipaddress
+        try:
+            endpoint = f"{endpoint}/{ipaddress.ip_address(endpoint).max_prefixlen}"
+        except ValueError:
+            pass
 
     tier_lc = tier.lower()
     return {

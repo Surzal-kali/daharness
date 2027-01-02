@@ -441,10 +441,27 @@ def _parse_masscan_json(out_path: str) -> dict[str, Any] | None:
     }
 
 
+def _extract_oj_path(command: list[str] | None) -> str | None:
+    """Return the path following ``-oJ`` in a persisted masscan argv list."""
+    if not command:
+        return None
+    for i, tok in enumerate(command):
+        if tok == "-oJ" and i + 1 < len(command):
+            return command[i + 1]
+        if tok.startswith("-oJ") and len(tok) > 3:
+            return tok[3:]
+    return None
+
+
 def _parse_masscan_verdict(out_path: str):
-    """Build a verdict_parser closure bound to the job's JSON output file."""
-    def _parser(_log_text: str) -> dict[str, Any]:
-        parsed = _parse_masscan_json(out_path)
+    """Build a verdict_parser closure bound to the job's JSON output file.
+
+    Prefers the polled job's own persisted ``command`` argv when ``job_store``
+    supplies it, so concurrent or reconstructed jobs always read their own file.
+    """
+    def _parser(_log_text: str, command: list[str] | None = None) -> dict[str, Any]:
+        target_path = _extract_oj_path(command) or out_path
+        parsed = _parse_masscan_json(target_path)
         if parsed:
             return parsed
         return {
@@ -456,11 +473,18 @@ def _parse_masscan_verdict(out_path: str):
     return _parser
 
 
-# Fallback parser for reconstructed jobs (closure is gone): try to find
-# the JSON output file from the log text, parse it, or return a minimal
-# verdict.  The live closure (set at launch time) is preferred via the
-# in-process _JOBS entry; this only runs after a restart/reconstruction.
-def _masscan_fallback_verdict(log_text: str) -> dict[str, Any]:
+# Fallback parser for reconstructed jobs (closure is gone): recover the JSON
+# output path from the persisted ``command`` argv passed by job_store.poll(),
+# falling back to scanning log_text if command is unavailable.
+def _masscan_fallback_verdict(
+    log_text: str,
+    command: list[str] | None = None,
+) -> dict[str, Any]:
+    out_path = _extract_oj_path(command)
+    if out_path:
+        parsed = _parse_masscan_json(out_path)
+        if parsed:
+            return parsed
     import re as _re
     m = _re.search(r"-oJ\s+(\S+\.json)", log_text)
     if m:
@@ -598,9 +622,14 @@ def run_masscan(
                         f"requested rate {rate} clamped to MASSCAN_MAX_RATE={cap}"
                     )
                     rate = cap
-            # BUG [ ]: Malformed MASSCAN_MAX_RATE silently drops the rate cap (fail closed or clamp to safe default + warn).
             except ValueError:
-                pass
+                cap = 100
+                rate_warn = (
+                    f"invalid MASSCAN_MAX_RATE={max_rate!r}; clamped to safe "
+                    f"default cap {cap}"
+                )
+                if rate > cap:
+                    rate = cap
 
     # --- exclude ---------------------------------------------------------
     if exclude is None:
@@ -669,27 +698,41 @@ def run_masscan(
     command += parsed_opts.argv
 
     # fixed, non-user-facing output + wait go LAST (belt + suspenders)
+    import tempfile
+
     wait = os.getenv("MASSCAN_WAIT", "10")
-    # BUG [ ]: Predictable /tmp JSON path isn't created with mkstemp/0o600 or cleaned up; fallback verdict parser searches log_text for -oJ which job_store never logs.
-    out_path = os.path.join(
-        os.getenv("BG_JOB_LOG_DIR", "/tmp"),
-        f"masscan_out_{uuid.uuid4().hex[:8]}.json",
+    out_dir = os.getenv("BG_JOB_LOG_DIR", "/tmp")
+    # tempfile.mkstemp creates the file with 0o600 on POSIX.
+    out_fd, out_path = tempfile.mkstemp(
+        prefix="masscan_out_", suffix=".json", dir=out_dir
     )
+    os.close(out_fd)
     command += ["--wait", str(wait), "-oJ", out_path]
 
     # --- launch ----------------------------------------------------------
-    job = launch_job(
-        command,
-        tool_name="masscan",
-        timeout=float(os.getenv("MASSCAN_TIMEOUT", "1800")),
-        target=target,
-        verdict_parser=_parse_masscan_verdict(out_path),
-    )
+    try:
+        job = launch_job(
+            command,
+            tool_name="masscan",
+            timeout=float(os.getenv("MASSCAN_TIMEOUT", "1800")),
+            target=target,
+            verdict_parser=_parse_masscan_verdict(out_path),
+        )
+    except Exception:
+        try:
+            os.unlink(out_path)
+        except OSError:
+            pass
+        raise
     # launch_job(target=...) routes through the fleet scheduler; a
     # duplicate/refused decision envelope carries NO launched job — return
     # it verbatim instead of stamping THIS call's resolved config over it
     # (that config describes a launch that did not happen).
     if job.get("status") in ("duplicate", "refused"):
+        try:
+            os.unlink(out_path)
+        except OSError:
+            pass
         return job
 
     # Surface the resolved config so the secretary model can audit it.
