@@ -665,7 +665,7 @@ def check_scan(target: str | None) -> tuple[bool, str]:
 # Operator control surface — called from the Tool REPL only (not agent tools)
 # --------------------------------------------------------------------------- #
 
-_BOARD_PLATFORMS = ("h1", "bugcrowd", "intigriti", "lab")
+_BOARD_PLATFORMS = ("h1", "bugcrowd", "intigriti")
 
 
 def arm(
