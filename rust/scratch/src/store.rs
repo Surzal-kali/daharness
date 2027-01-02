@@ -2132,7 +2132,10 @@ mod tests {
         assert_eq!(py_repr("plain"), "'plain'");
         assert_eq!(py_repr("it's"), "\"it's\"");
         assert_eq!(py_repr("a'b\"c"), "'a\\'b\"c'");
-        assert_eq!(py_repr("a\\b\nc\rd\te\x1b[31m"), "'a\\\\b\\nc\\rd\\te\\x1b[31m'");
+        assert_eq!(
+            py_repr("a\\b\nc\rd\te\x1b[31m"),
+            "'a\\\\b\\nc\\rd\\te\\x1b[31m'"
+        );
     }
 
     #[test]

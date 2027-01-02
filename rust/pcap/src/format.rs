@@ -104,7 +104,11 @@ fn build_global_header(linktype: u32) -> [u8; GLOBAL_HEADER_SIZE] {
     hdr
 }
 
-fn encode_record_header(ts_sec: u32, ts_usec: u32, data_len: usize) -> std::io::Result<[u8; RECORD_HEADER_SIZE]> {
+fn encode_record_header(
+    ts_sec: u32,
+    ts_usec: u32,
+    data_len: usize,
+) -> std::io::Result<[u8; RECORD_HEADER_SIZE]> {
     let len = u32::try_from(data_len).map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -172,7 +176,10 @@ where
     I: IntoIterator<Item = (u32, u32, &'a [u8])>,
 {
     let out_path = out_path.as_ref();
-    let parent = out_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let fname = out_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

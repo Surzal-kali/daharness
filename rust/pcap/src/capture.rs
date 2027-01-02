@@ -33,7 +33,9 @@ pub fn write_capture_records_atomic(
     crate::format::write_pcap_atomic(
         path,
         linktype,
-        packets.iter().map(|p| (p.ts_sec, p.ts_usec, p.data.as_slice())),
+        packets
+            .iter()
+            .map(|p| (p.ts_sec, p.ts_usec, p.data.as_slice())),
     )
 }
 
@@ -124,7 +126,9 @@ pub fn sniff(
                 let ts = &pkt.header.ts;
                 let raw_sec = ts.tv_sec.max(0) as u64;
                 let raw_us = ts.tv_usec.max(0) as u64;
-                let ts_sec = raw_sec.saturating_add(raw_us / 1_000_000).min(u32::MAX as u64) as u32;
+                let ts_sec = raw_sec
+                    .saturating_add(raw_us / 1_000_000)
+                    .min(u32::MAX as u64) as u32;
                 let ts_usec = (raw_us % 1_000_000) as u32;
                 out.push(CapturedPacket {
                     ts_sec,

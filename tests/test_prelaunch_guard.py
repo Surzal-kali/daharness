@@ -634,7 +634,7 @@ def test_parse_cap_xattr_bare_p_grant_is_inert():
     """``setcap cap_net_raw+p`` stores the bit but never reaches the
     effective set for an unprivileged exec — the probe must not upgrade it."""
     from auxiliaries.framework_status import _parse_cap_xattr
-    blob = struct.pack("<4I", 0x02000000, 1 << 13, 0, 0)
+    blob = struct.pack("<5I", 0x02000000, 1 << 13, 0, 0, 0)
     dec = _parse_cap_xattr(blob)
     assert dec["cap_net_raw"] is False
     assert dec["cap_net_raw_in_permitted"] is True

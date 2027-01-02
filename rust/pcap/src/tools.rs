@@ -910,7 +910,10 @@ mod tests {
         let bytes = std::fs::read(&path1).unwrap();
         std::fs::write(&path1, &bytes[..bytes.len() - 3]).unwrap();
         let out1 = load_pcap("trunc1.pcap", 0, 50, None, None, 0, &c);
-        assert!(out1.contains("Warning: capture file is truncated."), "{out1}");
+        assert!(
+            out1.contains("Warning: capture file is truncated."),
+            "{out1}"
+        );
     }
 
     #[test]
