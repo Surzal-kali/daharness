@@ -157,11 +157,9 @@ class Collection:
         # underscore only) so it is a safe SQLite identifier — never
         # interpolated raw from untrusted input.
         self._table = f"vs_{self.name}"
-        # In-memory vector cache (loaded lazily, invalidated on mutation).
-        self._cache: dict[str, np.ndarray] = {}
-        self._cache_valid = False
-        # RLock (reentrant) so query() can hold the guard and still call
-        # _load_cache() without deadlocking.
+        # RLock (reentrant) guards concurrent collection operations on the
+        # calling thread. Vectors are read directly from SQLite (no stale
+        # cross-process in-memory cache; brute-force over ~200 rows is <1 ms).
         self._lock = threading.RLock()
         self._ensure_table()
 
@@ -182,25 +180,37 @@ class Collection:
             )
             self._conn.commit()
 
-    # BUG: [R2] _cache_valid is never invalidated across processes (stale vectors after re-index) and np.frombuffer(row[1]) crashes on NULL embeddings.
-    def _load_cache(self) -> None:
-        """Load all vectors into memory for brute-force search."""
-        with self._lock:
-            if self._cache_valid:
-                return
-            self._cache.clear()
-            for row in self._conn.execute(
-                f"SELECT id, embedding FROM {self._table}"
-            ):
-                self._cache[row[0]] = np.frombuffer(row[1], dtype=np.float32)
-            self._cache_valid = True
+    @staticmethod
+    def _validate_batch(
+        ids: list[str],
+        embeddings: list[list[float]],
+        metadatas: list[dict[str, Any]] | None,
+        documents: list[str] | None,
+    ) -> tuple[list[dict[str, Any] | None], list[str]]:
+        """Validate parallel batch list lengths without treating [] as falsy."""
+        n = len(ids)
+        if len(embeddings) != n:
+            raise ValueError(
+                f"Length mismatch: ids ({n}) != embeddings ({len(embeddings)})"
+            )
+        if metadatas is None:
+            norm_metas: list[dict[str, Any] | None] = [None] * n
+        elif len(metadatas) != n:
+            raise ValueError(
+                f"Length mismatch: ids ({n}) != metadatas ({len(metadatas)})"
+            )
+        else:
+            norm_metas = metadatas
+        if documents is None:
+            norm_docs: list[str] = [""] * n
+        elif len(documents) != n:
+            raise ValueError(
+                f"Length mismatch: ids ({n}) != documents ({len(documents)})"
+            )
+        else:
+            norm_docs = documents
+        return norm_metas, norm_docs
 
-    def _invalidate_cache(self) -> None:
-        with self._lock:
-            self._cache_valid = False
-            self._cache.clear()
-
-    # BUG: [R3] add/upsert commit row-by-row without validating list lengths, leave partial open transactions on mid-loop failure, and treat metadatas=[] as falsy.
     def add(
         self,
         ids: list[str],
@@ -208,28 +218,38 @@ class Collection:
         metadatas: list[dict[str, Any]] | None = None,
         documents: list[str] | None = None,
     ) -> None:
-        """Add entries. Raises if an id already exists (use upsert to replace)."""
-        metadatas = metadatas or [None] * len(ids)
-        documents = documents or [""] * len(ids)
+        """Add entries atomically. Raises if an id already exists (use upsert to replace)."""
+        norm_metas, norm_docs = self._validate_batch(ids, embeddings, metadatas, documents)
+        if not ids:
+            return
         with self._lock:
-            for i, entry_id in enumerate(ids):
-                existing = self._conn.execute(
-                    f"SELECT 1 FROM {self._table} WHERE id = ?", (entry_id,)
-                ).fetchone()
-                if existing:
-                    raise ValueError(f"Duplicate id: {entry_id}")
-                meta_json = json.dumps(metadatas[i]) if metadatas[i] else None
-                self._conn.execute(
-                    f"INSERT INTO {self._table} (id, embedding, document, metadata) VALUES (?, ?, ?, ?)",
-                    (
-                        entry_id,
-                        _serialize_vector(embeddings[i]),
-                        documents[i] or "",
-                        meta_json,
-                    ),
-                )
-            self._conn.commit()
-            self._invalidate_cache()
+            started_tx = False
+            try:
+                if not self._conn.in_transaction:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    started_tx = True
+                for i, entry_id in enumerate(ids):
+                    existing = self._conn.execute(
+                        f"SELECT 1 FROM {self._table} WHERE id = ?", (entry_id,)
+                    ).fetchone()
+                    if existing:
+                        raise ValueError(f"Duplicate id: {entry_id}")
+                    meta_json = json.dumps(norm_metas[i]) if norm_metas[i] is not None else None
+                    self._conn.execute(
+                        f"INSERT INTO {self._table} (id, embedding, document, metadata) VALUES (?, ?, ?, ?)",
+                        (
+                            entry_id,
+                            _serialize_vector(embeddings[i]),
+                            norm_docs[i] or "",
+                            meta_json,
+                        ),
+                    )
+                if started_tx:
+                    self._conn.commit()
+            except BaseException:
+                if started_tx and self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
 
     def upsert(
         self,
@@ -238,23 +258,33 @@ class Collection:
         metadatas: list[dict[str, Any]] | None = None,
         documents: list[str] | None = None,
     ) -> None:
-        """Add or replace entries (INSERT OR REPLACE)."""
-        metadatas = metadatas or [None] * len(ids)
-        documents = documents or [""] * len(ids)
+        """Add or replace entries atomically (INSERT OR REPLACE)."""
+        norm_metas, norm_docs = self._validate_batch(ids, embeddings, metadatas, documents)
+        if not ids:
+            return
         with self._lock:
-            for i, entry_id in enumerate(ids):
-                meta_json = json.dumps(metadatas[i]) if metadatas[i] else None
-                self._conn.execute(
-                    f"INSERT OR REPLACE INTO {self._table} (id, embedding, document, metadata) VALUES (?, ?, ?, ?)",
-                    (
-                        entry_id,
-                        _serialize_vector(embeddings[i]),
-                        documents[i] or "",
-                        meta_json,
-                    ),
-                )
-            self._conn.commit()
-            self._invalidate_cache()
+            started_tx = False
+            try:
+                if not self._conn.in_transaction:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    started_tx = True
+                for i, entry_id in enumerate(ids):
+                    meta_json = json.dumps(norm_metas[i]) if norm_metas[i] is not None else None
+                    self._conn.execute(
+                        f"INSERT OR REPLACE INTO {self._table} (id, embedding, document, metadata) VALUES (?, ?, ?, ?)",
+                        (
+                            entry_id,
+                            _serialize_vector(embeddings[i]),
+                            norm_docs[i] or "",
+                            meta_json,
+                        ),
+                    )
+                if started_tx:
+                    self._conn.commit()
+            except BaseException:
+                if started_tx and self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
 
     def delete(self, ids: list[str]) -> None:
         """Delete entries by id. No-op for missing ids."""
@@ -266,7 +296,6 @@ class Collection:
                 f"DELETE FROM {self._table} WHERE id IN ({placeholders})", ids
             )
             self._conn.commit()
-            self._invalidate_cache()
 
     def get(
         self,
@@ -345,22 +374,21 @@ class Collection:
         flat_where = _normalize_where(where)
 
         with self._lock:
-            self._load_cache()
-
-            # TODO: [R2] Still fetches every embedding blob from SQLite on cache hits — drop _cache (fine at ~200 rows) or key invalidation on PRAGMA data_version.
             all_rows = self._conn.execute(
                 f"SELECT id, embedding, document, metadata FROM {self._table}"
             ).fetchall()
 
-            # Build filtered candidate list.
+            # Build filtered candidate list directly from the snapshot so
+            # cross-process re-indexes are always visible and NULL/corrupt
+            # embedding blobs are skipped cleanly.
             candidates: list[tuple[str, np.ndarray, str, str]] = []
             for row in all_rows:
                 entry_id, emb_blob, doc, meta_json = row
                 if flat_where and not _where_matches(meta_json or "", flat_where):
                     continue
-                vec = self._cache.get(entry_id)
-                if vec is None:
-                    vec = np.frombuffer(emb_blob, dtype=np.float32) if emb_blob else np.zeros(1, dtype=np.float32)
+                if not emb_blob or len(emb_blob) % 4 != 0:
+                    continue
+                vec = np.frombuffer(emb_blob, dtype=np.float32)
                 candidates.append((entry_id, vec, doc or "", meta_json or ""))
 
             all_ids: list[list[str]] = []
@@ -381,10 +409,15 @@ class Collection:
 
                 scored: list[tuple[float, str, str, str]] = []
                 for entry_id, vec, doc, meta_json in candidates:
-                    v_norm = np.linalg.norm(vec)
-                    if v_norm == 0:
+                    if vec.shape != q.shape:
+                        logger.debug(
+                            "[vector_store] skipping %s in %s due to dim mismatch (%s != %s)",
+                            entry_id, self.name, vec.shape, q.shape,
+                        )
                         continue
-                    # BUG: [R4] No vec.shape == q.shape check — mixed embedding dimensions crash query() with ValueError during EMBED_MODEL migrations.
+                    v_norm = np.linalg.norm(vec)
+                    if v_norm == 0 or not np.isfinite(v_norm):
+                        continue
                     cosine = float(np.dot(q, vec) / (q_norm * v_norm))
                     distance = 1.0 - cosine
                     scored.append((distance, entry_id, doc, meta_json))
@@ -559,9 +592,8 @@ class VectorStore:
         """Return all known collections. Mirrors ChromaDB's API."""
         with self._lock:
             # Discover any tables that exist in the DB but aren't cached.
-            # BUG: [R9] Unescaped SQL LIKE wildcard `_` in 'vs_%' matches tables like 'vsXfoo'; use LIKE 'vs\_%' ESCAPE '\'.
             rows = self._conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'vs_%'"
+                r"SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'vs\_%' ESCAPE '\'"
             ).fetchall()
             for row in rows:
                 table_name = row[0]

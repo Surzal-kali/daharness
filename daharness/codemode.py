@@ -36,6 +36,8 @@ DEFAULT_MAX_OUTPUT_TOKENS = 10_000
 MAX_OUTPUT_TOKENS = 40_000
 MAX_STORE_VALUE_BYTES = 262_144
 MAX_STORE_TOTAL_BYTES = 1_048_576
+MAX_STORE_BUCKETS = 256
+MAX_STORE_TTL_SECONDS = 3600.0
 MAX_CELL_LOGS = 512
 MAX_EVENTS_PER_CELL = 2_000
 CHARS_PER_TOKEN = 4
@@ -89,7 +91,21 @@ def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
         return default
 
 
-# BUG: [R22] Unchecked int() conversion crashes on non-numeric @options values ("fast", null) and accepts bool (true -> 1); extract _parse_pragma_int helper.
+def _parse_pragma_int(
+    raw: Any,
+    name: str,
+    *,
+    minimum: int,
+    maximum: int | None = None,
+) -> tuple[int, str | None]:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return 0, f"{name} must be an integer"
+    if raw < minimum:
+        op = "> 0" if minimum == 1 else f">= {minimum}"
+        return 0, f"{name} must be {op}"
+    return (min(raw, maximum) if maximum is not None else raw), None
+
+
 def parse_cell_options(
     code: str,
     *,
@@ -135,31 +151,31 @@ def parse_cell_options(
     if "scope_mode" in parsed:
         return opts, "scope_mode cannot be overridden inside // @options"
 
-    if "timeout_ms" in parsed:
-        val = int(parsed["timeout_ms"])
-        if val <= 0:
-            return opts, "timeout_ms must be > 0"
-        opts["timeout_ms"] = min(val, max_timeout_ms)
-
-    if "memory_limit_mb" in parsed:
-        val = int(parsed["memory_limit_mb"])
-        if val <= 0:
-            return opts, "memory_limit_mb must be > 0"
-        opts["memory_limit_mb"] = min(val, max_memory_mb)
-
-    if "max_output_tokens" in parsed:
-        val = int(parsed["max_output_tokens"])
-        if val <= 0:
-            return opts, "max_output_tokens must be > 0"
-        opts["max_output_tokens"] = min(val, max_output_tokens)
-
-    if "interrupt_budget" in parsed:
-        val = int(parsed["interrupt_budget"])
-        if val < 0:
-            return opts, "interrupt_budget must be >= 0"
-        opts["interrupt_budget"] = val
+    specs = (
+        ("timeout_ms", 1, max_timeout_ms),
+        ("memory_limit_mb", 1, max_memory_mb),
+        ("max_output_tokens", 1, max_output_tokens),
+        ("interrupt_budget", 0, None),
+    )
+    for key, minimum, maximum in specs:
+        if key in parsed:
+            val, err = _parse_pragma_int(parsed[key], key, minimum=minimum, maximum=maximum)
+            if err is not None:
+                return opts, err
+            opts[key] = val
 
     return opts, None
+
+
+def _clip_utf8_bytes(text: str, max_bytes: int) -> tuple[str, int, bool]:
+    """Clip ``text`` on a UTF-8 character boundary to at most ``max_bytes``."""
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= max_bytes:
+        return text, len(raw), False
+    if max_bytes <= 0:
+        return "", 0, True
+    clipped = raw[:max_bytes].decode("utf-8", errors="ignore")
+    return clipped, len(clipped.encode("utf-8")), True
 
 
 def _truncate_text(text: str, max_chars: int) -> tuple[str, bool]:
@@ -257,14 +273,17 @@ class CellEventLog:
     events: list[dict[str, Any]] = field(default_factory=list)
     done: bool = False
     condition: asyncio.Condition = field(default_factory=asyncio.Condition)
+    _next_id: int = 1
 
     async def append(self, event: dict[str, Any]) -> dict[str, Any]:
         async with self.condition:
-            # BUG: [R25] Rollover at MAX_EVENTS_PER_CELL overwrites events[-1] with id=2001 — SSE readers at idx=2000 exit without ever seeing done.
-            seq = len(self.events) + 1
+            seq = self._next_id
+            self._next_id += 1
             record = {**event, "id": seq}
             if len(self.events) >= MAX_EVENTS_PER_CELL:
                 # Preserve tail events + mark done cleanly on runaway logs.
+                # Readers filter by monotonic event id (never list index), so
+                # overwriting events[-1] still delivers done.
                 if event.get("type") == "done":
                     self.events[-1] = record
             else:
@@ -275,17 +294,20 @@ class CellEventLog:
             return record
 
     async def stream(self, start_after_id: int = 0) -> AsyncIterator[dict[str, Any]]:
-        idx = max(0, int(start_after_id))
+        cursor = max(0, int(start_after_id))
         while True:
             async with self.condition:
-                while idx >= len(self.events) and not self.done:
+                while not self.done and (
+                    not self.events or int(self.events[-1]["id"]) <= cursor
+                ):
                     await self.condition.wait()
-                batch = self.events[idx:]
+                batch = [ev for ev in self.events if int(ev["id"]) > cursor]
                 is_done = self.done
+                last_id = int(self.events[-1]["id"]) if self.events else cursor
             for ev in batch:
-                idx = int(ev["id"])
+                cursor = int(ev["id"])
                 yield ev
-            if is_done and idx >= len(self.events):
+            if is_done and cursor >= last_id:
                 break
 
 
@@ -301,11 +323,16 @@ class _ActiveCell:
     done_future: asyncio.Future[dict[str, Any]]
     outputs: list[str] = field(default_factory=list)
     console: list[dict[str, str]] = field(default_factory=list)
+    output_bytes: int = 0
+    console_bytes: int = 0
+    output_truncated: bool = False
+    console_truncated: bool = False
     tool_calls: int = 0
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     started_at: float = field(default_factory=time.monotonic)
     in_flight_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     cancelled: bool = False
+    finalized: bool = False
 
 
 class CodemodeService:
@@ -334,9 +361,10 @@ class CodemodeService:
         self._start_lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
         self._active: dict[str, _ActiveCell] = {}
+        self._reserved_ids: set[str] = set()
         self._logs: OrderedDict[str, CellEventLog] = OrderedDict()
-        # TODO: [R28] Bound _stores with LRU/TTL (unbounded unique turn_keys leak RAM), measure UTF-8 bytes instead of len(v), and isolate missing (chat_id, turn_key) per cell_id.
-        self._stores: dict[tuple[str, str], dict[str, str]] = {}
+        # Bounded LRU + TTL map: store_key -> (last_access_monotonic, {k: v}).
+        self._stores: OrderedDict[tuple[str, str], tuple[float, dict[str, str]]] = OrderedDict()
         self._queued = 0
 
     def _get_worker_sem(self) -> asyncio.Semaphore:
@@ -358,11 +386,38 @@ class CodemodeService:
     def get_event_log(self, cell_id: str) -> CellEventLog | None:
         return self._logs.get(cell_id)
 
-    def _store_key(self, agent_id: str, chat_id: str | None, turn_key: str | None) -> tuple[str, str]:
-        # Scope to session branch when chat_id is supplied; otherwise isolate per
-        # turn_key so state never leaks across agent_ids or separate turns.
-        branch = (chat_id or "").strip() or (turn_key or "__no_turn__").strip()
+    def _store_key(
+        self,
+        agent_id: str,
+        chat_id: str | None,
+        turn_key: str | None,
+        cell_id: str = "",
+    ) -> tuple[str, str]:
+        # Scope to session branch when chat_id is supplied; else turn_key; else
+        # isolate per cell_id so unrelated calls never share a global bucket.
+        clean_chat = (chat_id or "").strip()
+        clean_turn = (turn_key or "").strip()
+        branch = clean_chat or clean_turn or f"__cell__:{cell_id}"
         return (agent_id, branch)
+
+    def _prune_stores(self, now: float | None = None) -> None:
+        ts = time.monotonic() if now is None else now
+        expired = [k for k, (last_ts, _b) in self._stores.items() if ts - last_ts > MAX_STORE_TTL_SECONDS]
+        for k in expired:
+            self._stores.pop(k, None)
+        while len(self._stores) > MAX_STORE_BUCKETS:
+            self._stores.popitem(last=False)
+
+    def _read_store_snapshot(self, key: tuple[str, str]) -> dict[str, str]:
+        now = time.monotonic()
+        self._prune_stores(now)
+        entry = self._stores.get(key)
+        if entry is None:
+            return {}
+        _old_ts, bucket = entry
+        self._stores[key] = (now, bucket)
+        self._stores.move_to_end(key)
+        return dict(bucket)
 
     def _apply_store_writes(self, key: tuple[str, str], writes_json: str) -> None:
         try:
@@ -372,7 +427,10 @@ class CodemodeService:
             return
         if not isinstance(writes, list) or not writes:
             return
-        bucket = dict(self._stores.get(key, {}))
+        now = time.monotonic()
+        self._prune_stores(now)
+        existing_entry = self._stores.get(key)
+        bucket = dict(existing_entry[1]) if existing_entry is not None else {}
         for item in writes:
             if not isinstance(item, list) or not item:
                 continue
@@ -381,11 +439,20 @@ class CodemodeService:
                 continue
             if len(item) == 1:
                 bucket.pop(k, None)
-            elif len(item) >= 2 and isinstance(item[1], str) and len(item[1]) <= MAX_STORE_VALUE_BYTES:
+            elif (
+                len(item) >= 2
+                and isinstance(item[1], str)
+                and len(item[1].encode("utf-8")) <= MAX_STORE_VALUE_BYTES
+            ):
                 bucket[k] = item[1]
-        total = sum(len(v) for v in bucket.values())
+        total = sum(len(k.encode("utf-8")) + len(v.encode("utf-8")) for k, v in bucket.items())
         if total <= MAX_STORE_TOTAL_BYTES:
-            self._stores[key] = bucket
+            if bucket:
+                self._stores[key] = (now, bucket)
+                self._stores.move_to_end(key)
+                self._prune_stores(now)
+            else:
+                self._stores.pop(key, None)
         else:
             logger.warning("codemode store write rejected for %s: total %d > %d", key, total, MAX_STORE_TOTAL_BYTES)
 
@@ -474,14 +541,44 @@ class CodemodeService:
         if mtype == "output":
             kind = msg.get("kind")
             text = str(msg.get("text") or "")
+            max_bytes = max(1024, cell.max_output_tokens * CHARS_PER_TOKEN)
             if kind == "console":
-                # BUG: [R20] cell.console is never capped or truncated (and outputs/event_log grow unbounded until cell exit); enforce running byte caps at ingestion.
                 level = str(msg.get("level") or "log")
-                cell.console.append({"level": level, "text": text})
-                await cell.event_log.append({"type": "output", "kind": "console", "level": level, "text": text})
+                remaining = max_bytes - cell.console_bytes
+                if remaining <= 0:
+                    if not cell.console_truncated:
+                        cell.console_truncated = True
+                        notice = "...[console output truncated]..."
+                        cell.console.append({"level": "warn", "text": notice})
+                        await cell.event_log.append(
+                            {"type": "output", "kind": "console", "level": "warn", "text": notice}
+                        )
+                    return
+                clipped, nbytes, was_trunc = _clip_utf8_bytes(text, remaining)
+                cell.console_bytes += nbytes
+                if was_trunc:
+                    cell.console_truncated = True
+                if clipped:
+                    cell.console.append({"level": level, "text": clipped})
+                    await cell.event_log.append(
+                        {"type": "output", "kind": "console", "level": level, "text": clipped}
+                    )
             else:
-                cell.outputs.append(text)
-                await cell.event_log.append({"type": "output", "kind": "text", "text": text})
+                remaining = max_bytes - cell.output_bytes
+                if remaining <= 0:
+                    if not cell.output_truncated:
+                        cell.output_truncated = True
+                        notice = "...[output truncated]..."
+                        cell.outputs.append(notice)
+                        await cell.event_log.append({"type": "output", "kind": "text", "text": notice})
+                    return
+                clipped, nbytes, was_trunc = _clip_utf8_bytes(text, remaining)
+                cell.output_bytes += nbytes
+                if was_trunc:
+                    cell.output_truncated = True
+                if clipped:
+                    cell.outputs.append(clipped)
+                    await cell.event_log.append({"type": "output", "kind": "text", "text": clipped})
             return
 
         if mtype == "call":
@@ -643,15 +740,17 @@ class CodemodeService:
         value: Any = None,
         error: Any = None,
     ) -> None:
-        if cell.cell_id in self._active:
-            del self._active[cell.cell_id]
+        if cell.finalized:
+            return
+        cell.finalized = True
+        self._active.pop(cell.cell_id, None)
         for task in list(cell.in_flight_tasks):
             if not task.done():
                 task.cancel()
 
         wall_ms = round((time.monotonic() - cell.started_at) * 1000.0, 2)
         max_chars = cell.max_output_tokens * CHARS_PER_TOKEN
-        truncated = False
+        truncated = cell.output_truncated or cell.console_truncated
         capped_outputs: list[str] = []
         remaining = max_chars
         for item in cell.outputs:
@@ -701,16 +800,22 @@ class CodemodeService:
         if not cell.done_future.done():
             cell.done_future.set_result(result)
 
-    # BUG: [R24] Race with _handle_message("done") across await _send_supervisor emits duplicate done events; _send_supervisor errors also leave cell stuck in _active.
     async def cancel_cell(self, cell_id: str, reason: str = "Cell cancelled") -> bool:
         cell = self._active.get(cell_id)
-        if cell is None:
+        if cell is None or cell.finalized:
             return False
         cell.cancelled = True
         for task in list(cell.in_flight_tasks):
             if not task.done():
                 task.cancel()
-        await self._send_supervisor({"type": "cancel", "cell_id": cell_id, "reason": reason})
+        try:
+            await self._send_supervisor({"type": "cancel", "cell_id": cell_id, "reason": reason})
+        except Exception:
+            logger.debug(
+                "swallowed exception sending cancel to codemode supervisor for %s",
+                cell_id,
+                exc_info=True,
+            )
         await self._finalize_cell(
             cell,
             ok=False,
@@ -826,8 +931,7 @@ class CodemodeService:
             return _error_envelope("SyntaxError", opt_err)
 
         cid = (cell_id or "").strip() or f"cell-{uuid4().hex[:12]}"
-        # BUG: [R23] Duplicate cell_id check runs before awaiting sem while _active insert runs after — concurrent queued duplicates hang the first caller; cancelled queued tasks leak open CellEventLogs.
-        if cid in self._active:
+        if cid in self._active or cid in self._reserved_ids:
             return {
                 "cell_id": cid,
                 "scope_mode": scope_mode,
@@ -842,13 +946,14 @@ class CodemodeService:
                 "events_count": 0,
             }
 
+        self._reserved_ids.add(cid)
         event_log = CellEventLog(cell_id=cid, agent_id=agent_id)
         self._logs[cid] = event_log
         while len(self._logs) > MAX_CELL_LOGS:
             self._logs.popitem(last=False)
 
         loop = asyncio.get_running_loop()
-        store_key = self._store_key(agent_id, chat_id, turn_key)
+        store_key = self._store_key(agent_id, chat_id, turn_key, cid)
         cell = _ActiveCell(
             cell_id=cid,
             agent_id=agent_id,
@@ -868,13 +973,14 @@ class CodemodeService:
             async with sem:
                 self._queued -= 1
                 dequeued = True
+                self._reserved_ids.discard(cid)
                 self._active[cid] = cell
                 await self._ensure_supervisor()
                 tools_payload = [
                     {"name": name, "description": TOOL_SPECS[name]}
                     for name in SCOPE_MODE_TOOLS[scope_mode]
                 ]
-                store_snapshot = dict(self._stores.get(store_key, {}))
+                store_snapshot = self._read_store_snapshot(store_key)
                 await self._send_supervisor(
                     {
                         "type": "start",
@@ -889,7 +995,14 @@ class CodemodeService:
                 )
                 return await cell.done_future
         except asyncio.CancelledError:
-            await self.cancel_cell(cid, "Request cancelled")
+            if dequeued:
+                await self.cancel_cell(cid, "Request cancelled")
+            else:
+                await self._finalize_cell(
+                    cell,
+                    ok=False,
+                    error={"name": "CancelledError", "message": "Request cancelled", "interrupted": True},
+                )
             raise
         except Exception as exc:  # noqa: BLE001 - surface supervisor launch errors cleanly
             logger.debug("swallowed exception in CodemodeService.execute", exc_info=True)
@@ -900,6 +1013,7 @@ class CodemodeService:
             )
             return await cell.done_future
         finally:
+            self._reserved_ids.discard(cid)
             if not dequeued:
                 self._queued -= 1
 

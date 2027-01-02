@@ -76,8 +76,9 @@ def format_rejection(env: dict[str, Any]) -> str:
     )
 
 
-# BUG: [R17] Echoes raw payload / arg names / "" into rejection["tool_id"]; accept optional tool_id param so callers get the real module_id.
-def normalize_arguments(arguments: Any) -> tuple[dict | None, dict | None]:
+def normalize_arguments(
+    arguments: Any, tool_id: str = ""
+) -> tuple[dict | None, dict | None]:
     """Parse/normalize ``arguments`` and enforce size caps.
 
     Returns ``(args_dict, None)`` on pass or ``(None, rejection_envelope)``.
@@ -96,34 +97,34 @@ def normalize_arguments(arguments: Any) -> tuple[dict | None, dict | None]:
         raw = arguments.strip()
         if len(raw.encode("utf-8", errors="replace")) > MAX_ARGS_BYTES:
             return None, rejection(
-                raw[:80],
+                tool_id,
                 f"'arguments' payload too large ({len(raw)} chars > {MAX_ARGS_BYTES} bytes).",
             )
         try:
             parsed = json.loads(raw)
         except json.JSONDecodeError as e:
             return None, rejection(
-                raw[:80],
+                tool_id,
                 f"'arguments' is not valid JSON: {e}. "
                 "Send arguments as a JSON object of named parameters.",
             )
         if not isinstance(parsed, dict):
             return None, rejection(
-                raw[:80],
+                tool_id,
                 f"'arguments' must be a JSON object (named parameters), "
                 f"got {type(parsed).__name__}.",
             )
         args = parsed
     else:
         return None, rejection(
-            str(arguments)[:80],
+            tool_id,
             f"'arguments' must be a JSON object (named parameters), "
             f"got {type(arguments).__name__}.",
         )
 
     if "_raw" in args:
         return None, rejection(
-            "",
+            tool_id,
             "'arguments' contained an unparsed '_raw' payload — arguments must "
             "be a JSON object of named parameters per the tool's schema.",
         )
@@ -131,26 +132,26 @@ def normalize_arguments(arguments: Any) -> tuple[dict | None, dict | None]:
     try:
         blob = json.dumps(args, default=str)
     except (TypeError, ValueError) as e:
-        return None, rejection("", f"'arguments' is not JSON-serializable: {e}")
+        return None, rejection(tool_id, f"'arguments' is not JSON-serializable: {e}")
     if len(blob.encode("utf-8", errors="replace")) > MAX_ARGS_BYTES:
         return None, rejection(
-            "",
+            tool_id,
             f"'arguments' too large ({len(blob)} chars serialized > {MAX_ARGS_BYTES} bytes).",
         )
     if len(args) > MAX_ARG_ITEMS:
         return None, rejection(
-            "",
+            tool_id,
             f"'arguments' has {len(args)} keys > {MAX_ARG_ITEMS} cap.",
         )
     for key, value in args.items():
         if isinstance(value, str) and len(value) > MAX_ARG_STR_LEN:
             return None, rejection(
-                key,
+                tool_id,
                 f"argument '{key}' too large ({len(value)} chars > {MAX_ARG_STR_LEN}).",
             )
         if isinstance(value, (list, dict)) and len(value) > MAX_ARG_ITEMS:
             return None, rejection(
-                key,
+                tool_id,
                 f"argument '{key}' has {len(value)} items > {MAX_ARG_ITEMS} cap.",
             )
     return args, None
@@ -174,6 +175,13 @@ def _is_missing(val: Any) -> bool:
 
 _BOOL_TRUE = {"true", "yes", "1", "on"}
 _BOOL_FALSE = {"false", "no", "0", "off"}
+
+
+def _coerce_pair_list(value: list) -> dict[str, str] | None:
+    """Convert a list of 2-element list/tuple pairs to a dict, else None."""
+    if all(isinstance(p, (list, tuple)) and len(p) == 2 for p in value):
+        return {str(p[0]): str(p[1]) for p in value}
+    return None
 
 
 def _coerce_arg_value(name: str, value: Any, schema_type: str) -> Any:
@@ -272,11 +280,14 @@ def _coerce_arg_value(name: str, value: Any, schema_type: str) -> Any:
         if isinstance(value, dict):
             return value
         if isinstance(value, list):
-            # BUG: [R14] len(p) crashes with TypeError on non-sized items ([1, 2]), coerces ["ab"] -> {"a": "b"}, and silently drops bad items; reuse check from lines 297-300.
             # requests' native headers shape: a list of (name, value) pairs.
-            # Pairs of pairs collapse to their first element (dup headers are
-            # undefined in HTTP/1.1 semantics, last-value wins in requests).
-            return {str(p[0]): str(p[1]) for p in value if len(p) == 2}
+            coerced = _coerce_pair_list(value)
+            if coerced is None:
+                raise ValueError(
+                    f"argument '{name}' must be an object/dict or list of "
+                    f"[key, value] pairs, got {value!r}"
+                )
+            return coerced
         if isinstance(value, str):
             v = value.strip()
             if not v:
@@ -296,10 +307,10 @@ def _coerce_arg_value(name: str, value: Any, schema_type: str) -> Any:
                 )
             if isinstance(parsed, dict):
                 return parsed
-            if isinstance(parsed, list) and parsed and all(
-                isinstance(p, (list, tuple)) and len(p) == 2 for p in parsed
-            ):
-                return {str(p[0]): str(p[1]) for p in parsed}
+            if isinstance(parsed, list) and parsed:
+                coerced = _coerce_pair_list(parsed)
+                if coerced is not None:
+                    return coerced
             raise ValueError(
                 f"argument '{name}' must be an object/dict, got JSON {type(parsed).__name__}: {parsed!r}"
             )
@@ -331,22 +342,14 @@ def validate_against_manifest(args: dict, manifest: Any) -> dict | None:
 
     # 1. Unknown keys.
     if properties:
-        # BUG: [R15] Case-insensitive allowance here conflicts with case-sensitive checks below (wrong-case optional args bypass validation), and `not k.startswith("_")` admits arbitrary underscore keys.
         declared = set(properties.keys())
-        declared_lower = {d.lower() for d in declared}
-        extra = [
-            k
-            for k in args
-            if k not in declared
-            and k.lower() not in declared_lower
-            and not k.startswith("_")
-        ]
+        extra = [k for k in args if k not in declared]
         if extra:
             return rejection(
                 tool_id,
                 f"unknown argument(s): {extra}. Tool '{tool_id}' only accepts "
                 f"these keys: {sorted(declared)}.",
-                accepted=declared, 
+                accepted=declared,
                 required=required,
             )
 

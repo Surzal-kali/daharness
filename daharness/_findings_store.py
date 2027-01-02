@@ -340,9 +340,11 @@ def set_finding_lifecycle(
     closed_by: str | None,
     closed_reason: str | None,
     ts: str,
+    *,
+    commit: bool = True,
 ) -> None:
     """Persist a lifecycle transition (open branch clears the audit trail)."""
-    with conn:
+    def _apply() -> None:
         if status == "open":
             # Reopening: clear the closure audit trail so we don't
             # overwrite the original closed_ts with the reopen time
@@ -353,6 +355,12 @@ def set_finding_lifecycle(
                 FINDING_CLOSE_SQL,
                 (status, superseded_by, closed_by, closed_reason, ts, finding_id),
             )
+
+    if commit:
+        with conn:
+            _apply()
+    else:
+        _apply()
 
 
 def supersede_chain(conn: sqlite3.Connection, finding_id: str) -> set:

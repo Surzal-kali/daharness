@@ -14,6 +14,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -57,6 +58,7 @@ _EXECUTED_LANE: contextvars.ContextVar[str] = contextvars.ContextVar(
 # same pattern tool_repl's _brain_pack/_brain_read_message use).
 _HEADER_FORMAT = "!I"
 _MAX_MESSAGE_SIZE = 10 * 1024 * 1024
+_CLI_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
 
 def _brain_pack_message(payload: bytes) -> bytes:
@@ -140,9 +142,9 @@ class ExecutorMixin:
         # bogus keys, scalar args) flowed past every entry gate and hung inside
         # tool bodies until BRAIN_DISPATCH_TIMEOUT. A rejected call must cost
         # milliseconds, never the dispatch budget. See daharness/preflight.py.
-        # BUG: [R17] Overwrite _rej["tool_id"] = manifest.module_id here too (normalize_arguments can echo raw payload/arg names).
-        _args, _rej = normalize_arguments(arguments)
+        _args, _rej = normalize_arguments(arguments, tool_id=manifest.module_id)
         if _rej is not None:
+            _rej["tool_id"] = manifest.module_id
             logger.warning(f"[PREFLIGHT_REJECT] {manifest.module_id}: {_rej.get('error')}")
             self._journal_reject(manifest.module_id, _rej, session_id)
             return _rej
@@ -169,9 +171,23 @@ class ExecutorMixin:
                 logger.info(f"[PREFLIGHT_REJECT] {manifest.module_id}: disabled by prefix {_prefix!r}")
                 self._journal_reject(manifest.module_id, _rej, session_id)
                 return _rej
-        except Exception:
-            # BUG: [R12] Fails open on any exception (corrupt/unreadable scope file bypasses disabled-tool list); fail closed or warn explicitly.
-            logger.debug("[SCOPE_DISABLE] check skipped (non-fatal)", exc_info=True)
+        except Exception as exc:
+            logger.error(
+                "[SCOPE_DISABLE] check failed for %s — failing closed: %s",
+                manifest.module_id, exc, exc_info=True,
+            )
+            _rej = {
+                "status": "Failed",
+                "error_type": "ScopeGateError",
+                "error": (
+                    f"Scope disable-list check failed for '{manifest.module_id}' ({exc}); "
+                    "refusing to execute (fail-closed)."
+                ),
+                "disabled": True,
+                "matched_prefix": "<scope_check_error>",
+            }
+            self._journal_reject(manifest.module_id, _rej, session_id)
+            return _rej
 
         # LOGGING: Record actual execution start
         logger.info(
@@ -240,14 +256,14 @@ class ExecutorMixin:
           3. the dispatching process's own role (``lane_name()``) — the
              in-process fallback and LOCAL_FILE transports.
         """
+        executed = _EXECUTED_LANE.get("")
+        if executed:
+            _EXECUTED_LANE.set("")  # one-shot: reset before lazy imports so errors never leak
         try:
             from utils.journal import write_dispatch
             from utils.engagement import lane_name
-            executed = _EXECUTED_LANE.get("")
-            # BUG: [R19] Read/reset _EXECUTED_LANE before lazy imports so import errors cannot leak lane state; also avoid stamping brain_lane on connect_timeout/pre-connect failures.
             if executed:
                 lane = executed
-                _EXECUTED_LANE.set("")  # one-shot: never leaks to the next dispatch
             elif journal_lane:
                 lane = journal_lane
             else:
@@ -379,16 +395,14 @@ class ExecutorMixin:
         ("no modules found", "zero results") from a degraded session are
         void until re-verified on a healthy Brain (standing rule T-01).
         """
-        brain_result, socket_down = await self._dispatch_via_brain(
+        brain_result, socket_down, reached_brain = await self._dispatch_via_brain_checked(
             tool_id, arguments, session_id=session_id
         )
         if brain_result is not None:
-            # The tool BODY ran in the Brain sidecar process — stamp journal
-            # attribution accordingly. The token is consumed + reset by
-            # _journal_dispatch (one-shot read); _execute_tool_inner always
-            # journals after dispatch, including on the failure path, so the
-            # stamp never leaks into a later dispatch of the same task.
-            _EXECUTED_LANE.set("brain_lane")
+            # Only attribute to brain_lane when the socket connection actually
+            # succeeded (never on pre-connect timeouts or serialization errors).
+            if reached_brain:
+                _EXECUTED_LANE.set("brain_lane")
             return brain_result
 
         logger.info(
@@ -420,6 +434,15 @@ class ExecutorMixin:
           ConnectionError, OSError); caller falls back in-process and
           should tag the result ``degraded``.
         """
+        result, socket_down, _reached_brain = await self._dispatch_via_brain_checked(
+            tool_id, arguments, session_id=session_id
+        )
+        return result, socket_down
+
+    async def _dispatch_via_brain_checked(
+        self, tool_id: str, arguments: dict, *, session_id: str = "0"
+    ) -> tuple[dict | None, bool, bool]:
+        """Try the Brain socket. Returns ``(result, socket_down, reached_brain)``."""
         socket_path = str(brain_socket_path())
         # A tool that never returns (a listener, a wedged subprocess, a slow
         # nmap -p- -sV, a sqlmap crawl) used to hang this read forever and freeze
@@ -458,7 +481,7 @@ class ExecutorMixin:
                 )
             except FileNotFoundError:
                 logger.info(f"[BRAIN_DISPATCH] {socket_path} does not exist; Brain sidecar is down")
-                return None, True
+                return None, True, False
             except TimeoutError:
                 logger.error(
                     f"[BRAIN_DISPATCH] {tool_id}: Brain socket connect did not complete "
@@ -472,10 +495,10 @@ class ExecutorMixin:
                         "Check the sidecar before retrying."
                     ),
                     "status": "Failed",
-                }, False
+                }, False, False
             except (ConnectionError, OSError) as e:
                 logger.info(f"[BRAIN_DISPATCH] Socket connect failed ({e}); falling back in-process")
-                return None, True
+                return None, True, False
 
             # Use the framing logic to send/receive (consistent with the Brain).
             # Importing listeners.thebrain loads its ctypes frameit.so, which
@@ -507,7 +530,7 @@ class ExecutorMixin:
                         "It may still be running on the Brain; see list_tool_executions / kill_tool_execution (and BRAIN_EXEC_CEILING) to stop it."
                     ),
                     "status": "Failed",
-                }, False
+                }, False, True
             except (ConnectionError, OSError, asyncio.IncompleteReadError, ValueError) as e:
                 logger.error(
                     f"[BRAIN_DISPATCH] {tool_id}: post-connect socket error ({e}); "
@@ -519,7 +542,7 @@ class ExecutorMixin:
                         "Not retried in-process because the tool may have already started."
                     ),
                     "status": "Failed",
-                }, False
+                }, False, True
             finally:
                 try:
                     writer.close()
@@ -531,6 +554,7 @@ class ExecutorMixin:
                     )
 
             text = data.decode(errors="replace")
+            not_found_exact = f"Tool {tool_id} not found in registry."
 
             # Parse the JSON status envelope from the Brain. Older sidecars
             # that still return raw text ("SUCCESS: ...", "ERROR: ...") are
@@ -538,24 +562,33 @@ class ExecutorMixin:
             try:
                 envelope = json.loads(text)
             except (json.JSONDecodeError, TypeError):
-                # Legacy raw-text Brain: fall back to string matching.
-                if "not found in registry" in text:
+                # Legacy raw-text Brain: match only the exact not-found text.
+                stripped = text.strip()
+                if stripped in (not_found_exact, f"ERROR: {not_found_exact}"):
                     logger.info(f"[BRAIN_DISPATCH] Brain does not know '{tool_id}'; falling back in-process")
-                    return None, False
+                    return None, False, False
                 return {
                     "stdout": text,
                     "status": "Success" if "ERROR" not in text else "Failed",
-                }, False
+                }, False, True
 
             status = str(envelope.get("status", "")).lower()
             error_msg = envelope.get("error")
 
-            # "not found in registry" means the Brain never scanned this tool;
-            # fall back in-process instead of failing.
-            # BUG: [R11] Substring match can re-execute a real Brain tool error in-process; also require `not envelope.get("error_type")` and exact prefix (or wire flag).
-            if status == "error" and error_msg and "not found in registry" in error_msg:
+            # Fall back in-process only when the Brain explicitly signals
+            # tool-not-found (never on a real tool error that merely contains
+            # the substring "not found in registry").
+            if (
+                status == "error"
+                and not envelope.get("error_type")
+                and isinstance(error_msg, str)
+                and (
+                    envelope.get("tool_not_found") is True
+                    or error_msg.strip() == not_found_exact
+                )
+            ):
                 logger.info(f"[BRAIN_DISPATCH] Brain does not know '{tool_id}'; falling back in-process")
-                return None, False
+                return None, False, False
 
             result_value = envelope.get("result")
 
@@ -584,10 +617,10 @@ class ExecutorMixin:
             for field in ("disabled", "matched_prefix", "remediation"):
                 if field in envelope:
                     shaped[field] = envelope[field]
-            return shaped, False
+            return shaped, False, True
         except Exception as e:
             logger.error(f"[BRAIN_ERROR] Failed to dispatch tool {tool_id}: {e}")
-            return {"error": f"Brain dispatch failed: {str(e)}", "status": "Failed"}, False
+            return {"error": f"Brain dispatch failed: {str(e)}", "status": "Failed"}, False, False
 
     def _resolve_callable(self, tool_id: str) -> tuple:
         """Resolve a tool_id like 'pkg.mod.func' or 'pkg.mod.Class.func' to a
@@ -765,26 +798,46 @@ class ExecutorMixin:
             }
         return {"stdout": str(result), "status": "Success"}
 
-    # BUG: [R13] Emits ["--flag", "true"] (breaks store_true/store_false), allows '-'-prefixed values/unvalidated keys, omits "status": "Failed" on errors, hardcodes timeout=30, and inherits stdin.
     async def _execute_local_script(self, script_path: str, arguments: dict):
         """
         Execute a local Python script or module.
         """
         try:
             resolved_path = self._resolve_script_path(script_path)
-            arg_list = []
+            arg_list: list[str] = []
             for key, value in (arguments or {}).items():
-                if isinstance(value, (dict, list, tuple, bool)):
-                    arg_list.extend([f"--{key}", json.dumps(value)])
+                if not isinstance(key, str) or not _CLI_KEY_RE.match(key):
+                    return {
+                        "error": f"Invalid script argument key: {key!r}",
+                        "return_code": -1,
+                        "status": "Failed",
+                    }
+                if isinstance(value, bool):
+                    if value:
+                        arg_list.append(f"--{key}")
+                    continue
+                if isinstance(value, (dict, list, tuple)):
+                    val_str = json.dumps(value)
                 else:
-                    arg_list.extend([f"--{key}", str(value)])
+                    val_str = str(value)
+                if val_str.startswith("-"):
+                    arg_list.append(f"--{key}={val_str}")
+                else:
+                    arg_list.extend([f"--{key}", val_str])
 
+            timeout = float(
+                os.getenv(
+                    "LOCAL_SCRIPT_TIMEOUT",
+                    os.getenv("BRAIN_DISPATCH_TIMEOUT", "600"),
+                )
+            )
             result = await asyncio.to_thread(
                 subprocess.run,
                 [sys.executable, str(resolved_path), *arg_list],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=timeout,
             )
             return {
                 "stdout": result.stdout,
@@ -793,9 +846,17 @@ class ExecutorMixin:
                 "status": "Success" if result.returncode == 0 else "Failed",
             }
         except subprocess.TimeoutExpired:
-            return {"error": "Script execution timed out", "return_code": -1}
+            return {
+                "error": "Script execution timed out",
+                "return_code": -1,
+                "status": "Failed",
+            }
         except Exception as e:
-            return {"error": str(e), "return_code": -1}
+            return {
+                "error": str(e),
+                "return_code": -1,
+                "status": "Failed",
+            }
 
 
 # ---------------------------------------------------------------------------

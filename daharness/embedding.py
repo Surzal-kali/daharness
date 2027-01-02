@@ -30,8 +30,11 @@ material. Keep it loopback/LAN for live work (README legal addendum).
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_EMBED_URL = "http://localhost:11434/api/embed"
 
@@ -42,7 +45,7 @@ def _override(key: str) -> str:
         from utils.runtime_config import get_override
         return get_override(key)
     except Exception:
-        # BUG: [R37] Silent broad except violates AGENTS.md — log at debug with exc_info=True.
+        logger.debug("swallowed exception in _override", exc_info=True)
         return ""
 
 

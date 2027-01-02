@@ -17,8 +17,10 @@ Replaces direct browser-to-LLM calls with a server-side streaming loop that:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 from uuid import uuid4
@@ -49,7 +51,12 @@ _MAX_STREAM_CONTENT_CHARS = 262_144
 _MAX_STREAM_REASONING_CHARS = 262_144
 _MAX_STREAM_TOOL_ARGS_CHARS = 262_144
 _MAX_NON_SSE_BYTES = 2 * 1024 * 1024
+_MAX_SSE_LINE_BYTES = 1 * 1024 * 1024
+_MAX_STREAM_TOOL_NAME_CHARS = 256
+_MAX_STREAM_TOOL_ID_CHARS = 256
 _MAX_TOOL_CALL_INDEX = 1000
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_FENCE_PREFIX_RE = re.compile(r"^ {0,3}[`~]*$")
 
 
 def _untrusted_target_stamp() -> dict[str, Any]:
@@ -91,6 +98,38 @@ async def _read_bounded_bytes(resp: httpx.Response, max_bytes: int) -> tuple[byt
             return None, True
         chunks.append(chunk)
     return b"".join(chunks), False
+
+
+async def _iter_bounded_sse_lines(
+    resp: httpx.Response, max_line_bytes: int
+) -> AsyncIterator[str]:
+    """Yield SSE lines from ``resp`` while bounding memory per line."""
+    buf = bytearray()
+    async for chunk in resp.aiter_bytes():
+        if not chunk:
+            continue
+        start = 0
+        while True:
+            nl = chunk.find(b"\n", start)
+            if nl == -1:
+                tail = chunk[start:]
+                if len(buf) + len(tail) > max_line_bytes:
+                    raise ValueError(
+                        f"Upstream SSE line exceeded {max_line_bytes} byte limit."
+                    )
+                buf.extend(tail)
+                break
+            part = chunk[start:nl]
+            if len(buf) + len(part) > max_line_bytes:
+                raise ValueError(
+                    f"Upstream SSE line exceeded {max_line_bytes} byte limit."
+                )
+            buf.extend(part)
+            yield buf.decode("utf-8", errors="replace").rstrip("\r")
+            buf.clear()
+            start = nl + 1
+    if buf:
+        yield buf.decode("utf-8", errors="replace").rstrip("\r")
 
 QUICKJS_TOOL_DEF: dict[str, Any] = {
     "type": "function",
@@ -354,17 +393,53 @@ def _extract_error_message(resp: httpx.Response) -> str:
     return f"Upstream model request failed ({resp.status_code})."
 
 
-# TODO: skip literal <think>/</think> tags inside fenced code blocks or quoted target output.
 class ThinkStreamSplitter:
     """Stateful splitter separating inline ``<think>...</think>`` tags across
-    arbitrary streamed chunk boundaries."""
+    arbitrary streamed chunk boundaries while ignoring literal tags inside
+    fenced code blocks (```` ``` ```` / ``~~~``)."""
 
     _OPEN = "<think>"
     _CLOSE = "</think>"
 
     def __init__(self) -> None:
         self._in_think = False
+        self._in_fence: tuple[str, int] | None = None
+        self._at_line_start = True
         self._buf = ""
+
+    def _consume_fenced(self, out: list[tuple[str, str]]) -> bool:
+        """Consume one step while inside a fenced code block. Return True to wait."""
+        assert self._in_fence is not None
+        fence_char, fence_len = self._in_fence
+        nl = self._buf.find("\n")
+        if self._at_line_start:
+            if nl == -1:
+                # Wait for enough chars to decide whether this line closes the fence.
+                if len(self._buf) <= 64 and re.fullmatch(
+                    rf" {{0,3}}{re.escape(fence_char)}* *", self._buf.rstrip("\r")
+                ):
+                    return True
+                out.append(("content", self._buf))
+                self._buf = ""
+                self._at_line_start = False
+                return True
+            line = self._buf[: nl + 1]
+            self._buf = self._buf[nl + 1 :]
+            out.append(("content", line))
+            if re.fullmatch(
+                rf" {{0,3}}{re.escape(fence_char)}{{{fence_len},}} *\r?\n", line
+            ):
+                self._in_fence = None
+            self._at_line_start = True
+            return False
+        if nl != -1:
+            out.append(("content", self._buf[: nl + 1]))
+            self._buf = self._buf[nl + 1 :]
+            self._at_line_start = True
+            return False
+        out.append(("content", self._buf))
+        self._buf = ""
+        return True
 
     def feed(self, chunk: str) -> list[tuple[str, str]]:
         if not chunk:
@@ -372,26 +447,75 @@ class ThinkStreamSplitter:
         self._buf += chunk
         out: list[tuple[str, str]] = []
         while self._buf:
-            tag = self._CLOSE if self._in_think else self._OPEN
-            kind = "thinking" if self._in_think else "content"
-            idx = self._buf.find(tag)
-            if idx != -1:
-                if idx > 0:
-                    out.append((kind, self._buf[:idx]))
-                self._buf = self._buf[idx + len(tag) :]
-                self._in_think = not self._in_think
+            if self._in_think:
+                idx = self._buf.find(self._CLOSE)
+                if idx != -1:
+                    if idx > 0:
+                        out.append(("thinking", self._buf[:idx]))
+                    self._buf = self._buf[idx + len(self._CLOSE) :]
+                    self._in_think = False
+                    self._at_line_start = False
+                    continue
+                keep = 0
+                max_check = min(len(self._CLOSE) - 1, len(self._buf))
+                for n in range(max_check, 0, -1):
+                    if self._buf.endswith(self._CLOSE[:n]):
+                        keep = n
+                        break
+                emit_len = len(self._buf) - keep
+                if emit_len > 0:
+                    out.append(("thinking", self._buf[:emit_len]))
+                    self._buf = self._buf[emit_len:]
+                break
+
+            if self._in_fence is not None:
+                if self._consume_fenced(out):
+                    break
                 continue
-            # Hold back any suffix that could be the start of the tag.
+
+            if self._at_line_start:
+                if len(self._buf) <= 16 and _FENCE_PREFIX_RE.match(self._buf):
+                    break
+                m = _FENCE_OPEN_RE.match(self._buf)
+                if m:
+                    fence = m.group(1)
+                    self._in_fence = (fence[0], len(fence))
+                    nl = self._buf.find("\n")
+                    if nl != -1:
+                        out.append(("content", self._buf[: nl + 1]))
+                        self._buf = self._buf[nl + 1 :]
+                        self._at_line_start = True
+                    else:
+                        out.append(("content", self._buf))
+                        self._buf = ""
+                        self._at_line_start = False
+                    continue
+
+            idx_tag = self._buf.find(self._OPEN)
+            idx_nl = self._buf.find("\n")
+            if idx_tag != -1 and (idx_nl == -1 or idx_tag < idx_nl):
+                if idx_tag > 0:
+                    out.append(("content", self._buf[:idx_tag]))
+                self._buf = self._buf[idx_tag + len(self._OPEN) :]
+                self._in_think = True
+                self._at_line_start = False
+                continue
+            if idx_nl != -1:
+                out.append(("content", self._buf[: idx_nl + 1]))
+                self._buf = self._buf[idx_nl + 1 :]
+                self._at_line_start = True
+                continue
             keep = 0
-            max_check = min(len(tag) - 1, len(self._buf))
+            max_check = min(len(self._OPEN) - 1, len(self._buf))
             for n in range(max_check, 0, -1):
-                if self._buf.endswith(tag[:n]):
+                if self._buf.endswith(self._OPEN[:n]):
                     keep = n
                     break
             emit_len = len(self._buf) - keep
             if emit_len > 0:
-                out.append((kind, self._buf[:emit_len]))
+                out.append(("content", self._buf[:emit_len]))
                 self._buf = self._buf[emit_len:]
+                self._at_line_start = False
             break
         return out
 
@@ -591,79 +715,102 @@ async def _stream_or_fetch_completion(
             }
             return
 
-        # BUG: [R21] Unbounded SSE line length — a single huge line without '\n' can OOM before caps run; switch to bounded chunk reading.
-        async for line in resp.aiter_lines():
-            trimmed = line.strip()
-            if not trimmed or not trimmed.startswith("data:"):
-                continue
-            data_str = trimmed[5:].strip()
-            if not data_str or data_str == "[DONE]":
-                continue
-            try:
-                frame = json.loads(data_str)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(frame, dict):
-                continue
-            if isinstance(frame.get("error"), dict):
-                msg_text = str(frame["error"].get("message") or frame["error"])[:400]
-                yield {"kind": "error", "message": msg_text}
-                return
-            choices = frame.get("choices")
-            first = choices[0] if isinstance(choices, list) and choices else None
-            if not isinstance(first, dict):
-                continue
-            delta = first.get("delta")
-            if not isinstance(delta, dict):
-                continue
-
-            r_chunk = _extract_reasoning_text(delta)
-            if r_chunk:
-                r_ev = _append_reasoning(r_chunk)
-                if r_ev is not None:
-                    yield r_ev
-
-            c_chunk = delta.get("content")
-            if isinstance(c_chunk, str) and c_chunk:
-                evts, split_err = _emit_split(splitter.feed(c_chunk))
-                for ev in evts:
-                    yield ev
-                if split_err:
-                    yield {"kind": "error", "message": split_err}
+        try:
+            async for line in _iter_bounded_sse_lines(resp, _MAX_SSE_LINE_BYTES):
+                trimmed = line.strip()
+                if not trimmed or not trimmed.startswith("data:"):
+                    continue
+                data_str = trimmed[5:].strip()
+                if not data_str or data_str == "[DONE]":
+                    continue
+                try:
+                    frame = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(frame, dict):
+                    continue
+                if isinstance(frame.get("error"), dict):
+                    msg_text = str(frame["error"].get("message") or frame["error"])[:400]
+                    yield {"kind": "error", "message": msg_text}
                     return
+                choices = frame.get("choices")
+                first = choices[0] if isinstance(choices, list) and choices else None
+                if not isinstance(first, dict):
+                    continue
+                delta = first.get("delta")
+                if not isinstance(delta, dict):
+                    continue
 
-            tcs_delta = delta.get("tool_calls")
-            if isinstance(tcs_delta, list):
-                for item in tcs_delta:
-                    if not isinstance(item, dict):
-                        continue
-                    idx = _parse_tool_call_index(item.get("index", 0))
-                    if idx is None:
-                        logger.debug("ignoring malformed tool_calls index %r", item.get("index"))
-                        continue
-                    slot = tc_accum.setdefault(
-                        idx,
-                        {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
-                    )
-                    if isinstance(item.get("id"), str) and item["id"]:
-                        slot["id"] = item["id"]
-                    fn = item.get("function")
-                    if isinstance(fn, dict):
-                        if isinstance(fn.get("name"), str) and fn["name"]:
-                            # BUG: [R21] Unbounded tool_calls[].function.name and item["id"] accumulation (only arguments length is capped).
-                            slot["function"]["name"] += fn["name"]
-                        if isinstance(fn.get("arguments"), str) and fn["arguments"]:
-                            tc_args_len += len(fn["arguments"])
-                            if tc_args_len > _MAX_STREAM_TOOL_ARGS_CHARS:
+                r_chunk = _extract_reasoning_text(delta)
+                if r_chunk:
+                    r_ev = _append_reasoning(r_chunk)
+                    if r_ev is not None:
+                        yield r_ev
+
+                c_chunk = delta.get("content")
+                if isinstance(c_chunk, str) and c_chunk:
+                    evts, split_err = _emit_split(splitter.feed(c_chunk))
+                    for ev in evts:
+                        yield ev
+                    if split_err:
+                        yield {"kind": "error", "message": split_err}
+                        return
+
+                tcs_delta = delta.get("tool_calls")
+                if isinstance(tcs_delta, list):
+                    for item in tcs_delta:
+                        if not isinstance(item, dict):
+                            continue
+                        idx = _parse_tool_call_index(item.get("index", 0))
+                        if idx is None:
+                            logger.debug("ignoring malformed tool_calls index %r", item.get("index"))
+                            continue
+                        slot = tc_accum.setdefault(
+                            idx,
+                            {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                        )
+                        if isinstance(item.get("id"), str) and item["id"]:
+                            if len(item["id"]) > _MAX_STREAM_TOOL_ID_CHARS:
                                 yield {
                                     "kind": "error",
                                     "message": (
-                                        "Upstream tool_calls arguments exceeded "
-                                        f"{_MAX_STREAM_TOOL_ARGS_CHARS} character limit."
+                                        "Upstream tool_calls id exceeded "
+                                        f"{_MAX_STREAM_TOOL_ID_CHARS} character limit."
                                     ),
                                 }
                                 return
-                            slot["function"]["arguments"] += fn["arguments"]
+                            slot["id"] = item["id"]
+                        fn = item.get("function")
+                        if isinstance(fn, dict):
+                            if isinstance(fn.get("name"), str) and fn["name"]:
+                                if (
+                                    len(slot["function"]["name"]) + len(fn["name"])
+                                    > _MAX_STREAM_TOOL_NAME_CHARS
+                                ):
+                                    yield {
+                                        "kind": "error",
+                                        "message": (
+                                            "Upstream tool_calls function name exceeded "
+                                            f"{_MAX_STREAM_TOOL_NAME_CHARS} character limit."
+                                        ),
+                                    }
+                                    return
+                                slot["function"]["name"] += fn["name"]
+                            if isinstance(fn.get("arguments"), str) and fn["arguments"]:
+                                tc_args_len += len(fn["arguments"])
+                                if tc_args_len > _MAX_STREAM_TOOL_ARGS_CHARS:
+                                    yield {
+                                        "kind": "error",
+                                        "message": (
+                                            "Upstream tool_calls arguments exceeded "
+                                            f"{_MAX_STREAM_TOOL_ARGS_CHARS} character limit."
+                                        ),
+                                    }
+                                    return
+                                slot["function"]["arguments"] += fn["arguments"]
+        except ValueError as exc:
+            yield {"kind": "error", "message": str(exc)}
+            return
 
     evts, split_err = _emit_split(splitter.flush())
     for ev in evts:
@@ -707,7 +854,6 @@ def _normalize_tool_calls(raw_tool_calls: Any) -> list[dict[str, Any]]:
 
 
 # TODO: [R27] chat_proxy.py exceeds 1000 lines and duplicates 7 meta-tool constants + ~208L schemas from api_gateway.py (MEMORY_RECALL already drifted: missing target/since_hours). Split into chat_schemas.py + chat_stream.py and extract _run_one_tool_call().
-# TODO: [R29] Wrap synchronous store.* SQLite calls inside run_chat_tool_loop in await asyncio.to_thread(...) to stop blocking the FastAPI event loop.
 async def run_chat_tool_loop(
     *,
     store: ChatSessionStore,
@@ -742,14 +888,15 @@ async def run_chat_tool_loop(
         yield {"type": "done"}
         return
 
-    session = store.get_session(session_id)
+    session = await asyncio.to_thread(store.get_session, session_id)
     if session is None:
         yield {"type": "error", "message": f"Session '{session_id}' not found."}
         yield {"type": "done"}
         return
 
     # Persist the user turn first so it has a stable id for turn_key budgeting.
-    user_msg = store.append_message(
+    user_msg = await asyncio.to_thread(
+        store.append_message,
         session_id,
         role="user",
         content=clean_text,
@@ -760,13 +907,15 @@ async def run_chat_tool_loop(
         yield {"type": "done"}
         return
 
-    session = store.get_session(session_id) or session
+    session = await asyncio.to_thread(store.get_session, session_id) or session
     yield {"type": "session", "session": session}
     yield {"type": "user_message", "message": user_msg}
 
     agent_id = normalize_model_agent_id(clean_model) or session.get("agent_id") or "0"
     turn_key = f"{session_id}:{user_msg['message_id']}"
-    history = store.list_messages(session_id, limit=200, tail=True)
+    history = await asyncio.to_thread(
+        store.list_messages, session_id, limit=200, tail=True
+    )
     messages = build_openai_messages(history)
     clean_sys = (system_prompt or "").strip()
     if clean_sys:
@@ -853,7 +1002,8 @@ async def run_chat_tool_loop(
                 }
                 if clipped_reasoning:
                     intent_meta["reasoning"] = clipped_reasoning
-                stored_tc_msg = store.append_message(
+                stored_tc_msg = await asyncio.to_thread(
+                    store.append_message,
                     session_id,
                     role="assistant",
                     content=assistant_text or "(calling tools)",
@@ -998,7 +1148,8 @@ async def run_chat_tool_loop(
 
                     tool_meta["is_error"] = is_error
                     serialized = json.dumps(result_payload, default=str)
-                    stored_tool = store.append_message(
+                    stored_tool = await asyncio.to_thread(
+                        store.append_message,
                         session_id,
                         role="tool",
                         content=serialized,
@@ -1033,7 +1184,8 @@ async def run_chat_tool_loop(
             reply_meta: dict[str, Any] = {}
             if clipped_reasoning:
                 reply_meta["reasoning"] = clipped_reasoning
-            saved_reply = store.append_message(
+            saved_reply = await asyncio.to_thread(
+                store.append_message,
                 session_id,
                 role="assistant",
                 content=assistant_text or "(no text reply — see Thinking pane)",
@@ -1049,7 +1201,7 @@ async def run_chat_tool_loop(
                     "reasoning": clipped_reasoning,
                     "narration": "",
                 }
-            session = store.get_session(session_id) or session
+            session = await asyncio.to_thread(store.get_session, session_id) or session
             yield {"type": "session", "session": session}
             yield {
                 "type": "assistant_message",

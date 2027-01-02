@@ -251,40 +251,27 @@ class ToolRegistry(ExecutorMixin):
             )
         return candidate
 
-    # BUG: [R1] Ignores self.embedding_model when given OllamaEmbeddingFunction (checks embed_query/embed, misses __call__) and falls back to ambient env vars; drop the ChromaDB __closure__ hack.
     async def _embed_text(self, text: str):
-        """Bare HTTP fallback: the shared embed lane (daharness/embedding.py).
+        """Embed one text string using ``self.embedding_model``.
 
-        Used when ``embedding_model`` exposes no embed_query/embed methods.
-        Same knobs and wire shapes as the embedding function above.
+        Checks ``embed_query``, ``embed``, and ``__call__`` (used by
+        :class:`OllamaEmbeddingFunction`) before falling back to the bare
+        shared HTTP lane in :mod:`daharness.embedding`.
         """
-        if hasattr(self.embedding_model, "embed_query"):
-            implementation = getattr(type(self.embedding_model), "__dict__", {}).get(
-                "__call__"
-            )
-            if implementation is not None and not inspect.iscoroutinefunction(
-                implementation
-            ):
-                closure = getattr(implementation, "__closure__", ()) or ()
-                for cell in closure:
-                    candidate = cell.cell_contents
-                    if inspect.iscoroutinefunction(candidate):
-                        implementation = candidate
-                        break
-            if implementation is not None and inspect.iscoroutinefunction(
-                implementation
-            ):
-                embedding = implementation(self.embedding_model, [text])
-                embedding = await embedding
-                return embedding[0]
-
-            embedding = self.embedding_model.embed_query(text)
+        embed_query = getattr(self.embedding_model, "embed_query", None)
+        if callable(embed_query):
+            embedding = embed_query(text)
             return await embedding if inspect.isawaitable(embedding) else embedding
 
         embed = getattr(self.embedding_model, "embed", None)
         if callable(embed):
             embedding = embed(text)
             return await embedding if inspect.isawaitable(embedding) else embedding
+
+        if callable(self.embedding_model):
+            vectors = self.embedding_model([text])
+            vectors = await vectors if inspect.isawaitable(vectors) else vectors
+            return vectors[0]
 
         url, headers, body = embed_request([text])
 
@@ -316,16 +303,21 @@ class ToolRegistry(ExecutorMixin):
                 new_meta_json = json.dumps(m.parameters or {})
                 new_kinds_json = json.dumps(list(m.accepted_handle_kinds or []))
                 new_next_json = json.dumps(list(m.next or []))
+                new_tags_json = json.dumps(list(m.tags or []))
                 new_untrusted = json.dumps(bool(m.untrusted_target))
-                # BUG: [R7] Change detection omits tags_json, external_description, and internal_semantics; updates to those fields skip re-embedding.
+                new_digest_ref = m.result_digest_ref or ""
                 unchanged = (
                     old_doc == m.internal_semantic_capability
+                    and str(old_meta.get("internal_semantics", "")) == m.internal_semantics
+                    and str(old_meta.get("external_description", "")) == m.external_sanitized_description
                     and str(old_meta.get("implementation_path", "")) == m.implementation_path
                     and old_meta.get("transport") == m.transport.value
                     and old_meta.get("parameters_json") == new_meta_json
                     and old_meta.get("accepted_handle_kinds") == new_kinds_json
                     and old_meta.get("next_hints") == new_next_json
+                    and old_meta.get("tags_json") == new_tags_json
                     and old_meta.get("untrusted_target") == new_untrusted
+                    and str(old_meta.get("result_digest_ref") or "") == new_digest_ref
                 )
                 if unchanged and not force:
                     continue
@@ -356,6 +348,7 @@ class ToolRegistry(ExecutorMixin):
                         "next_hints": json.dumps(list(m.next or [])),
                         "tags_json": json.dumps(list(m.tags or [])),
                         "untrusted_target": json.dumps(bool(m.untrusted_target)),
+                        "result_digest_ref": m.result_digest_ref or "",
                     }
                 ],
                 documents=[m.internal_semantic_capability],
@@ -379,23 +372,30 @@ class ToolRegistry(ExecutorMixin):
 
         profile["docstring"] = ast.get_docstring(tree) or ""
 
-        # Modules may opt OUT of the static LOCAL_FILE mint with
-        # ``_NO_LOCAL_TOOL = True`` (any assignment targeting that name):
-        # module-level argparse that is INTERNAL plumbing (job subprocess
-        # runners, not a secretary CLI contract) would otherwise be minted
-        # as a second, gate-bypassing entry point beside its own decorated
-        # tools.  Decorated @framework_tool members still mint normally.
-        # BUG: [R5] Scans all nodes with ast.walk instead of tree.body and ignores assigned value — `_NO_LOCAL_TOOL = False` or a local var suppresses discovery.
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assign):
-                if any(isinstance(t, ast.Name) and t.id == "_NO_LOCAL_TOOL"
-                       for t in node.targets):
+        # Modules may opt OUT of the static LOCAL_FILE mint with a module-level
+        # ``_NO_LOCAL_TOOL = True`` assignment: module-level argparse that is
+        # INTERNAL plumbing (job subprocess runners, not a secretary CLI
+        # contract) would otherwise be minted as a second, gate-bypassing
+        # entry point beside its own decorated tools.  Decorated
+        # @framework_tool members still mint normally.
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "_NO_LOCAL_TOOL"
+                for t in node.targets
+            ):
+                if isinstance(node.value, ast.Constant) and node.value.value is True:
                     profile["_no_local_tool"] = True
-                    break
-            elif isinstance(node, ast.AnnAssign) and isinstance(
-                    node.target, ast.Name) and node.target.id == "_NO_LOCAL_TOOL":
-                profile["_no_local_tool"] = True
-                break
+                else:
+                    profile.pop("_no_local_tool", None)
+            elif (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name)
+                and node.target.id == "_NO_LOCAL_TOOL"
+            ):
+                if isinstance(node.value, ast.Constant) and node.value.value is True:
+                    profile["_no_local_tool"] = True
+                else:
+                    profile.pop("_no_local_tool", None)
 
         def _add_argument_call(node: ast.Call) -> bool:
             fn = node.func
@@ -469,7 +469,6 @@ class ToolRegistry(ExecutorMixin):
 
         return profile
 
-    # BUG: [R6] `root` parameter is resolved to target_root and silently ignored (always walks ALLOWED_TOOL_ROOTS); honor it or remove from discover_local_tools/bootstrap_registry.
     def discover_local_tools(
         self, root: str | Path | None = None, include_tests: bool = False
     ):
@@ -478,9 +477,11 @@ class ToolRegistry(ExecutorMixin):
         This now performs a two-pass scan:
         1. Static analysis of argparse modules (LOCAL_FILE).
         2. Dynamic import of functions decorated with @framework_tool (BRAIN_DISPATCH).
+
+        When ``root`` is given, scans only that directory instead of
+        ``ALLOWED_TOOL_ROOTS``.
         """
-        target_root = Path(root) if root is not None else FRAMEWORK_ROOT
-        target_root = target_root.resolve()
+        target_root = Path(root).resolve() if root is not None else None
 
         # Ensure the dacustoms finder is registered before PASS 2 tries to
         # import dacustoms.* modules. Idempotent — no-op if already registered
@@ -544,7 +545,11 @@ class ToolRegistry(ExecutorMixin):
         # the tree out from under the walk (customs files then land
         # "not under any allowed tool root"; live repro 2026-11-05).
         # One discovery pass sees one tree.
-        roots_snapshot = [Path(base) for base in ALLOWED_TOOL_ROOTS]
+        roots_snapshot = (
+            [target_root]
+            if target_root is not None
+            else [Path(base) for base in ALLOWED_TOOL_ROOTS]
+        )
         for base in roots_snapshot:
             if not base.exists():
                 continue
@@ -653,8 +658,15 @@ class ToolRegistry(ExecutorMixin):
                 # --- PASS 2: Dynamic Analysis (BRAIN_DISPATCH) ---
                 try:
                     # Ensure root is in path for the import to work
-                    if str(FRAMEWORK_ROOT) not in sys.path:
-                        sys.path.insert(0, str(FRAMEWORK_ROOT))
+                    import_root = (
+                        target_root
+                        if target_root is not None
+                        and not module_prefix
+                        and not path.resolve().is_relative_to(FRAMEWORK_ROOT)
+                        else FRAMEWORK_ROOT
+                    )
+                    if str(import_root) not in sys.path:
+                        sys.path.insert(0, str(import_root))
 
                     module_name = rel_path.with_suffix("").as_posix().replace("/", ".")
                     if module_prefix:
@@ -678,8 +690,12 @@ class ToolRegistry(ExecutorMixin):
                         # The __module__ guard stops imported classes from being
                         # re-minted under the wrong module_id.
                         elif inspect.isclass(obj) and obj.__module__ == module_name:
-                            # BUG: [R8] Missing m_name in obj.__dict__ (or __module__) check — subclasses re-mint inherited @framework_tool methods under their own tool_id.
                             for m_name, m_obj in inspect.getmembers(obj, inspect.isfunction):
+                                # Skip inherited methods so subclasses do not
+                                # re-mint parent @framework_tool methods under
+                                # their own tool_id.
+                                if m_name not in obj.__dict__:
+                                    continue
                                 if getattr(m_obj, "_is_framework_tool", False):
                                     candidates.append(
                                         (
@@ -835,13 +851,16 @@ class ToolRegistry(ExecutorMixin):
         if not existing or not existing.get("ids"):
             return None
 
-        # BUG: [R7] Fallback `[{}]` turns missing doc into "{}" and skips empty-doc guard; also drops result_digest_ref (never persisted or restored).
-        meta = (existing.get("metadatas") or [{}])[0]
-        doc = (existing.get("documents") or [{}])[0]
+        metas = existing.get("metadatas") or []
+        docs = existing.get("documents") or []
+        meta = metas[0] if metas and isinstance(metas[0], dict) else {}
+        doc = docs[0] if docs else None
+        if not meta or not isinstance(doc, str) or not doc:
+            return None
 
         return ToolManifest(
             module_id=tool_id,
-            internal_semantic_capability=str(doc),
+            internal_semantic_capability=doc,
             external_sanitized_description=str(meta.get("external_description", "")),
             implementation_path=str(meta.get("implementation_path", "")),
             parameters=self._safe_parse_params(meta.get("parameters_json", "{}")),
@@ -854,6 +873,7 @@ class ToolRegistry(ExecutorMixin):
             ),
             next=list(self._safe_parse_kinds(meta.get("next_hints"))),
             tags=self._safe_parse_kinds(meta.get("tags_json")),
+            result_digest_ref=str(meta.get("result_digest_ref") or "") or None,
             untrusted_target=str(meta.get("untrusted_target", "false")).lower()
             in ("true", "1", "yes"),
         )
@@ -933,6 +953,7 @@ class ToolRegistry(ExecutorMixin):
                     ),
                     next=list(self._safe_parse_kinds(meta.get("next_hints"))),
                     tags=self._safe_parse_kinds(meta.get("tags_json")),
+                    result_digest_ref=str(meta.get("result_digest_ref") or "") or None,
                     untrusted_target=str(meta.get("untrusted_target", "false")).lower()
                     in ("true", "1", "yes"),
                     distance=round(float(dist), 4) if dist is not None else None,

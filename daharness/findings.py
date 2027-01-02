@@ -99,41 +99,44 @@ class FindingStore:
         # permission error.  ids.db is shared with utils/sessions.py and
         # auxiliaries/framework_status.py, so fixing it here covers all three.
         self._repair_ownership_if_needed()
-        # BUG: [R33] Connection leaks if PRAGMA busy_timeout, WAL setup, or _init_table() raises; wrap in try/except BaseException: self.conn.close(); raise.
         self.conn = sqlite3.connect(db_path, timeout=10.0)
-        self.conn.row_factory = sqlite3.Row
-        # busy_timeout FIRST so every later statement (including the WAL
-        # pragma and table init) waits on locks instead of erroring out.
-        self.conn.execute("PRAGMA busy_timeout=10000")
-        # WAL: readers don't block the writer and vice versa across
-        # processes (gateway, secretary, MCP clients all share ids.db).
-        # Switching INTO wal mode requires the global write lock, so under
-        # concurrent connects the pragma itself can raise 'database is
-        # locked'. It only needs to happen once per database file: skip it
-        # when the file is already WAL, and retry the connect loop below
-        # otherwise.
-        # Cold-start note: on a brand-new file every concurrent connect
-        # sees non-WAL mode and races on the journal_mode pragma, which
-        # needs an exclusive lock that busy_timeout does NOT cover. So the
-        # whole setup retries; only the first process ever flips the file
-        # into WAL, after which every later connect skips the pragma.
-        for _attempt in range(5):
-            try:
-                mode = self.conn.execute("PRAGMA journal_mode").fetchone()[0]
-                if str(mode).lower() != "wal":
-                    self.conn.execute("PRAGMA journal_mode=WAL")
-                self._init_table()
-                break
-            except sqlite3.OperationalError:
-                if _attempt == 4:
-                    raise
-                self.conn.rollback()
-                time.sleep(0.05 * (_attempt + 1))
-        # Group-rw backstop after the WAL pragma (sidecars now exist and
-        # inherit the main db's mode): a 0640 mint under a tighter umask
-        # leaves every non-owner lane (deb kernel lane) readonly — see
-        # utils/state_perms.py (2026-11-19 kernel-lane incident).
-        reconcile_sqlite_modes(str(self.db_path))
+        try:
+            self.conn.row_factory = sqlite3.Row
+            # busy_timeout FIRST so every later statement (including the WAL
+            # pragma and table init) waits on locks instead of erroring out.
+            self.conn.execute("PRAGMA busy_timeout=10000")
+            # WAL: readers don't block the writer and vice versa across
+            # processes (gateway, secretary, MCP clients all share ids.db).
+            # Switching INTO wal mode requires the global write lock, so under
+            # concurrent connects the pragma itself can raise 'database is
+            # locked'. It only needs to happen once per database file: skip it
+            # when the file is already WAL, and retry the connect loop below
+            # otherwise.
+            # Cold-start note: on a brand-new file every concurrent connect
+            # sees non-WAL mode and races on the journal_mode pragma, which
+            # needs an exclusive lock that busy_timeout does NOT cover. So the
+            # whole setup retries; only the first process ever flips the file
+            # into WAL, after which every later connect skips the pragma.
+            for _attempt in range(5):
+                try:
+                    mode = self.conn.execute("PRAGMA journal_mode").fetchone()[0]
+                    if str(mode).lower() != "wal":
+                        self.conn.execute("PRAGMA journal_mode=WAL")
+                    self._init_table()
+                    break
+                except sqlite3.OperationalError:
+                    if _attempt == 4:
+                        raise
+                    self.conn.rollback()
+                    time.sleep(0.05 * (_attempt + 1))
+            # Group-rw backstop after the WAL pragma (sidecars now exist and
+            # inherit the main db's mode): a 0640 mint under a tighter umask
+            # leaves every non-owner lane (deb kernel lane) readonly — see
+            # utils/state_perms.py (2026-11-19 kernel-lane incident).
+            reconcile_sqlite_modes(str(self.db_path))
+        except BaseException:
+            self.conn.close()
+            raise
 
     def _repair_ownership_if_needed(self) -> None:
         """Chown ids.db + WAL + SHM back to the workspace owner.
@@ -274,7 +277,6 @@ class FindingStore:
 
     # -- lifecycle (close / supersede / reopen) ----------------------------
 
-    # BUG: [R34] TOCTOU cycle race across autocommit statements, persists unvalidated superseded_by on non-supersede statuses, and accepts whitespace-only IDs.
     def update_status(
         self,
         finding_id: str,
@@ -290,46 +292,82 @@ class FindingStore:
             status: One of open|closed|superseded|false_positive|duplicate.
             closed_by: Who/what closed it (agent name, role, etc.).
             closed_reason: Free-text explanation.
-            superseded_by: When status is "superseded", the ID of the
-                replacement finding.  The target finding must exist.
+            superseded_by: When status is "superseded" (or optionally
+                "duplicate"), the ID of the replacement finding.  The target
+                finding must exist.
 
         Returns the updated :class:`Finding`, or ``None`` if not found.
-        Raises ``ValueError`` for an invalid status or bad supersede target.
+        Raises ``ValueError`` for an invalid status, blank ID, or bad
+        supersede target.
         """
+        if not isinstance(finding_id, str) or not finding_id.strip():
+            raise ValueError("finding_id must be a non-empty string")
+        finding_id = finding_id.strip()
+
         if status not in self._VALID_STATUSES:
             raise ValueError(
                 f"Invalid status {status!r}. Must be one of: "
                 f"{', '.join(sorted(self._VALID_STATUSES))}"
             )
 
-        finding = self.get(finding_id)
-        if finding is None:
-            return None
-
-        # Validate supersede / duplicate target
         if status == "superseded":
-            if not superseded_by:
+            if not isinstance(superseded_by, str) or not superseded_by.strip():
                 raise ValueError("superseded_by is required when status is 'superseded'")
-        if status in ("superseded", "duplicate") and superseded_by:
-            replacement = self.get(superseded_by)
-            if replacement is None:
-                raise ValueError(f"Target finding {superseded_by} does not exist")
-            if superseded_by == finding_id:
-                raise ValueError("A finding cannot reference itself")
+            superseded_by = superseded_by.strip()
+        elif status == "duplicate":
+            if superseded_by is not None:
+                if not isinstance(superseded_by, str) or not superseded_by.strip():
+                    raise ValueError("superseded_by must be a non-empty finding ID")
+                superseded_by = superseded_by.strip()
+        elif superseded_by is not None:
+            raise ValueError(
+                f"superseded_by is only valid when status is 'superseded' or "
+                f"'duplicate', got {status!r}"
+            )
 
-        # Prevent circular supersede chains
-        if superseded_by and superseded_by != finding_id:
-            chain = self._supersede_chain(superseded_by)
-            if finding_id in chain:
-                raise ValueError(
-                    f"Circular supersede: {superseded_by} is itself superseded "
-                    f"(directly or transitively) by {finding_id}"
-                )
+        started_tx = False
+        try:
+            if not self.conn.in_transaction:
+                self.conn.execute("BEGIN IMMEDIATE")
+                started_tx = True
 
-        ts = datetime.now(timezone.utc).isoformat()
-        _store.set_finding_lifecycle(
-            self.conn, finding_id, status, superseded_by, closed_by, closed_reason, ts
-        )
+            finding = self.get(finding_id)
+            if finding is None:
+                if started_tx and self.conn.in_transaction:
+                    self.conn.rollback()
+                return None
+
+            # Validate supersede / duplicate target atomically under the write lock
+            if superseded_by is not None:
+                if superseded_by == finding_id:
+                    raise ValueError("A finding cannot reference itself")
+                replacement = self.get(superseded_by)
+                if replacement is None:
+                    raise ValueError(f"Target finding {superseded_by} does not exist")
+                chain = self._supersede_chain(superseded_by)
+                if finding_id in chain:
+                    raise ValueError(
+                        f"Circular supersede: {superseded_by} is itself superseded "
+                        f"(directly or transitively) by {finding_id}"
+                    )
+
+            ts = datetime.now(timezone.utc).isoformat()
+            _store.set_finding_lifecycle(
+                self.conn,
+                finding_id,
+                status,
+                superseded_by,
+                closed_by,
+                closed_reason,
+                ts,
+                commit=False,
+            )
+            if started_tx:
+                self.conn.commit()
+        except BaseException:
+            if started_tx and self.conn.in_transaction:
+                self.conn.rollback()
+            raise
         return self.get(finding_id)
 
     def supersede(
@@ -403,8 +441,11 @@ class FindingStore:
         # engagement: nothing confirmed yet, but threads are already open).
         try:
             open_unknowns = self.unknowns(include_closed=False)
-        except Exception:
-            # BUG: [R32] Silent broad catch violates AGENTS.md and drops the entire "Open questions" appendix on DB errors; narrow to sqlite3.Error and log warning with exc_info=True.
+        except sqlite3.Error:
+            logger.warning(
+                "[findings] failed to load open unknowns for report; omitting appendix",
+                exc_info=True,
+            )
             open_unknowns = []
 
         return _render.render_findings_markdown(
@@ -458,11 +499,42 @@ class FindingStore:
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        filename = _render.report_filename(ts, severity, asset)
-        out_path = output_dir / filename
-        out_path.write_text(md, encoding="utf-8")
-        return out_path
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+        resolved_dir = output_dir.resolve()
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+
+        for attempt in range(1000):
+            ts_variant = ts if attempt == 0 else f"{ts}_{attempt}"
+            filename = _render.report_filename(ts_variant, severity, asset)
+            resolved_target = (resolved_dir / filename).resolve()
+            if (
+                not resolved_target.is_relative_to(resolved_dir)
+                or resolved_target.parent != resolved_dir
+            ):
+                raise ValueError(
+                    f"Refusing to write report outside {resolved_dir}: {filename!r}"
+                )
+            out_path = output_dir / filename
+            try:
+                fd = os.open(str(out_path), flags, 0o660)
+            except FileExistsError:
+                continue
+            try:
+                # Enforce 0660 regardless of umask (group-rw, never world-readable).
+                try:
+                    os.fchmod(fd, 0o660)
+                except OSError:
+                    logger.debug("swallowed exception in write_markdown fchmod", exc_info=True)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fd = -1
+                    fh.write(md)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            return out_path
+        raise FileExistsError(f"Could not allocate unique report filename in {output_dir}")
 
     # -- internals ----------------------------------------------------------
 
