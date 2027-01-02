@@ -23,23 +23,32 @@ def pack(payload: bytes) -> bytes:
     return struct.pack("!I", len(payload)) + payload
 
 
-def read_msg(s: socket.socket) -> bytes:
-    # BUG: s.recv(4) does not loop for short reads, EOF raises struct.error or
-    # returns silently truncated data, and the socket has no timeout.
-    (n,) = struct.unpack("!I", s.recv(4))
-    buf = b""
+MAX_FRAME_BYTES = 10 * 1024 * 1024
+SOCKET_TIMEOUT_S = 10.0
+
+
+def recv_exact(s: socket.socket, n: int) -> bytes:
+    buf = bytearray()
     while len(buf) < n:
         chunk = s.recv(n - len(buf))
         if not chunk:
-            break
-        buf += chunk
-    return buf
+            raise EOFError(f"connection closed after {len(buf)} of {n} bytes")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def read_msg(s: socket.socket) -> bytes:
+    (n,) = struct.unpack("!I", recv_exact(s, 4))
+    if n > MAX_FRAME_BYTES:
+        raise ValueError(f"frame length {n} exceeds {MAX_FRAME_BYTES} byte limit")
+    return recv_exact(s, n)
 
 
 def send(sock_path: str, message: bytes) -> str:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.connect(sock_path)
+    s.settimeout(SOCKET_TIMEOUT_S)
     try:
+        s.connect(sock_path)
         s.sendall(pack(message))
         return read_msg(s).decode(errors="replace")
     finally:

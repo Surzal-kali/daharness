@@ -61,8 +61,16 @@ fn main() {
                 scratch::ScratchConfig::from_env(),
             )
             .expect("open store");
-            // TODO: exit with usage error instead of silently defaulting malformed limit to 20.
-            let limit: usize = args.get(5).and_then(|l| l.parse().ok()).unwrap_or(20);
+            let limit: usize = match args.get(5) {
+                None => 20,
+                Some(raw) => match raw.parse() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        eprintln!("invalid limit: {raw:?}");
+                        usage();
+                    }
+                },
+            };
             let rows = store.list_entries(&args[4], limit).expect("list");
             println!("{}", serde_json::Value::Array(rows));
         }

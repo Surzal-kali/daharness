@@ -24,16 +24,16 @@ pub struct PcapConfig {
     pub default_interface: String,
 }
 
-fn env_usize(name: &str, default: usize) -> usize {
-    match std::env::var(name) {
-        Ok(raw) => match raw.trim().parse::<usize>() {
+fn parse_env_usize(name: &str, raw: Option<&str>, default: usize) -> usize {
+    match raw {
+        Some(raw) => match raw.trim().parse::<usize>() {
             Ok(v) => v,
             Err(_) => {
                 eprintln!("warning: malformed env {name}={raw:?}: using default {default}");
                 default
             }
         },
-        Err(_) => default,
+        None => default,
     }
 }
 
@@ -42,24 +42,36 @@ impl PcapConfig {
         Self::new()
     }
 
-    pub fn new() -> Self {
-        // TODO: trim PCAP_DIR/PACKET_CRAFT when storing; add from_env()/env_usize() tests.
-        let dir = match std::env::var("PCAP_DIR") {
-            Ok(v) if !v.trim().is_empty() => PathBuf::from(v),
-            _ => match std::env::var("WORKSPACE_ROOT") {
-                Ok(root) if !root.trim().is_empty() => Path::new(&root).join("pcaps"),
+    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let dir = match get("PCAP_DIR").map(|v| v.trim().to_string()) {
+            Some(v) if !v.is_empty() => PathBuf::from(v),
+            _ => match get("WORKSPACE_ROOT").map(|v| v.trim().to_string()) {
+                Some(root) if !root.is_empty() => Path::new(&root).join("pcaps"),
                 _ => PathBuf::from("pcaps"),
             },
         };
+        let default_interface = get("PACKET_CRAFT")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "eth0".to_string());
         Self {
             dir,
-            max_packets_per_file: env_usize("PCAP_MAX_PACKETS_PER_FILE", 100_000),
-            max_file_mb: env_usize("PCAP_MAX_FILE_MB", 512),
-            default_interface: std::env::var("PACKET_CRAFT")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or_else(|| "eth0".to_string()),
+            max_packets_per_file: parse_env_usize(
+                "PCAP_MAX_PACKETS_PER_FILE",
+                get("PCAP_MAX_PACKETS_PER_FILE").as_deref(),
+                100_000,
+            ),
+            max_file_mb: parse_env_usize(
+                "PCAP_MAX_FILE_MB",
+                get("PCAP_MAX_FILE_MB").as_deref(),
+                512,
+            ),
+            default_interface,
         }
+    }
+
+    pub fn new() -> Self {
+        Self::from_lookup(|k| std::env::var(k).ok())
     }
 
     /// Tests: pin every knob, ignore the environment entirely.
@@ -87,5 +99,40 @@ mod tests {
     fn with_dir_defaults_to_plain_eth0() {
         let cfg = PcapConfig::with_dir("/tmp/does-not-matter");
         assert_eq!(cfg.default_interface, "eth0");
+    }
+
+    #[test]
+    fn from_lookup_trims_and_defaults() {
+        let cfg = PcapConfig::from_lookup(|k| match k {
+            "PCAP_DIR" => Some("  /var/pcaps  ".to_string()),
+            "PACKET_CRAFT" => Some("  wlan0\n".to_string()),
+            "PCAP_MAX_PACKETS_PER_FILE" => Some(" 42 ".to_string()),
+            "PCAP_MAX_FILE_MB" => Some("not-a-number".to_string()),
+            _ => None,
+        });
+        assert_eq!(cfg.dir, PathBuf::from("/var/pcaps"));
+        assert_eq!(cfg.default_interface, "wlan0");
+        assert_eq!(cfg.max_packets_per_file, 42);
+        assert_eq!(cfg.max_file_mb, 512);
+
+        let ws = PcapConfig::from_lookup(|k| match k {
+            "PCAP_DIR" => Some("   ".to_string()),
+            "WORKSPACE_ROOT" => Some(" /ws ".to_string()),
+            "PACKET_CRAFT" => Some("   ".to_string()),
+            _ => None,
+        });
+        assert_eq!(ws.dir, PathBuf::from("/ws/pcaps"));
+        assert_eq!(ws.default_interface, "eth0");
+        assert_eq!(ws.max_packets_per_file, 100_000);
+        assert_eq!(ws.max_file_mb, 512);
+    }
+
+    #[test]
+    fn env_usize_parses_and_falls_back() {
+        assert_eq!(parse_env_usize("X", Some("128"), 10), 128);
+        assert_eq!(parse_env_usize("X", Some("  7 "), 10), 7);
+        assert_eq!(parse_env_usize("X", Some("-1"), 10), 10);
+        assert_eq!(parse_env_usize("X", Some(""), 10), 10);
+        assert_eq!(parse_env_usize("X", None, 10), 10);
     }
 }

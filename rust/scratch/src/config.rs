@@ -73,22 +73,22 @@ fn env_f64(key: &str, default: f64) -> f64 {
     }
 }
 
-/// Strictly validated f64 for store knobs: finite and non-negative only.
-/// A bare `.parse::<f64>()` accepts `"nan"`, `"inf"`, and `-1` — all of them
-/// poison the TTL arithmetic (`now - nan > 0` is never true, so nothing ever
-/// expires; a negative TTL expires everything immediately).
+/// Strictly validated f64 for TTL knobs: finite, non-negative, and finite
+/// when converted to seconds (`x * 3600.0`).
+/// A bare `.parse::<f64>()` accepts `"nan"`, `"inf"`, `-1`, or `1e308` — all
+/// of them poison the TTL arithmetic (`now - nan > 0` is never true, so nothing
+/// ever expires; a negative TTL expires everything immediately; `1e308 * 3600`
+/// overflows to `inf`).
 fn parse_f64(raw: &str) -> Option<f64> {
-    // TODO: also require (x * 3600.0).is_finite() so huge TTLs cannot overflow to inf;
-    // add tests for env_usize() and env_usize_mib().
     raw.trim()
         .parse::<f64>()
         .ok()
-        .filter(|x| x.is_finite() && *x >= 0.0)
+        .filter(|x| x.is_finite() && *x >= 0.0 && (*x * 3600.0).is_finite())
 }
 
-fn env_usize(key: &str, default: usize) -> usize {
-    match std::env::var(key) {
-        Ok(v) if !v.trim().is_empty() => v.trim().parse().unwrap_or_else(|_| {
+fn parse_env_usize(key: &str, raw: Option<&str>, default: usize) -> usize {
+    match raw {
+        Some(v) if !v.trim().is_empty() => v.trim().parse().unwrap_or_else(|_| {
             eprintln!("[scratch] invalid {key}={v:?}; falling back to default {default}");
             default
         }),
@@ -96,8 +96,16 @@ fn env_usize(key: &str, default: usize) -> usize {
     }
 }
 
+fn env_usize(key: &str, default: usize) -> usize {
+    parse_env_usize(key, std::env::var(key).ok().as_deref(), default)
+}
+
+fn parse_env_usize_mib(key: &str, raw: Option<&str>, default_mb: usize) -> usize {
+    parse_env_usize(key, raw, default_mb).saturating_mul(1024 * 1024)
+}
+
 fn env_usize_mib(key: &str, default_mb: usize) -> usize {
-    env_usize(key, default_mb).saturating_mul(1024 * 1024)
+    parse_env_usize_mib(key, std::env::var(key).ok().as_deref(), default_mb)
 }
 
 #[cfg(test)]
@@ -105,14 +113,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_f64_rejects_nan_inf_and_negative() {
+    fn parse_f64_rejects_nan_inf_negative_and_ttl_overflow() {
         assert_eq!(parse_f64("nan"), None);
         assert_eq!(parse_f64("NaN"), None);
         assert_eq!(parse_f64("inf"), None);
         assert_eq!(parse_f64("-inf"), None);
         assert_eq!(parse_f64("-1"), None);
+        assert_eq!(parse_f64("1e308"), None);
         assert_eq!(parse_f64("0.0"), Some(0.0));
         assert_eq!(parse_f64("24.5"), Some(24.5));
         assert_eq!(parse_f64("  48  "), Some(48.0));
+    }
+
+    #[test]
+    fn parse_env_usize_and_mib_handle_valid_blank_bad_and_overflow() {
+        assert_eq!(parse_env_usize("K", Some("42"), 10), 42);
+        assert_eq!(parse_env_usize("K", Some("  7 "), 10), 7);
+        assert_eq!(parse_env_usize("K", Some("   "), 10), 10);
+        assert_eq!(parse_env_usize("K", Some("-5"), 10), 10);
+        assert_eq!(parse_env_usize("K", Some("nope"), 10), 10);
+        assert_eq!(parse_env_usize("K", None, 10), 10);
+
+        assert_eq!(parse_env_usize_mib("M", Some("2"), 4), 2 * 1024 * 1024);
+        assert_eq!(parse_env_usize_mib("M", Some("bad"), 4), 4 * 1024 * 1024);
+        assert_eq!(parse_env_usize_mib("M", None, 4), 4 * 1024 * 1024);
+        assert_eq!(
+            parse_env_usize_mib("M", Some(&usize::MAX.to_string()), 4),
+            usize::MAX
+        );
     }
 }

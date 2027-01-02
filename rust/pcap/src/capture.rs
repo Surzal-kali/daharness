@@ -1,5 +1,5 @@
 //! libpcap wire capture — the BPF lane behind the `capture` feature.
-//! File analysis stays dependency-free; sniffing links real libpcap via the
+//! File analysis stays libpcap-free; sniffing links real libpcap via the
 //! crates.io `pcap` binding (aliased `libpcap` here to avoid the package-name
 //! clash). python-parity framing lives in `tools::sniff_to_pcap`.
 
@@ -21,25 +21,20 @@ pub struct Sniffed {
     pub packets: Vec<CapturedPacket>,
 }
 
-/// Write captured packets to a new pcap file, preserving each packet's own
-/// capture timestamp. `PcapWriter::write_record` stamps whatever clock value
-/// its caller passes, which is right for synthetic packets (save_pcap stamps
-/// `now`) — live captures must keep the kernel-provided ts, serializing
-/// every frame at the same wall-clock moment loses ordering evidence.
+/// Write captured packets atomically while hashing SHA-256 incrementally.
+/// Preserves each packet's kernel-provided capture timestamp and returns
+/// `(file_size_bytes, sha256_digest)`.
 #[cfg(feature = "capture")]
-pub fn write_capture_records(
+pub fn write_capture_records_atomic(
     path: &std::path::Path,
     linktype: u32,
     packets: &[CapturedPacket],
-) -> std::io::Result<usize> {
-    let mut w = crate::format::PcapWriter::create_with_linktype(path, linktype)?;
-    for p in packets {
-        w.write_record(p.ts_sec, p.ts_usec, &p.data)?;
-    }
-    w.flush()?;
-    let count = w.count();
-    drop(w);
-    Ok(count)
+) -> std::io::Result<(u64, [u8; 32])> {
+    crate::format::write_pcap_atomic(
+        path,
+        linktype,
+        packets.iter().map(|p| (p.ts_sec, p.ts_usec, p.data.as_slice())),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +73,10 @@ pub fn sniff_error_text(e: &CaptureError) -> String {
     }
 }
 
+/// Hard safety ceiling on packets buffered in memory by `sniff()` when called
+/// directly (without `tools::sniff_to_pcap`'s `PCAP_MAX_PACKETS_PER_FILE` cap).
+const MAX_SNIFF_PACKETS: usize = 1_000_000;
+
 /// Idle back-off between empty non-blocking reads. Bounds deadline overshoot
 /// and costs nothing in loss: the kernel ring keeps buffering meanwhile.
 const IDLE_POLL: Duration = Duration::from_millis(10);
@@ -99,8 +98,7 @@ pub fn sniff(
     let mut cap = libpcap::Capture::from_device(interface)
         .map_err(|e| CaptureError::Open(e.to_string()))?
         .promisc(true)
-        // TODO: reuse crate::format::MAX_SNAPLEN instead of hardcoding 262_144.
-        .snaplen(262_144)
+        .snaplen(crate::format::MAX_SNAPLEN as i32)
         .immediate_mode(true) // deliver per-packet, not per ring block
         .timeout(500) // ms — pcap binding takes i32, not a Duration
         .open()
@@ -114,8 +112,9 @@ pub fn sniff(
 
     let linktype = cap.get_datalink().0 as u32;
     let deadline = Instant::now() + timeout;
+    let max_count = count.min(MAX_SNIFF_PACKETS);
     let mut out = Vec::new();
-    while out.len() < count {
+    while out.len() < max_count {
         let now = Instant::now();
         if now >= deadline {
             break;
@@ -123,10 +122,13 @@ pub fn sniff(
         match cap.next_packet() {
             Ok(pkt) => {
                 let ts = &pkt.header.ts;
-                // TODO: clamp negative ts_usec defensively and cap count inside sniff().
+                let raw_sec = ts.tv_sec.max(0) as u64;
+                let raw_us = ts.tv_usec.max(0) as u64;
+                let ts_sec = raw_sec.saturating_add(raw_us / 1_000_000).min(u32::MAX as u64) as u32;
+                let ts_usec = (raw_us % 1_000_000) as u32;
                 out.push(CapturedPacket {
-                    ts_sec: ts.tv_sec as u32,
-                    ts_usec: ts.tv_usec as u32,
+                    ts_sec,
+                    ts_usec,
                     data: pkt.data.to_vec(),
                 });
             }
@@ -165,8 +167,8 @@ mod tests {
                 data: vec![0x33],
             },
         ];
-        let n = write_capture_records(&path, 1, &packets).unwrap();
-        assert_eq!(n, 2);
+        let (size, _sha) = write_capture_records_atomic(&path, 1, &packets).unwrap();
+        assert_eq!(size, (24 + 16 + 2 + 16 + 1) as u64);
         let mut r = crate::format::PcapReader::open(&path).unwrap();
         let a = r.next_record().unwrap().unwrap();
         assert_eq!((a.ts_sec, a.ts_usec), (1_700_000_000, 111));

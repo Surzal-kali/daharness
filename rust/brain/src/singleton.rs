@@ -26,7 +26,11 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use tokio::net::UnixListener;
+
+/// Serializes the process-global `umask()` swap around `UnixListener::bind`.
+static UMASK_LOCK: Mutex<()> = Mutex::new(());
 
 /// (umask, socket_perm, lock_perm) for a socket dir, chosen from its mode bits.
 /// Faithful to socket_lane_perms() in thebrain.py:
@@ -55,10 +59,8 @@ pub struct SingletonGuard {
 
 impl Drop for SingletonGuard {
     fn drop(&mut self) {
-        // BUG: fs::metadata follows symlinks; switch to fs::symlink_metadata so
-        // a symlink swapped onto socket_path cannot redirect the inode check.
-        if let Ok(meta) = fs::metadata(&self.socket_path) {
-            if meta.ino() == self.bound_ino {
+        if let Ok(meta) = fs::symlink_metadata(&self.socket_path) {
+            if !meta.file_type().is_symlink() && meta.ino() == self.bound_ino {
                 let _ = fs::remove_file(&self.socket_path);
                 eprintln!("[rust-brain] cleaned up {}", self.socket_path.display());
             }
@@ -96,43 +98,56 @@ pub fn acquire_and_bind(socket_path: &Path) -> io::Result<(UnixListener, Singlet
     };
 
     // --- stale socket: probe before unlinking -------------------------------
-    // BUG: socket_path.exists() follows symlinks (dangling symlink bypasses
-    // this check and fails bind() with EADDRINUSE; live symlink gets probed/
-    // unlinked). Switch to fs::symlink_metadata(socket_path).
-    if socket_path.exists() {
-        if StdUnixStream::connect(socket_path).is_ok() {
+    match fs::symlink_metadata(socket_path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+        Ok(meta) if meta.file_type().is_symlink() => {
             return Err(io::Error::new(
-                io::ErrorKind::AddrInUse,
+                io::ErrorKind::InvalidInput,
                 format!(
-                    "{} already has a live listener; refusing to start a second Brain",
+                    "socket path {} is a symlink; refusing to probe or unlink it",
                     socket_path.display()
                 ),
             ));
         }
-        // Not live -> stale file; remove it (may fail if a different uid owns it).
-        fs::remove_file(socket_path).map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!(
-                    "stale socket {} could not be removed ({e}); remove it manually",
-                    socket_path.display()
-                ),
-            )
-        })?;
+        Ok(_) => {
+            if StdUnixStream::connect(socket_path).is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!(
+                        "{} already has a live listener; refusing to start a second Brain",
+                        socket_path.display()
+                    ),
+                ));
+            }
+            // Not live -> stale file; remove it (may fail if a different uid owns it).
+            fs::remove_file(socket_path).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "stale socket {} could not be removed ({e}); remove it manually",
+                        socket_path.display()
+                    ),
+                )
+            })?;
+        }
     }
 
     // --- bind at the lane's trust level -------------------------------------
     // A Unix socket is created with mode 0o777 & ~umask, so swapping the umask
     // around bind lands the final mode atomically — no bind-then-chmod race
-    // window (e.g. umask 0o007 -> a 0o770 socket). Restore the umask either way.
-    // TODO: umask() mutates process-global state (safe only while
-    // single-threaded at startup; guard or avoid in parallel tests).
-    let previous = umask(Mode::from_bits_truncate(lane_umask as _));
-    let bound = UnixListener::bind(socket_path);
-    umask(previous);
+    // window (e.g. umask 0o007 -> a 0o770 socket). Serialize with UMASK_LOCK
+    // and restore the umask either way.
+    let bound = {
+        let _umask_guard = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = umask(Mode::from_bits_truncate(lane_umask as _));
+        let res = UnixListener::bind(socket_path);
+        umask(previous);
+        res
+    };
     let listener = bound?;
 
-    let bound_ino = fs::metadata(socket_path)?.ino();
+    let bound_ino = fs::symlink_metadata(socket_path)?.ino();
 
     Ok((
         listener,
@@ -242,6 +257,61 @@ mod tests {
             }
         }
         assert_eq!(fs::read(&target).unwrap(), b"untouched");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn acquire_and_bind_refuses_symlinks_without_unlinking() {
+        let dir = unique_tmp_dir("symlink-sock");
+        // Dangling symlink
+        let dangling = dir.join("dangling.sock");
+        symlink(dir.join("does-not-exist"), &dangling).unwrap();
+        let Err(err) = acquire_and_bind(&dangling) else {
+            panic!("expected dangling symlink socket to be rejected");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(fs::symlink_metadata(&dangling)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        // Symlink to an existing regular file
+        let target = dir.join("keep-target");
+        fs::write(&target, b"untouched").unwrap();
+        let live_link = dir.join("live.sock");
+        symlink(&target, &live_link).unwrap();
+        let Err(err) = acquire_and_bind(&live_link) else {
+            panic!("expected live symlink socket to be rejected");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&target).unwrap(), b"untouched");
+        assert!(fs::symlink_metadata(&live_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn singleton_guard_drop_ignores_swapped_symlink() {
+        let dir = unique_tmp_dir("drop-symlink");
+        let sock = dir.join("brain.sock");
+        let (listener, guard) = acquire_and_bind(&sock).unwrap();
+        drop(listener);
+        // Move the bound socket aside and swap a symlink to it at `sock`.
+        let moved = dir.join("moved.sock");
+        fs::rename(&sock, &moved).unwrap();
+        symlink(&moved, &sock).unwrap();
+
+        drop(guard);
+        // The symlink must NOT have been removed even though its target matches bound_ino.
+        assert!(fs::symlink_metadata(&sock)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(fs::symlink_metadata(&moved).is_ok());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

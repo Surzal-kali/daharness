@@ -1,6 +1,4 @@
-# pcap
-
-<!-- TODO: reconcile doc drift: --no-default-features is libpcap-free (not dependency-free), filter excludes hex, regex is always case-insensitive and filter overrides globally, SearchOutcome fields differ, and default dir is pcaps/ (not pcap/). --> — dadeb's pcap forensic lane, Rust port (the rustening)
+# pcap — dadeb's pcap forensic lane, Rust port (the rustening)
 
 Rust port of the pcap half of [`utils/packetcraft.py`](../../utils/packetcraft.py):
 `save_pcap` / `load_pcap` / `list_pcaps` / `sniff_to_pcap`, plus the rustening
@@ -35,7 +33,7 @@ cross-compatible over ordinary `.pcap` files (see *Cross-compat verification*).
 | packet writer / reader | `format::{PcapWriter, PcapReader, golden_frame, count_records, dissected_frames}` | 24-byte LE header + per-record framing; truncated tails end cleanly |
 | `_packet_from_hex` (`Ether / …` summary) | `dissect::dissect_frame` | streaming, allocation-light; see the layer contract below |
 | sniff lane | `capture::sniff` + `tools::sniff_to_pcap` (feature `capture`) | libpcap via the `pcap` crate, BPF filter, promisc, 500 ms timeout |
-| **NEW** — searchable pcap lane | `projection::{SearchOpts, SearchOutcome, pcap_search}` | structured (JSON-friendly) search outcomes; python has no analogue |
+| **NEW** — searchable pcap lane | `projection::{SearchOpts, SearchOutcome, search_frames}` / `tools::pcap_search` | structured (JSON-friendly) search outcomes; python has no analogue |
 
 ## Layout
 
@@ -56,7 +54,7 @@ Captured once at `PcapConfig::from_env()` — mirrors python's config block:
 
 | Env | Default | Meaning |
 |---|---|---|
-| `PCAP_DIR` | workspace `pcap/` | where `save_pcap` writes and `list_pcaps` indexes |
+| `PCAP_DIR` | workspace `pcaps/` | where `save_pcap` writes and `list_pcaps` indexes |
 | `PCAP_MAX_PACKETS_PER_FILE` | 100000 | `save_pcap` refuses past this |
 | `PCAP_MAX_FILE_MB` | 512 | `load_pcap` size guard (over-cap → the "use tcpdump/tshark" message) |
 | `PACKET_CRAFT` | `eth0` | default interface for `sniff_to_pcap` |
@@ -93,21 +91,22 @@ application layer, matching python's summary text:
 
 `SearchOpts { filter, regex, context_frames, offset, limit }`:
 
-- `filter` — BPF-style substring match, case-insensitive, over every frame
-  surface (summary, ascii payload, hex, L7 fields). Substring beats regex per
-  surface (scratch's rule); all surfaces may be tested per frame, and any hit
-  selects it.
-- `regex` — case-insensitive when no exact-case hit wins (same rule as the
-  scratch projection).
+- `filter` — case-insensitive substring match over `summary`, `ascii` payload,
+  and formatted `fields` (excludes raw `hex`). When `filter` is set it
+  **overrides `regex` globally** — frames matching `regex` are still excluded
+  if `filter` misses.
+- `regex` — always compiled case-insensitive, and only evaluated when `filter`
+  is `None`.
 - `context_frames` — ±N neighbor frames around each hit, rendered like python
   pages with `...` separators.
 - `offset`/`limit` — paging both for the plain (unfiltered) walk and the
   filtered lane; filtered replies end with the ready-made
   `load_pcap('<file>', filter=…, offset=<next>, limit=…) … for the next page.` hint.
-- Structured lane: `pcap_search` returns `SearchOutcome` (per-hit `OutcomeEntry`
-  with `kind`, `frame_index`, `ts`, `summary`, `hex`, `ascii`, `matches`,
-  meta: surfaces probed, total frames, bytes scanned) — the pcap analogue of
-  scratch's `SearchMeta`.
+- Structured lane: `pcap_search` / `search_frames` returns `SearchOutcome {
+  entries, meta }` where each `OutcomeEntry` is either `Frame { index, ts_sec,
+  ts_usec, summary, fields, ascii, hex }` or `Gap`, and `SearchMeta` holds
+  `filter`, `regex`, `context_frames`, `offset`, `limit`, `paged`, `matches`,
+  `total`, `expanded`, `next_offset`, and `displayed`.
 
 `load_pcap` dispatches: no filter+regex → python-parity page walk; with either
 → the search pipeline with identical text shapes.
@@ -169,7 +168,7 @@ to µs on read.
 ```bash
 cd rust/pcap
 cargo test      # 38 tests: codec, dissection, projection, tools text shapes, capture-gate
-cargo build --no-default-features   # libpcap-free profile (tools/format/project only)
+cargo build --no-default-features   # libpcap-free profile (sha2 + regex remain)
 ```
 
 ## Cross-compat verification (verified live)

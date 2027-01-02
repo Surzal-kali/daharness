@@ -6,11 +6,12 @@
 //!   2. tool events forwarded to a long-lived Python worker (worker.rs ->
 //!      worker.py) over the same codec; the brain is a transparent proxy for
 //!      the tool-execution half (tools stay in Python);
-//!   3. the OS singleton dance (singleton.rs): flock guard, stale-socket probe,
+//!   3. real registry + shared `tool_exec.py` execution core + `demo.sleep`
+//!      ceiling/kill path in the worker (worker.py);
+//!   4. the OS singleton dance (singleton.rs): flock guard, stale-socket probe,
 //!      per-lane umask/permissions, unlink-on-exit — ported from
 //!      listeners/thebrain.py start_brain(), with SIGTERM/SIGINT routed to a
 //!      graceful shutdown so the cleanup actually runs.
-//! TODO: align milestone numbering across main.rs, Cargo.toml, and README.md.
 //!
 //! Still in Python (by design): tool execution, the registry + per-session
 //! isolation, the scope gate, and the execution tracker / kill switch — all in
@@ -27,9 +28,16 @@ use event::{Event, ParseError};
 use futures::{SinkExt, StreamExt};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Semaphore;
 use tokio_util::codec::Framed;
+
+/// Maximum concurrent client handler tasks spawned by `accept_loop`.
+const MAX_CONCURRENT_CONNECTIONS: usize = 256;
+const ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_millis(250);
 
 /// Default client frame read timeout (matches `BRAIN_READ_TIMEOUT` in thebrain.py).
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -98,22 +106,32 @@ async fn main() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Accept connections forever, one task per connection on the multi-thread
-/// runtime — where real (non-GIL-serialized) parallelism lives.
+/// Accept connections forever, bounded by `MAX_CONCURRENT_CONNECTIONS` on the
+/// multi-thread runtime — where real (non-GIL-serialized) parallelism lives.
 async fn accept_loop(listener: UnixListener, worker_path: PathBuf) {
-    // TODO: bound concurrent connection tasks (e.g. Semaphore) and add short
-    // backoff on repeated accept() errors (e.g. EMFILE busy-loop).
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let mut backoff = ACCEPT_BACKOFF_INITIAL;
     loop {
+        let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+            break;
+        };
         match listener.accept().await {
             Ok((stream, _addr)) => {
+                backoff = ACCEPT_BACKOFF_INITIAL;
                 let worker_path = worker_path.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Err(e) = handle_client(stream, worker_path).await {
                         eprintln!("[rust-brain] connection error: {e}");
                     }
                 });
             }
-            Err(e) => eprintln!("[rust-brain] accept failed: {e}"),
+            Err(e) => {
+                drop(permit);
+                eprintln!("[rust-brain] accept failed: {e}");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(ACCEPT_BACKOFF_MAX);
+            }
         }
     }
 }
@@ -182,16 +200,9 @@ async fn dispatch(message: &str, worker_path: &Path) -> String {
             }
         }
 
-        // Handler-table / control-plane events: not yet designed in Rust.
-        // TODO: replace stub with structured error or handler table; do not
-        // reflect untrusted event_type/payload verbatim.
-        Event::Other {
-            event_type,
-            session_id,
-            payload,
-        } => {
-            format!("TODO handler({event_type:?}, session={session_id}, payload={payload:?})")
-        }
+        // Handler-table / control-plane events: not yet implemented in Rust.
+        // Return a static error without reflecting untrusted input.
+        Event::Other { .. } => "Error: Unsupported event type".to_string(),
     }
 }
 
@@ -270,5 +281,17 @@ mod tests {
         assert_eq!(parse_read_timeout(Some("NaN")), Some(DEFAULT_READ_TIMEOUT));
         assert_eq!(parse_read_timeout(Some("1e308")), Some(DEFAULT_READ_TIMEOUT));
         assert_eq!(parse_read_timeout(Some("abc")), Some(DEFAULT_READ_TIMEOUT));
+    }
+
+    #[tokio::test]
+    async fn dispatch_other_does_not_reflect_untrusted_input() {
+        let reply = dispatch(
+            "EVIL_TYPE|7|<script>secret-payload</script>",
+            Path::new("/nonexistent/worker.sock"),
+        )
+        .await;
+        assert_eq!(reply, "Error: Unsupported event type");
+        assert!(!reply.contains("EVIL_TYPE"));
+        assert!(!reply.contains("secret-payload"));
     }
 }

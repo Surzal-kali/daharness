@@ -23,8 +23,8 @@ framing, dispatch, and (later) execution tracking.
   `BRAIN_WORKER_TIMEOUT` overrides (seconds; `0` disables).
 - `worker.py` — a long-lived asyncio worker that holds the tool registry and
   executes tools. Ships a stdlib-only demo registry (`demo.echo`, `demo.add`,
-  `demo.sysinfo`); the real registry wires in where marked in the file.
-  <!-- TODO: update milestone 2 description (now also includes demo.sleep and real backend wiring). -->
+  `demo.sleep`, `demo.sysinfo`) and selects the real harness registry by
+  default (see Milestone 3).
 - `main.rs` `dispatch` now routes `CALL_TOOL`/`SCAN_TOOLS` to the worker and
   relays the reply (transparent proxy); `Other` events still stub locally.
 

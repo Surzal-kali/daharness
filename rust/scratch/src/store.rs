@@ -243,7 +243,12 @@ impl ScratchStore {
         tool_id: &str,
         chat_id: Option<&str>,
     ) -> Result<StoreReceipt> {
-        self.cleanup_expired()?;
+        // Expire stale entries under the lock without a redundant sidecar
+        // harden here (`store()` hardens once after `store_inner` returns).
+        {
+            let mut conn = lock(&self.conn);
+            let _ = cleanup_expired_locked(&mut conn, now_secs(), &self.data_dir)?;
+        }
 
         // Serialize (python: json.dumps(..., default=str, ensure_ascii=False);
         // serde_json always emits raw UTF-8 and cannot embed arbitrary objects).
@@ -268,8 +273,7 @@ impl ScratchStore {
         }
 
         // gzip level 6, matching `gzip.compress(raw, compresslevel=6)`.
-        // TODO: avoid Vec::with_capacity(raw.len() / 2) pre-alloc on huge payloads.
-        let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::new(6));
+        let mut enc = GzEncoder::new(Vec::new(), Compression::new(6));
         enc.write_all(&raw)?;
         let compressed = enc.finish()?;
 
@@ -510,7 +514,10 @@ impl ScratchStore {
             opts.offset != 0 || opts.limit != 0 || filter_opt.is_some() || regex_opt.is_some();
         if projection_requested {
             if let Some(pattern) = regex_opt {
-                // TODO: reconcile regex_pattern parity with Python commit 63c022b (re.escape).
+                // Intentional divergence from Python commit 63c022b (which
+                // wrapped regex_pattern in re.escape): the Rust `regex` crate
+                // guarantees linear-time matching (no ReDoS backtracking), so
+                // regex_pattern stays a real regex.
                 match compile_regex(pattern) {
                     // python quirk preserved: an invalid regex surfaces as
                     // the error dict INSIDE the ok envelope's "result" field.
@@ -561,26 +568,27 @@ impl ScratchStore {
     /// Rows are the python envelope dicts: `scratch_ref`, `tool_id`,
     /// `created_at`, `expires_at`, `stored_bytes`.
     pub fn list_entries(&self, agent_id: &str, limit: usize) -> Result<Vec<Value>> {
-        let conn = lock(&self.conn);
-        let mut stmt = conn.prepare(
-            "SELECT id, tool_id, created_at, expires_at, byte_count \
-             FROM scratch_entries WHERE agent_id = ?1 \
-             ORDER BY created_at DESC LIMIT ?2",
-        )?;
-        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-        let rows = stmt
-            .query_map(params![agent_id, limit_i64], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, f64>(2)?,
-                    r.get::<_, f64>(3)?,
-                    r.get::<_, i64>(4)?,
-                ))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        // TODO: drop conn mutex before harden_db_sidecars (also in cleanup_expired)
-        // and call cleanup_expired_locked directly inside store_inner.
+        let rows = {
+            let conn = lock(&self.conn);
+            let mut stmt = conn.prepare(
+                "SELECT id, tool_id, created_at, expires_at, byte_count \
+                 FROM scratch_entries WHERE agent_id = ?1 \
+                 ORDER BY created_at DESC LIMIT ?2",
+            )?;
+            let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+            let rows = stmt
+                .query_map(params![agent_id, limit_i64], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, f64>(2)?,
+                        r.get::<_, f64>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
         harden_db_sidecars(&self.db_path);
         Ok(rows
             .into_iter()
@@ -626,8 +634,10 @@ impl ScratchStore {
 
     /// Public cleanup: delete expired entries. Returns count removed.
     pub fn cleanup_expired(&self) -> Result<usize> {
-        let mut conn = lock(&self.conn);
-        let removed = cleanup_expired_locked(&mut conn, now_secs(), &self.data_dir)?;
+        let removed = {
+            let mut conn = lock(&self.conn);
+            cleanup_expired_locked(&mut conn, now_secs(), &self.data_dir)?
+        };
         harden_db_sidecars(&self.db_path);
         Ok(removed)
     }
@@ -897,14 +907,41 @@ fn error_envelope(msg: String) -> Value {
 }
 
 /// Python `repr()` for error strings: single-quoted normally, double-quoted
-/// when the value contains a quote and no double quote.
-// BUG: does not escape control chars (e.g. \n, \r, ANSI), backslashes, or mixed quotes.
+/// when the value contains a single quote and no double quote; escapes
+/// backslashes, the enclosing quote, and control characters (including ANSI).
 fn py_repr(s: &str) -> String {
-    if s.contains('\'') && !s.contains('"') {
-        format!("\"{s}\"")
+    let quote = if s.contains('\'') && !s.contains('"') {
+        '"'
     } else {
-        format!("'{s}'")
+        '\''
+    };
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push(quote);
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(quote);
+            }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0xff {
+                    out.push_str(&format!("\\x{code:02x}"));
+                } else if code <= 0xffff {
+                    out.push_str(&format!("\\u{code:04x}"));
+                } else {
+                    out.push_str(&format!("\\U{code:08x}"));
+                }
+            }
+            c => out.push(c),
+        }
     }
+    out.push(quote);
+    out
 }
 
 fn delete_entries(conn: &mut Connection, ids: &[String], data_dir: &Path) -> Result<()> {
@@ -1000,14 +1037,32 @@ fn set_wal(conn: &Connection) -> Result<()> {
             .map(|m| m.eq_ignore_ascii_case("wal"))
             .unwrap_or(false)
     }
+    fn is_busy_or_locked(err: &rusqlite::Error) -> bool {
+        matches!(
+            err,
+            rusqlite::Error::SqliteFailure(ffi, _)
+                if matches!(
+                    ffi.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        )
+    }
+    let mut last_mode: Option<String> = None;
     for attempt in 0..3u8 {
         match conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)) {
-            // BUG: Ok(_) ignores non-"wal" readback (e.g. "delete"/"memory") and
-            // Err(_) retries non-BUSY errors like CORRUPT/NOTADB.
-            Ok(_) => return Ok(()),
-            Err(_) => {
+            Ok(mode) => {
+                if mode.eq_ignore_ascii_case("wal") || readback_is_wal(conn) {
+                    return Ok(());
+                }
+                last_mode = Some(mode);
+                std::thread::sleep(Duration::from_millis(50 * (attempt as u64 + 1)));
+            }
+            Err(e) => {
                 if readback_is_wal(conn) {
                     return Ok(());
+                }
+                if !is_busy_or_locked(&e) {
+                    return Err(e.into());
                 }
                 std::thread::sleep(Duration::from_millis(50 * (attempt as u64 + 1)));
             }
@@ -1017,8 +1072,14 @@ fn set_wal(conn: &Connection) -> Result<()> {
         return Ok(());
     }
     // Surface the real error — the db is truly not WAL.
-    conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))?;
-    Ok(())
+    let mode = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))?;
+    if mode.eq_ignore_ascii_case("wal") {
+        return Ok(());
+    }
+    Err(ScratchError::Io(std::io::Error::other(format!(
+        "failed to enable WAL mode; journal_mode is {}",
+        last_mode.unwrap_or(mode)
+    ))))
 }
 
 // ------------------------------------------------------- root guard --------
@@ -2064,5 +2125,21 @@ mod tests {
         let r2 = s.store(&json!({"k": "v2"}), "agent-1", "t", None).unwrap();
         assert!(r2.scratch_ref != r.scratch_ref);
         assert_eq!(s.list_entries("agent-1", 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn py_repr_escapes_controls_backslashes_and_mixed_quotes() {
+        assert_eq!(py_repr("plain"), "'plain'");
+        assert_eq!(py_repr("it's"), "\"it's\"");
+        assert_eq!(py_repr("a'b\"c"), "'a\\'b\"c'");
+        assert_eq!(py_repr("a\\b\nc\rd\te\x1b[31m"), "'a\\\\b\\nc\\rd\\te\\x1b[31m'");
+    }
+
+    #[test]
+    fn set_wal_rejects_non_wal_readback() {
+        // An in-memory SQLite DB answers `PRAGMA journal_mode=WAL` with Ok("memory").
+        let conn = Connection::open_in_memory().unwrap();
+        let err = set_wal(&conn).unwrap_err();
+        assert!(err.to_string().contains("memory"), "{err}");
     }
 }

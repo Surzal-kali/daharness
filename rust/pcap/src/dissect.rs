@@ -104,16 +104,37 @@ pub fn printable_runs(bytes: &[u8]) -> Vec<String> {
         if (0x20..=0x7e).contains(&b) {
             cur.push(b as char);
         } else {
-            // TODO: use cur.len() instead of cur.chars().count() on ASCII-only bytes.
-            if cur.chars().count() >= 4 {
+            if cur.len() >= 4 {
                 out.push(std::mem::take(&mut cur));
             } else {
                 cur.clear();
             }
         }
     }
-    if cur.chars().count() >= 4 {
+    if cur.len() >= 4 {
         out.push(cur);
+    }
+    out
+}
+
+/// Escape control characters (including ANSI ESC, CR, LF, DEL, and C1) in
+/// untrusted protocol strings (DNS qname, HTTP headers/request lines).
+fn sanitize_untrusted(s: &str) -> String {
+    if !s.chars().any(|c| c.is_control()) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() {
+            let code = c as u32;
+            if code <= 0xff {
+                out.push_str(&format!("\\x{code:02x}"));
+            } else {
+                out.push_str(&format!("\\u{{{code:x}}}"));
+            }
+        } else {
+            out.push(c);
+        }
     }
     out
 }
@@ -244,18 +265,21 @@ fn dissect_ether(b: &mut Builder) {
     b.field("eth.src", mac(&frame[6..12]));
     let eth_type = u16be(frame, 12).unwrap_or(0);
     b.field("eth.type", format!("0x{eth_type:04x}"));
-    let mut l3_type = eth_type;
-    let mut cursor = 14;
+    let (l3_type, cursor) = walk_vlans(b, eth_type, 14);
+    b.end_l2(cursor);
+    l3_by_ethertype(b, l3_type, cursor);
+}
 
-    // VLAN stacking (0x8100 / 0x88a8): 2-byte TCI + real ethertype. A tag
-    // cut off by the capture or past MAX_VLAN_TAGS ends the walk.
+/// Walk stacked 802.1Q / 802.1ad VLAN tags (0x8100 / 0x88a8) capped at
+/// `MAX_VLAN_TAGS`. Returns `(inner_ethertype, next_offset)`.
+fn walk_vlans(b: &mut Builder, mut l3_type: u16, mut cursor: usize) -> (u16, usize) {
     let mut vlan_depth = 0usize;
     while matches!(l3_type, 0x8100 | 0x88a8) {
         if vlan_depth >= MAX_VLAN_TAGS {
             l3_type = 0;
             break;
         }
-        let (Some(tci), Some(inner)) = (u16be(frame, cursor), u16be(frame, cursor + 2)) else {
+        let (Some(tci), Some(inner)) = (u16be(b.frame, cursor), u16be(b.frame, cursor + 2)) else {
             l3_type = 0;
             break;
         };
@@ -265,12 +289,10 @@ fn dissect_ether(b: &mut Builder) {
         cursor += 4;
         vlan_depth += 1;
     }
-    b.end_l2(cursor);
-    l3_by_ethertype(b, l3_type, cursor);
+    (l3_type, cursor)
 }
 
 fn l3_by_ethertype(b: &mut Builder, etype: u16, off: usize) {
-    // TODO: walk 0x8100/0x88a8 VLAN tags for SLL/SLL2 captures as well.
     match etype {
         0x0800 => parse_ipv4(b, off),
         0x86dd => parse_ipv6(b, off),
@@ -302,8 +324,9 @@ fn parse_sll(b: &mut Builder) {
     b.field("sll.pkttype", pkttype.to_string());
     b.field("sll.src", mac(&f[6..6 + halen]));
     b.field("sll.proto", format!("0x{proto:04x}"));
-    b.end_l2(16);
-    l3_by_ethertype(b, proto, 16);
+    let (l3_type, cursor) = walk_vlans(b, proto, 16);
+    b.end_l2(cursor);
+    l3_by_ethertype(b, l3_type, cursor);
 }
 
 /// LINKTYPE_LINUX_SLL2 (`tcpdump -i any` on newer libpcap): 20-byte header,
@@ -322,8 +345,9 @@ fn parse_sll2(b: &mut Builder) {
     b.field("sll.ifindex", ifindex.to_string());
     b.field("sll.src", mac(&f[12..12 + halen]));
     b.field("sll.proto", format!("0x{proto:04x}"));
-    b.end_l2(20);
-    l3_by_ethertype(b, proto, 20);
+    let (l3_type, cursor) = walk_vlans(b, proto, 20);
+    b.end_l2(cursor);
+    l3_by_ethertype(b, l3_type, cursor);
 }
 
 /// LINKTYPE_NULL / LINKTYPE_LOOP (BSD/macOS loopback): 4-byte address
@@ -585,8 +609,7 @@ fn parse_dns(b: &mut Builder, msg: &[u8]) {
     let Some(qtype) = u16be(msg, pos) else {
         return;
     };
-    let qname = format!("{}.", labels.join("."));
-    // TODO: sanitize control chars/ANSI escapes in untrusted qname/HTTP strings.
+    let qname = sanitize_untrusted(&format!("{}.", labels.join(".")));
     b.field("dns.qname", qname.clone());
     let qtype_name = DNS_QTYPES
         .iter()
@@ -671,31 +694,45 @@ fn parse_http(b: &mut Builder, payload: &[u8]) {
         let text = String::from_utf8_lossy(&payload[..payload.len().min(1024)]);
         let first = text.lines().next().unwrap_or("");
         let mut parts = first.split(' ');
-        let version = parts.next().unwrap_or("HTTP/");
+        let version = parts.next().unwrap_or("");
+        let valid_version = matches!(
+            version,
+            "HTTP/1.0" | "HTTP/1.1" | "HTTP/2" | "HTTP/2.0" | "HTTP/3"
+        );
+        let status = parts.next();
+        let valid_status = status
+            .map(|c| c.len() == 3 && c.bytes().all(|x| x.is_ascii_digit()))
+            .unwrap_or(false);
+        if !valid_version || !valid_status {
+            return;
+        }
         b.suffix.push_str(" HTTPResponse");
-        if let Some(code) = parts.next() {
-            b.field("http.status", code.to_string());
+        if let Some(code) = status {
+            b.field("http.status", sanitize_untrusted(code));
             let reason = parts.collect::<Vec<_>>().join(" ");
             if !reason.is_empty() {
-                b.field("http.reason", reason);
+                b.field("http.reason", sanitize_untrusted(&reason));
             }
         }
         if let Some(ct) = header_value(&text, "content-type") {
-            b.field("http.content_type", ct);
+            b.field("http.content_type", sanitize_untrusted(&ct));
         }
-        b.field("http.version", version.to_string());
+        b.field("http.version", sanitize_untrusted(version));
         return;
     }
-    let first_word_end = payload
+    let line_end = payload
+        .iter()
+        .position(|&c| c == b'\r' || c == b'\n')
+        .unwrap_or(payload.len());
+    let req_line = &payload[..line_end];
+    let first_word_end = req_line
         .iter()
         .position(|&c| c == b' ')
-        .unwrap_or(payload.len());
-    let method = &payload[..first_word_end];
-    // TODO: restrict HTTP/1.x check to request line only and validate HTTP/ response prefix.
-    let ok = HTTP_METHODS.iter().any(|m| m.as_bytes() == method)
-        && payload
-            .windows(9)
-            .any(|w| w == b" HTTP/1.1" || w == b" HTTP/1.0");
+        .unwrap_or(req_line.len());
+    let method = &req_line[..first_word_end];
+    let rest_ok = req_line.len() > first_word_end + 1
+        && (req_line.ends_with(b" HTTP/1.1") || req_line.ends_with(b" HTTP/1.0"));
+    let ok = HTTP_METHODS.iter().any(|m| m.as_bytes() == method) && rest_ok;
     if !ok {
         return;
     }
@@ -705,13 +742,13 @@ fn parse_http(b: &mut Builder, payload: &[u8]) {
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("");
     b.suffix.push_str(" HTTPRequest");
-    b.field("http.method", method.to_string());
-    b.field("http.path", path.to_string());
+    b.field("http.method", sanitize_untrusted(method));
+    b.field("http.path", sanitize_untrusted(path));
     if let Some(host) = header_value(&text, "host") {
-        b.field("http.host", host);
+        b.field("http.host", sanitize_untrusted(&host));
     }
     if let Some(ua) = header_value(&text, "user-agent") {
-        b.field("http.user_agent", ua);
+        b.field("http.user_agent", sanitize_untrusted(&ua));
     }
 }
 
@@ -1211,5 +1248,83 @@ mod tests {
         tcp.extend_from_slice(&[0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1]);
         let v = dissect_frame(&eth_ip_proto(6, &tcp));
         assert!(!v.fields.iter().any(|(k, _)| k == "dns.id"));
+    }
+
+    #[test]
+    fn sll_and_sll2_walk_vlan_tags() {
+        let icmp = eth_ip_proto(1, &[8, 0, 0, 0, 0, 1, 0, 1]);
+        let mut sll = vec![
+            0, 0, 0, 1, 0, 6, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0, 0, 0x81, 0x00,
+        ];
+        sll.extend_from_slice(&[0x00, 0x2a, 0x08, 0x00]); // VLAN 42 -> IPv4
+        sll.extend_from_slice(&icmp[14..]);
+        let v = dissect_frame_linktype(&sll, LINKTYPE_LINUX_SLL);
+        assert_eq!(
+            v.summary,
+            "SLL / 802.1Q / IP / ICMP 10.0.0.1 > 10.0.0.2 echo-request 0"
+        );
+        assert!(v.fields.contains(&("vlan.id".into(), "42".into())));
+
+        let mut sll2 = vec![
+            0x88, 0xa8, 0, 0, 0, 0, 0, 3, 0, 1, 4, 6, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0, 0,
+        ];
+        sll2.extend_from_slice(&[0x00, 0x07, 0x08, 0x00]); // 802.1ad VLAN 7 -> IPv4
+        sll2.extend_from_slice(&icmp[14..]);
+        let v2 = dissect_frame_linktype(&sll2, LINKTYPE_LINUX_SLL2);
+        assert_eq!(
+            v2.summary,
+            "SLL2 / 802.1Q / IP / ICMP 10.0.0.1 > 10.0.0.2 echo-request 0"
+        );
+        assert!(v2.fields.contains(&("vlan.id".into(), "7".into())));
+    }
+
+    #[test]
+    fn http_validation_and_untrusted_sanitization() {
+        let tcp_with = |payload: &[u8]| {
+            let mut tcp = vec![
+                0xc3, 0x50, 0x00, 0x50, 0, 0, 0, 1, 0, 0, 0, 2, 0x50, 0x18, 0x71, 0x10, 0, 0, 0, 0,
+            ];
+            tcp.extend_from_slice(payload);
+            dissect_frame(&eth_ip_proto(6, &tcp))
+        };
+
+        // HTTP/1.1 appearing only on line 2 must NOT count as an HTTP request.
+        let fake_req = tcp_with(b"GET something\r\nNote: see HTTP/1.1 docs\r\n\r\n");
+        assert!(!fake_req.summary.contains("HTTPRequest"));
+
+        // Arbitrary "HTTP/" prefix without valid version + 3-digit status must NOT match.
+        let fake_resp = tcp_with(b"HTTP/garbage\r\n\r\n");
+        assert!(!fake_resp.summary.contains("HTTPResponse"));
+        let bad_status = tcp_with(b"HTTP/1.1 OK\r\n\r\n");
+        assert!(!bad_status.summary.contains("HTTPResponse"));
+
+        // Control chars / ESC in HTTP header are escaped.
+        let evil_req = tcp_with(b"GET /x HTTP/1.1\r\nHost: bad\x1b[31mhost\r\n\r\n");
+        let host = evil_req
+            .fields
+            .iter()
+            .find(|(k, _)| k == "http.host")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(!host.contains('\x1b'));
+        assert!(host.contains("\\x1b[31m"));
+
+        // Control chars / ESC in DNS qname are escaped.
+        let bad_label = b"a\x1b[2Jb";
+        let mut dns = vec![0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        dns.push(bad_label.len() as u8);
+        dns.extend_from_slice(bad_label);
+        dns.extend_from_slice(&[0, 0, 1, 0, 1]);
+        let mut udp = vec![0u8, 53, 0, 53, 0, (8 + dns.len()) as u8, 0, 0];
+        udp.extend_from_slice(&dns);
+        let dv = dissect_frame(&eth_ip_proto(17, &udp));
+        let qname = dv
+            .fields
+            .iter()
+            .find(|(k, _)| k == "dns.qname")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(!qname.contains('\x1b'));
+        assert!(qname.contains("\\x1b[2J"));
     }
 }

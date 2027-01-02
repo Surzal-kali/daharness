@@ -75,8 +75,9 @@ fn write(rest: &[String]) {
             die(&e.to_string());
         }
     }
-    // TODO: replace unwrap() with die() so I/O errors exit cleanly.
-    w.flush().unwrap();
+    if let Err(e) = w.flush() {
+        die(&e.to_string());
+    }
     println!("wrote {} frame(s) to {}", w.count(), path);
 }
 
@@ -96,9 +97,13 @@ fn read(rest: &[String], structured: bool) {
     let mut offset = 0usize;
     let mut limit = if structured { 0usize } else { 50usize };
     let mut json = false;
-    let Some(path) = parse_flags(rest, &mut opts, &mut offset, &mut limit, &mut json) else {
-        usage();
-        return;
+    let path = match parse_flags(rest, &mut opts, &mut offset, &mut limit, &mut json) {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            usage();
+            return;
+        }
+        Err(e) => die(&e),
     };
 
     if structured {
@@ -163,52 +168,56 @@ fn parse_flags(
     offset: &mut usize,
     limit: &mut usize,
     json: &mut bool,
-) -> Option<String> {
-    // TODO: reject invalid integer flags / missing values / unknown flags instead
-    // of silently falling back to defaults.
+) -> Result<Option<String>, String> {
     let mut path: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
-        let take = |i: &mut usize, args: &[String]| -> Option<String> {
-            let v = args.get(*i + 1).cloned();
+        let flag = args[i].as_str();
+        let take_value = |i: &mut usize, args: &[String], name: &str| -> Result<String, String> {
+            let v = args
+                .get(*i + 1)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {name}"))?;
             *i += 1;
-            v
+            Ok(v)
         };
-        match args[i].as_str() {
+        let parse_usize = |name: &str, v: &str| -> Result<usize, String> {
+            v.parse::<usize>()
+                .map_err(|_| format!("invalid integer for {name}: '{v}'"))
+        };
+        match flag {
             "--filter" => {
-                if let Some(v) = take(&mut i, args) {
-                    opts.filter = Some(v);
-                }
+                opts.filter = Some(take_value(&mut i, args, flag)?);
             }
             "--regex" => {
-                if let Some(v) = take(&mut i, args) {
-                    opts.regex = Some(v);
-                }
+                opts.regex = Some(take_value(&mut i, args, flag)?);
             }
             "--context" => {
-                if let Some(v) = take(&mut i, args) {
-                    opts.context_frames = v.parse().unwrap_or(0);
-                }
+                let v = take_value(&mut i, args, flag)?;
+                opts.context_frames = parse_usize(flag, &v)?;
             }
             "--offset" => {
-                if let Some(v) = take(&mut i, args) {
-                    *offset = v.parse().unwrap_or(0);
-                }
+                let v = take_value(&mut i, args, flag)?;
+                *offset = parse_usize(flag, &v)?;
             }
             "--limit" => {
-                if let Some(v) = take(&mut i, args) {
-                    *limit = v.parse().unwrap_or(if *limit == 0 { 0 } else { 50 });
-                }
+                let v = take_value(&mut i, args, flag)?;
+                *limit = parse_usize(flag, &v)?;
             }
             "--json" => *json = true,
-            arg if !arg.starts_with("--") && path.is_none() => {
+            arg if arg.starts_with("--") => {
+                return Err(format!("unknown flag: {arg}"));
+            }
+            arg if path.is_none() => {
                 path = Some(arg.to_string());
             }
-            _ => {}
+            arg => {
+                return Err(format!("unexpected positional argument: {arg}"));
+            }
         }
         i += 1;
     }
-    path
+    Ok(path)
 }
 
 fn json_outcome(out: &pcap::SearchOutcome) -> serde_json::Value {

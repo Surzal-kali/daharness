@@ -26,16 +26,13 @@
 //! negative paging is unsupported. Python compares `len(value)` in characters,
 //! the port in bytes (threshold 200 is approximate for multibyte text).
 
-use std::collections::BTreeSet;
-
 use regex::{Regex, RegexBuilder};
 use serde_json::{json, Map, Value};
 
 /// Threshold for treating a string as grepable text vs. a short scalar —
 /// strings under this length are returned as-is (no point grepping 3 lines).
 /// Python reads this per-call; the port threads it via [`crate::ScratchConfig`].
-// TODO: reuse crate::config::DEFAULT_GREP_MIN_CHARS instead of duplicating.
-pub const DEFAULT_GREP_MIN_CHARS: usize = 200;
+pub use crate::config::DEFAULT_GREP_MIN_CHARS;
 
 const PROJECTION_NOTE: &str = "list fields were paged/filtered; text fields were grep-filtered \
      to matching lines. Use offset/limit for more list items, or adjust filter/regex for \
@@ -84,42 +81,38 @@ pub fn apply_projection(
         .filter(|p| !p.is_empty())
         .map(|p| p.to_lowercase());
     let mut meta = ProjectionMeta::default();
+    let paging_active = offset > 0 || limit > 0;
+    let filter_active = pattern_lower.is_some() || regex.is_some();
+    if !paging_active && !filter_active {
+        return meta;
+    }
 
-    // TODO: early-return when projection is inactive and avoid cloning untouched values.
-    // Pre-collect keys so we can mutate the map while iterating (python
-    // iterates `result.items()` while building a separate `out` dict).
-    let keys: Vec<String> = result.keys().cloned().collect();
-    for key in keys {
-        // A projection op only applies to a field when it was requested.
-        let projection_active =
-            offset > 0 || limit > 0 || pattern_lower.is_some() || regex.is_some();
-        let value = result.get(&key).cloned();
+    for (key, value) in result.iter_mut() {
         match value {
-            Some(Value::Array(items)) if projection_active => {
-                let mut filtered = items;
+            Value::Array(items) => {
                 if let Some(pl) = &pattern_lower {
-                    filtered.retain(|item| item_matches_sub(item, pl));
+                    items.retain(|item| item_matches_sub(item, pl));
                 } else if let Some(re) = regex {
-                    filtered.retain(|item| item_matches_regex(item, re));
+                    items.retain(|item| item_matches_regex(item, re));
                 }
-                let total = filtered.len();
+                let total = items.len();
                 if offset > 0 {
-                    filtered = filtered.into_iter().skip(offset).collect();
+                    if offset >= items.len() {
+                        items.clear();
+                    } else {
+                        items.drain(..offset);
+                    }
                 }
                 if limit > 0 {
-                    filtered.truncate(limit);
+                    items.truncate(limit);
                 }
-                result.insert(key.clone(), Value::Array(filtered));
                 if offset > 0 || (limit > 0 && total > limit) {
-                    meta.paged_keys.push(key);
+                    meta.paged_keys.push(key.clone());
                 }
             }
-            Some(Value::String(s))
-                if (pattern_lower.is_some() || regex.is_some()) && s.len() >= grep_min_chars =>
-            {
-                let grepped = grep_string(&s, pattern_lower.as_deref(), regex, context_lines);
-                result.insert(key.clone(), Value::String(grepped));
-                meta.grepped_keys.push(key);
+            Value::String(s) if filter_active && s.len() >= grep_min_chars => {
+                *s = grep_string(s, pattern_lower.as_deref(), regex, context_lines);
+                meta.grepped_keys.push(key.clone());
             }
             _ => {} // short strings / non-list, non-string: as-is
         }
@@ -227,25 +220,27 @@ pub fn grep_string(
             .join("\n");
     }
 
-    // Build the set of indices to include (match ± context), preserving order.
-    // TODO: merge sorted (lo, hi) intervals instead of expanding into BTreeSet.
-    let mut include: BTreeSet<usize> = BTreeSet::new();
+    // Merge sorted (lo, hi) intervals directly (`match_indices` is ascending).
+    let last_idx = lines.len() - 1;
+    let mut intervals: Vec<(usize, usize)> = Vec::new();
     for &idx in &match_indices {
         let lo = idx.saturating_sub(context_lines);
-        let hi = idx.saturating_add(context_lines).min(lines.len() - 1);
-        include.extend(lo..=hi);
+        let hi = idx.saturating_add(context_lines).min(last_idx);
+        if let Some(last) = intervals.last_mut() {
+            if lo <= last.1.saturating_add(1) {
+                last.1 = last.1.max(hi);
+                continue;
+            }
+        }
+        intervals.push((lo, hi));
     }
 
     let mut result_lines: Vec<&str> = Vec::new();
-    let mut prev: usize = 0;
-    let mut first = true;
-    for &i in &include {
-        if !first && i > prev + 1 {
+    for (n, (lo, hi)) in intervals.into_iter().enumerate() {
+        if n > 0 {
             result_lines.push("...");
         }
-        result_lines.push(lines[i]);
-        prev = i;
-        first = false;
+        result_lines.extend_from_slice(&lines[lo..=hi]);
     }
     result_lines.join("\n")
 }

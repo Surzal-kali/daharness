@@ -73,26 +73,34 @@ pub fn compile_regex(pattern: &str) -> Result<Regex, String> {
         .map_err(|e| format!("invalid regex pattern '{pattern}': {e}"))
 }
 
-fn surfaces(view: &FrameView) -> Vec<String> {
-    // TODO: test summary -> ascii -> fields lazily with short-circuiting
-    // instead of cloning/allocating all surfaces upfront per frame.
-    let fields = view
-        .fields
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    vec![view.summary.clone(), fields, view.ascii.clone()]
+fn fields_surface(view: &FrameView) -> String {
+    let mut out = String::new();
+    for (i, (k, v)) in view.fields.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+    }
+    out
 }
 
 /// `_item_matches` semantics: a substring filter is the list lane — a miss
-/// EXCLUDES the frame even if the regex lane would have hit.
+/// EXCLUDES the frame even if the regex lane would have hit. Tests
+/// `summary -> ascii -> fields` lazily so matching frames avoid allocating.
 fn frame_matches(view: &FrameView, filter_lower: Option<&str>, re: Option<&Regex>) -> bool {
     match (filter_lower, re) {
-        (Some(needle), _) => surfaces(view)
-            .iter()
-            .any(|s| s.to_lowercase().contains(needle)),
-        (None, Some(re)) => surfaces(view).iter().any(|s| re.is_match(s)),
+        (Some(needle), _) => {
+            view.summary.to_lowercase().contains(needle)
+                || view.ascii.to_lowercase().contains(needle)
+                || (!view.fields.is_empty() && fields_surface(view).to_lowercase().contains(needle))
+        }
+        (None, Some(re)) => {
+            re.is_match(&view.summary)
+                || re.is_match(&view.ascii)
+                || (!view.fields.is_empty() && re.is_match(&fields_surface(view)))
+        }
         (None, None) => true,
     }
 }

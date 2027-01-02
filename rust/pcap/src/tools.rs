@@ -8,10 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
-
-use crate::dissect::{dissect_frame_linktype, hex_string};
-use crate::format::{PcapReader, PcapWriter};
+use crate::dissect::{dissect_frame_linktype, hex_string, LINKTYPE_ETHERNET};
+use crate::format::{write_pcap_atomic, PcapReader};
 use crate::projection::{no_match_note, search_frames, SearchOpts, SearchOutcome};
 use crate::PcapConfig;
 
@@ -142,24 +140,19 @@ pub fn save_pcap(hexes: &[String], filename: &str, cfg: &PcapConfig) -> String {
             packets.push(bytes);
         }
 
-        // TODO: hash SHA-256 incrementally while writing and write via temp file + atomic rename.
         let (ts, us) = now_epoch_us();
-        let mut w = PcapWriter::create(&out_path).map_err(|e| e.to_string())?;
-        for p in &packets {
-            w.write_record(ts as u32, us, p)
-                .map_err(|e| e.to_string())?;
-        }
-        w.flush().map_err(|e| e.to_string())?;
-        std::mem::drop(w);
-
-        let file_bytes = std::fs::read(&out_path).map_err(|e| e.to_string())?;
-        let sha = Sha256::digest(&file_bytes);
+        let (file_size, sha) = write_pcap_atomic(
+            &out_path,
+            LINKTYPE_ETHERNET,
+            packets.iter().map(|p| (ts as u32, us, p.as_slice())),
+        )
+        .map_err(|e| e.to_string())?;
         Ok(format!(
-            "Saved {} packet(s) to {}\n  size: {} bytes\n  sha256: {:x}\n  packets: {}\nUse load_pcap('{}') to read them back, or dissect_packet on any packet's hex for a full breakdown.",
+            "Saved {} packet(s) to {}\n  size: {} bytes\n  sha256: {}\n  packets: {}\nUse load_pcap('{}') to read them back, or dissect_packet on any packet's hex for a full breakdown.",
             packets.len(),
             abs_display(&out_path).display(),
-            file_bytes.len(),
-            sha,
+            file_size,
+            hex_string(&sha),
             packets.len(),
             name,
         ))
@@ -200,11 +193,17 @@ fn load_pcap_plain(
     }
 
     if total == 0 {
-        // TODO: surface reader.is_truncated() when a capture is truncated.
+        if reader.is_truncated() {
+            return Ok(format!(
+                "No packets in {} (warning: capture file is truncated).",
+                abs_display(fpath).display()
+            ));
+        }
         // python parity: `if total == 0: return f"No packets in {fpath}."` —
         // a header-only capture (tcpdump that caught nothing) is routine.
         return Ok(format!("No packets in {}.", abs_display(fpath).display()));
     }
+    let truncated = reader.is_truncated();
     // python renders `off + len(page) - 1`, which for an empty page past the
     // end is `offset - 1` (offset > 0 here since total > 0 and page empty
     // implies offset >= total); computed without usize underflow.
@@ -227,8 +226,27 @@ fn load_pcap_plain(
     } else {
         lines.push(format!("\n  End of capture ({total} packets total)."));
     }
+    if truncated {
+        lines.push("  Warning: capture file is truncated.".to_string());
+    }
     lines.push("Use dissect_packet with any hex above for a full field breakdown.".to_string());
     Ok(lines.join("\n"))
+}
+
+fn escape_arg_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Filtered page from the search pipeline (context/paging aware).
@@ -248,10 +266,9 @@ fn load_pcap_filtered(
     let next_off = outcome.meta.next_offset;
     let pattern = opts
         .filter
-        .clone()
-        .or_else(|| opts.regex.clone())
-        // TODO: escape embedded quotes/newlines in interpolated filter/regex.
-        .map(|p| format!("'{p}'"))
+        .as_deref()
+        .or(opts.regex.as_deref())
+        .map(|p| format!("'{}'", escape_arg_str(p)))
         .unwrap_or_default();
     let filter_arg = if opts.filter.is_some() {
         format!("filter={pattern}, ")
@@ -471,6 +488,14 @@ pub fn sniff_to_pcap(
     filename: &str,
     cfg: &PcapConfig,
 ) -> String {
+    let name = if filename.trim().is_empty() {
+        stamp_compact()
+    } else {
+        match safe_name(filename) {
+            Ok(n) => n,
+            Err(e) => return format!("sniff_to_pcap error: {e}"),
+        }
+    };
     let iface = if interface.trim().is_empty() {
         cfg.default_interface.clone()
     } else {
@@ -496,22 +521,11 @@ pub fn sniff_to_pcap(
     if let Err(e) = std::fs::create_dir_all(&cfg.dir) {
         return format!("sniff_to_pcap error: {e}");
     }
-    // TODO: validate safe_name(filename) BEFORE capturing, hash SHA-256 while
-    // writing, and write via temp file + atomic rename.
-    let name = if filename.trim().is_empty() {
-        stamp_compact()
-    } else {
-        match safe_name(filename) {
-            Ok(n) => n,
-            Err(e) => return format!("sniff_to_pcap error: {e}"),
-        }
-    };
     let out_path = cfg.dir.join(&name);
 
     let write = (|| -> std::io::Result<String> {
-        crate::capture::write_capture_records(&out_path, linktype, &packets)?;
-        let file_bytes = std::fs::read(&out_path)?;
-        let sha = Sha256::digest(&file_bytes);
+        let (file_size, sha) =
+            crate::capture::write_capture_records_atomic(&out_path, linktype, &packets)?;
         let mut lines = vec![
             format!(
                 "Captured and saved {} packet(s) to {}",
@@ -520,8 +534,8 @@ pub fn sniff_to_pcap(
             ),
             format!("  interface: {iface}"),
             format!("  filter: '{filter}'"),
-            format!("  size: {} bytes", file_bytes.len()),
-            format!("  sha256: {sha:x}"),
+            format!("  size: {file_size} bytes"),
+            format!("  sha256: {}", hex_string(&sha)),
             format!("  packets: {}", packets.len()),
             String::new(),
             format!("Packet summaries (first {}):", packets.len().min(20)),
@@ -569,6 +583,7 @@ pub fn sniff_to_pcap(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::PcapWriter;
 
     fn cfg(dir: &Path) -> PcapConfig {
         PcapConfig::with_dir(dir)
@@ -647,8 +662,6 @@ mod tests {
             lines[0],
             "Loaded 2 packet(s) from t.pcap (showing 0–0 of 2):"
         );
-        // TODO: remove dead no-op assertion.
-        assert_eq!(lines[1].trim_start(), lines[1].trim_start(), "noop");
         assert!(lines[1].starts_with("  size: "));
         assert_eq!(
             lines[3],
@@ -872,5 +885,36 @@ mod tests {
         c.max_file_mb = 0;
         let err = pcap_search("s.pcap", &SearchOpts::default(), &c).unwrap_err();
         assert!(err.contains("PCAP_MAX_FILE_MB"), "{err}");
+    }
+
+    #[test]
+    fn load_pcap_surfaces_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = cfg(dir.path());
+        let path0 = dir.path().join("trunc0.pcap");
+        let mut w = PcapWriter::create(&path0).unwrap();
+        w.write_record(1, 0, &[1, 2, 3, 4]).unwrap();
+        w.flush().unwrap();
+        drop(w);
+        let bytes = std::fs::read(&path0).unwrap();
+        std::fs::write(&path0, &bytes[..bytes.len() - 2]).unwrap();
+        let out0 = load_pcap("trunc0.pcap", 0, 50, None, None, 0, &c);
+        assert!(out0.contains("truncated"), "{out0}");
+
+        let path1 = dir.path().join("trunc1.pcap");
+        let mut w = PcapWriter::create(&path1).unwrap();
+        w.write_record(1, 0, &[1, 2, 3, 4]).unwrap();
+        w.write_record(2, 0, &[5, 6, 7, 8]).unwrap();
+        w.flush().unwrap();
+        drop(w);
+        let bytes = std::fs::read(&path1).unwrap();
+        std::fs::write(&path1, &bytes[..bytes.len() - 3]).unwrap();
+        let out1 = load_pcap("trunc1.pcap", 0, 50, None, None, 0, &c);
+        assert!(out1.contains("Warning: capture file is truncated."), "{out1}");
+    }
+
+    #[test]
+    fn escape_arg_str_escapes_quotes_and_controls() {
+        assert_eq!(escape_arg_str("a'b\nc\r\\d\x1b"), "a\\'b\\nc\\r\\\\d\\x1b");
     }
 }

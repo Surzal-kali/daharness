@@ -2,8 +2,7 @@
 name = "brain"
 version = "0.1.0"
 edition = "2021"
-# TODO: update milestone description (code is past milestone 1).
-description = "Rust port of the dadeb Brain protocol (milestone 1: transport + framing + typed dispatch)"
+description = "Rust port of the dadeb Brain protocol (milestones 1-4: transport, worker IPC, tool_exec backend, OS singleton dance)"
 license = "GPL-3.0-or-later"
 
 [dependencies]
